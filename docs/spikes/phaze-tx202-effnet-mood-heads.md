@@ -72,7 +72,7 @@ The essentia models page (`https://essentia.upf.edu/models.html`, fetched 2026-1
 by the MTG are licensed under CC BY-NC-SA 4.0 and are also available under proprietary license upon request." The
 `.json` sidecars of all 11 heads carry no licence field, and the page does not call out the VGGish base separately.
 **Licence does not differentiate the options**: every model in both arms carries the same statement. Whether NC-SA
-terms are acceptable for phaze is an operator decision outside this spike.
+terms are acceptable for phaze is left open here; this spike does not judge it.
 
 ## Evidence
 
@@ -202,7 +202,7 @@ The tests that exercise the paths a replacement touches are `tests/shared/servic
 **None of them can prove a replacement still works**: they assert structure and equivalence against the old models'
 outputs, so a model swap is by construction a change they would have to be rewritten for. **There is no test `T`
 that proves the new scores are acceptable; that is the finding.** The only discharge is the real-audio agreement
-measurement below, recorded as an operator decision before any implementing bead.
+measurement below, which has to land before any implementing bead.
 
 ## Limits
 
@@ -230,9 +230,9 @@ criterion, which this spike cannot discharge on synthetic audio. This is not a f
 1. **Do not file an implementing bead yet.** File a measurement bead whose one deliverable is the real-audio agreement
    figure below. The cost case is large enough (about 56,000 cpu-h over the archive, derived) to be worth that
    measurement.
-2. **Decision rule, to be fixed by the operator before the measurement**, not tuned after: for example per-score
+2. **Acceptance rule, fixed before the measurement** and not tuned after: for example per-score
    Spearman, dominant-mood change rate and mean `energy` delta against the default on a stratified real sample, with
-   the operator naming the acceptable thresholds up front. This spike offers no threshold; none was derived.
+   the thresholds named up front. This spike offers no threshold; none was derived.
 3. If accepted, an implementing bead owes: a re-analysis or mixed-model plan for the stored rows, a re-tuned
    `ENERGY_WEIGHTS`, the sharing of the embedding pass with the `phaze-webi9`/`phaze-cmsr0` work, the long-file peak-RSS
    test (D-07/D-09), and the rule 4 statement above with a real `T`.
@@ -254,4 +254,4 @@ criterion, which this spike cannot discharge on synthetic audio. This is not a f
    `positive_class_vector`, `derive_mood` and `energy(bpm_z=0)` as arm A.
 2. **amd64 image:** run arm B's one embedding and one head once on the amd64 app image and the arm64 agent image and
    paste the output shapes, for the same reason as `phaze-webi9`'s first request.
-3. **Operator:** name the acceptable agreement thresholds before the measurement (Recommendation 2).
+3. **Thresholds:** someone has to name the acceptable agreement thresholds before the measurement (Recommendation 2).
