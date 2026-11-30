@@ -136,7 +136,7 @@ jobs:
       # justfile's `postgres_image` variable and docker-compose.yml's `image:` by
       # tests/agents/deployment/test_postgres_image_pin.py -- bump all three together.
       postgres:
-        image: postgres:18-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: phaze
           POSTGRES_PASSWORD: phaze
@@ -511,7 +511,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:18-alpine
+        image: postgres:19-alpine
         env:
           POSTGRES_USER: phaze
           POSTGRES_PASSWORD: phaze

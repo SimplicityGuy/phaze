@@ -574,7 +574,7 @@ def _parser() -> argparse.ArgumentParser:
     # phaze-qov36: `just test-validate` classifies a caller-exported triplet first, then hands an
     # accepted seat's id back as the lane prefix, so lanes are `<seat>-lane-a` / `<seat>-lane-b`.
     parser.add_argument("--classify-caller-seat", action="store_true")
-    parser.add_argument("--pg-port", default="5433")
+    parser.add_argument("--pg-port", default=os.environ.get("PHAZE_TEST_DB_PORT", "5433"))
     # phaze-8o294: the same env overrides the justfile's test_valkey_port/test_valkey_container read,
     # so a direct CLI call agrees with `just test-validate` on which harness Valkey it is classifying
     # against. The `--redis-*` flag names are unchanged: they are the CLI shared with redis-seat-registry.sh.

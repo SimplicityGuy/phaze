@@ -9,7 +9,10 @@ source of truth:
    version. That interpolation is what collapsed the former 8 separate literal
    pins to one.
 2. ``docker-compose.yml``'s ``postgres`` service ``image:``.
-3. ``.github/workflows/tests.yml``'s ``postgres`` service container ``image:``.
+3. ``.github/workflows/tests.yml``'s test and browser ``postgres`` service containers.
+
+The standalone integration harness and real disposable-server fixtures also carry
+defaults, checked below so they cannot silently test a different server version.
 
 Compose files and GitHub Actions workflows cannot read a justfile variable (no
 ``build:`` equivalent for Actions service containers either -- they can only
@@ -25,6 +28,7 @@ docker daemon, no `just` binary dependency, safe to run in any environment.
 from pathlib import Path
 import re
 
+import pytest
 import yaml
 
 
@@ -84,13 +88,15 @@ def _compose_postgres_image() -> str:
     return image
 
 
-def _tests_workflow_postgres_image() -> str:
+def _tests_workflow_postgres_images() -> dict[str, str]:
     assert TESTS_WORKFLOW_PATH.exists(), f".github/workflows/tests.yml missing at {TESTS_WORKFLOW_PATH}"
     data = yaml.safe_load(TESTS_WORKFLOW_PATH.read_text())
-    services = data["jobs"]["test"]["services"]
-    image = services["postgres"]["image"]
-    assert isinstance(image, str), f"tests.yml postgres service image must be a string; got {image!r}"
-    return image
+    images = {}
+    for job in ("test", "browser"):
+        image = data["jobs"][job]["services"]["postgres"]["image"]
+        assert isinstance(image, str), f"tests.yml {job} postgres service image must be a string; got {image!r}"
+        images[job] = image
+    return images
 
 
 def test_postgres_image_pins_agree_across_justfile_compose_and_ci() -> None:
@@ -103,16 +109,30 @@ def test_postgres_image_pins_agree_across_justfile_compose_and_ci() -> None:
     """
     justfile_image = _justfile_postgres_image()
     compose_image = _compose_postgres_image()
-    workflow_image = _tests_workflow_postgres_image()
+    workflow_images = _tests_workflow_postgres_images()
 
-    assert justfile_image == compose_image == workflow_image, (
+    assert justfile_image == compose_image and all(image == justfile_image for image in workflow_images.values()), (
         "Postgres image pin has diverged across sources:\n"
         f"  justfile (postgres_image :=):       {justfile_image!r}\n"
         f"  docker-compose.yml (postgres.image): {compose_image!r}\n"
-        f"  .github/workflows/tests.yml:         {workflow_image!r}\n"
+        f"  .github/workflows/tests.yml:         {workflow_images!r}\n"
         "Bump all three together (and re-check any other compose overlay that defines "
         "the postgres service)."
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern"),
+    [
+        ("scripts/integration-test-harness.sh", r'^pg_image="\$\{PHAZE_INTEGRATION_POSTGRES_IMAGE:-([^}]+)\}"$'),
+        ("tests/shared/test_harness_scram_iterations.py", r'^_PG_IMAGE = "([^"]+)"$'),
+        ("tests/shared/test_redis_seat_registry.py", r'^_PG_IMAGE = "([^"]+)"$'),
+        ("tests/shared/test_test_db_gc.py", r'^_PG_IMAGE = "([^"]+)"$'),
+    ],
+)
+def test_disposable_postgres_launchers_match_runtime_pin(path: str, pattern: str) -> None:
+    matches = re.findall(pattern, (REPO_ROOT / path).read_text(), re.MULTILINE)
+    assert matches == [_justfile_postgres_image()], f"{path} must pin the same Postgres image as the justfile; found {matches!r}"
 
 
 def test_tests_workflow_documents_service_container_build_constraint() -> None:

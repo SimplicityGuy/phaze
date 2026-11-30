@@ -984,6 +984,14 @@ If you got here because Redis logical-DB allocation ran out, this is the wrong t
 container. Reaching for `down-test-db` to free an index was the phaze-68wky defect, and it is how
 the 2026-07-29 incident starts.
 
+To validate a PostgreSQL image upgrade while the shared harness is in use, export
+`PHAZE_TEST_DB_CONTAINER` and `PHAZE_TEST_VALKEY_CONTAINER` with fresh, bead-specific container
+names, plus `PHAZE_TEST_DB_PORT` and `PHAZE_TEST_VALKEY_PORT` with unused loopback ports. Keep
+those exports for provisioning, validation and cleanup, then use the normal
+`just provision-test-db-seat <bead>` and its emitted DSNs. The provisioner, lane runner and real
+lane tests use that owned pair; default names/ports, image mismatch checks and busy-seat guards
+remain unchanged. Never replace another seat's container to make an image check pass.
+
 ## Every writable path shared by concurrent seats is a collision surface (phaze-rlshw)
 
 Postgres was the first instance and Redis the second — and the phaze-fwo7 note above records what

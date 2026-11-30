@@ -63,7 +63,8 @@ _WORKFLOWS = _ROOT / ".github" / "workflows"
 _JUST = shutil.which("just") or "just"
 _BASH = shutil.which("bash") or "bash"
 _DOCKER = shutil.which("docker") or "docker"
-_PG_PORT = "5433"
+_PG_PORT = os.environ.get("PHAZE_TEST_DB_PORT", "5433")
+_PG_CONTAINER = os.environ.get("PHAZE_TEST_DB_CONTAINER", "phaze-test-db")
 # phaze-8o294: the harness Valkey these tests drive is whichever the justfile resolves -- the same env
 # overrides (test_valkey_port / test_valkey_container, with the pre-rename PHAZE_TEST_REDIS_* names as
 # fallbacks), so a seat verifying against its own throwaway harness Valkey does not have `just
@@ -72,8 +73,8 @@ _REDIS_PORT = harness_valkey_setting(os.environ, "PORT", "6380")
 _REDIS_CONTAINER = harness_valkey_setting(os.environ, "CONTAINER", "phaze-test-valkey")
 _SEAT = "phaze_qov36_48f37603"
 _MINTED = {
-    "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_{_SEAT}_test",
-    "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_{_SEAT}_migrations_test",
+    "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_{_SEAT}_test",
+    "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_{_SEAT}_migrations_test",
     # Parsed by the classifier, never connected to -- and built from the port so
     # tests/shared/test_redis_worktree_isolation.py's literal-DSN guard is not tripped by a fixture.
     "PHAZE_REDIS_URL": f"redis://localhost:{_REDIS_PORT}/7",
@@ -113,10 +114,13 @@ def test_a_minted_registered_seat_is_accepted_under_its_registry_identifier() ->
     [
         ({"CI": "true"}, "CI is set"),
         ({"PHAZE_REDIS_URL": ""}, "incomplete (PHAZE_REDIS_URL unset)"),
-        ({"TEST_DATABASE_URL": "postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_test"}, "TEST_DATABASE_URL is not"),
-        ({"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace("5433", "5432")}, "TEST_DATABASE_URL is not"),
+        ({"TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_test"}, "TEST_DATABASE_URL is not"),
+        (
+            {"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace(f":{_PG_PORT}/", ":1/" if _PG_PORT != "1" else ":2/")},
+            "TEST_DATABASE_URL is not",
+        ),
         ({"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace("localhost", "db.example")}, "TEST_DATABASE_URL is not"),
-        ({"MIGRATIONS_TEST_DATABASE_URL": "postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_other_migrations_test"}, "MIGRATIONS_TEST"),
+        ({"MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_other_migrations_test"}, "MIGRATIONS_TEST"),
         ({"PHAZE_REDIS_URL": f"redis://localhost:{_REDIS_PORT}/0"}, "PHAZE_REDIS_URL is not"),
         ({"PHAZE_REDIS_URL": "redis://localhost:6379/7"}, "PHAZE_REDIS_URL is not"),
     ],
@@ -301,7 +305,7 @@ def _harness_is_up() -> bool:
         return False
     probes = (
         [docker, "exec", _REDIS_CONTAINER, "redis-cli", "PING"],
-        [docker, "exec", "phaze-test-db", "pg_isready", "-U", "phaze"],
+        [docker, "exec", _PG_CONTAINER, "pg_isready", "-U", "phaze"],
     )
     return all(subprocess.run(probe, capture_output=True, check=False).returncode == 0 for probe in probes)  # noqa: S603 - resolved executable, fixed test argv
 
@@ -323,9 +327,7 @@ def _redis_dbsize(index: str) -> int:
     return int(result.stdout.strip())
 
 
-_needs_harness = pytest.mark.skipif(
-    not _harness_is_up(), reason="needs the running local test harness (phaze-test-db + phaze-test-valkey); `just up-test-db`"
-)
+_needs_harness = pytest.mark.skipif(not _harness_is_up(), reason="needs the configured local test harness; `just up-test-db`")
 
 
 @pytest.fixture

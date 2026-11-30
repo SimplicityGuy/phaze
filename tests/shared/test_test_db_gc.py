@@ -67,7 +67,7 @@ _JUSTFILE = _REPO_ROOT / "justfile"
 
 _REGISTRY_KEY = "phaze:test:redis-db-index"
 
-_PG_IMAGE = "postgres:18-alpine"
+_PG_IMAGE = "postgres:19-alpine"
 
 # A container name nothing will ever answer to -- the "asked, and nothing answered" state, distinct
 # from omitting the flag entirely (this script's flags are both mandatory, so there is no "omitted"
@@ -110,7 +110,7 @@ def _postgres_ready(container: str) -> bool:
     """True once the FINAL server -- not the image's temporary init server -- is accepting connections.
 
     Matches ``_postgres_ready`` in ``tests/shared/test_redis_seat_registry.py`` (phaze-avcxd):
-    ``postgres:18-alpine``'s entrypoint starts a TEMPORARY server with ``listen_addresses=''`` (Unix
+    The image's entrypoint starts a TEMPORARY server with ``listen_addresses=''`` (Unix
     socket only) to run ``initdb``, then stops it and starts the real server. A socket-only probe can
     observe that temporary server as ready and then land in the stop/restart gap on the next probe.
     The temporary server never listens on TCP, so probing over ``-h 127.0.0.1`` only ever observes
@@ -220,7 +220,7 @@ def _age_database(container: str, name: str, hours: int) -> None:
     filesystem-level operation the production accumulation mechanism performs implicitly by doing
     nothing to an abandoned database for a long time.
 
-    ``postgres:18-alpine`` ships busybox ``touch``/``date``, which do NOT understand GNU's
+    The Alpine image ships busybox ``touch``/``date``, which do NOT understand GNU's
     relative-date extension (``touch -d '2 hours ago'`` fails there with "invalid date" -- checked
     directly against this image while writing this test). Busybox's ``touch -t`` DOES accept a
     precomputed ``[[CC]YY]MMDDhhmm[.ss]`` timestamp, so the "N hours ago" arithmetic is done here,
