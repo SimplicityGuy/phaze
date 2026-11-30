@@ -9,13 +9,26 @@ pipeline; nothing here touches D-07, D-08 or D-09.
 module's globals and ``patch("phaze.services.analysis._probe_duration_sec", ...)`` -- the
 patch target 20+ tests use -- keeps working unchanged. ``subprocess`` is patched at
 ``phaze.services.analysis_probe.subprocess.run``, i.e. here, where the call now lives.
+
+phaze-evt9d adds the second thing that has to be known about a file BEFORE essentia opens it:
+whether the installed essentia can decode its audio codec at all (:func:`decodable_codecs`,
+below). That one does load essentia, but only inside the function, and the processes that make
+the transcode decision never call it: they run this module as ``python -m
+phaze.services.analysis_probe <codec_name> ...`` (:func:`main`), so importing this module stays
+essentia-free.
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import subprocess  # nosec B404  # ffprobe duration probe (D-10); fixed argv, no shell
-from typing import Any
+import sys
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
 
 
 # Bound on the ffprobe stderr excerpt carried in an AnalysisProbeError message. The error text
@@ -187,3 +200,80 @@ def _duration_from_ffprobe_payload(payload: Any) -> float | None:
         return from_streams
     fmt = payload.get("format")
     return _longest([fmt.get("duration")]) if isinstance(fmt, dict) else None
+
+
+# phaze-evt9d: which audio codecs the INSTALLED essentia can decode, asked of essentia itself.
+#
+# WHY ASK THE LIBRARY, AND NOT A TABLE
+# ------------------------------------
+# The essentia wheels bundle their OWN FFmpeg, and what it can decode differs by platform. Measured
+# 2026-11-29, synthetic audio only: the PyPI Linux x86_64 wheels ``essentia`` and
+# ``essentia-tensorflow`` 2.1b6.dev1438 (the build CI and the amd64 images run) have no Opus decoder,
+# while the macOS arm64 wheel decodes Opus. ``Dockerfile.agent-arm64`` builds essentia from source
+# against Debian's system libavcodec, so its set is a third one again. The system ``ffmpeg`` binary
+# says nothing about any of them. A pinned table would be right for at most one of the three; the
+# library that is about to decode the file is right for all of them.
+#
+# WHY THE LOOKUP IS ``avcodec_descriptor_get_by_name`` + ``avcodec_find_decoder``
+# -------------------------------------------------------------------------------
+# That is the question essentia's ``AudioLoader`` itself asks when it opens a file: it resolves the
+# stream's ``codec_id`` with ``avcodec_find_decoder`` and throws ``Unsupported codec`` on ``NULL``.
+# ``ffprobe``'s ``codec_name`` is the codec DESCRIPTOR's name (``avcodec_get_name``), not a decoder's
+# name: ``mp3`` is decoded by ``mp3float``, ``aac`` by ``aac`` or ``aac_fixed``. So the name is turned
+# into its codec id through essentia's own descriptor table and the decoder looked up by id, exactly
+# as the loader does. A name essentia's FFmpeg has no descriptor for is not decodable by it.
+#
+# The symbols are resolved through ``essentia._essentia``'s own handle. On the wheels FFmpeg is linked
+# statically into that extension and exported from it; on a source build it lives in the system
+# libavcodec the extension links, which the same handle reaches (``dlsym`` on a ``dlopen`` handle
+# searches the object's dependencies too).
+#
+# **The crash this prevents.** When ``AudioLoader`` meets a codec it cannot decode, it throws before
+# initialising its ``AVPacket``, and its destructor then frees that uninitialised packet: a native
+# abort Python cannot catch (phaze-j4xxl; upstream MTG/essentia#1568). So the only safe way to learn
+# "essentia cannot decode this" is to ask BEFORE essentia opens the file, which is what this does.
+
+DECODER_PROTOCOL_PREFIX = "phaze-essentia-decoders:"
+
+
+def decodable_codecs(codec_names: Iterable[str]) -> dict[str, bool]:
+    """In THIS process, ask the loaded essentia's libavcodec whether it can decode each codec.
+
+    Imports essentia, so it belongs only in a process that may load it: this module's own
+    ``__main__``, or a test. Raises ``ImportError`` without essentia and ``AttributeError`` when
+    the library does not expose the two lookups; the caller treats either as "unknown".
+    """
+    import essentia._essentia as native  # noqa: PLC0415 -- deferred: loading essentia is this function's job
+
+    lib = ctypes.CDLL(native.__file__)
+    get_descriptor = lib.avcodec_descriptor_get_by_name
+    get_descriptor.restype = ctypes.c_void_p
+    get_descriptor.argtypes = [ctypes.c_char_p]
+    find_decoder = lib.avcodec_find_decoder
+    find_decoder.restype = ctypes.c_void_p
+    find_decoder.argtypes = [ctypes.c_int]
+
+    verdicts: dict[str, bool] = {}
+    for name in codec_names:
+        descriptor = get_descriptor(name.encode())
+        if not descriptor:
+            verdicts[name] = False
+            continue
+        # AVCodecDescriptor's first member is ``enum AVCodecID id`` in every FFmpeg release.
+        codec_id = ctypes.c_int.from_address(descriptor).value
+        verdicts[name] = bool(find_decoder(codec_id))
+    return verdicts
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Print :data:`DECODER_PROTOCOL_PREFIX` + the JSON verdicts for every codec name in ``argv``."""
+    names = list(sys.argv[1:] if argv is None else argv)
+    verdicts = decodable_codecs(names)
+    # stdout carries this one line. essentia and TensorFlow log to stderr, but the prefix means
+    # the parent never depends on that staying true.
+    print(DECODER_PROTOCOL_PREFIX + json.dumps(verdicts), flush=True)  # noqa: T201 -- the protocol line
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through a real subprocess in tests
+    raise SystemExit(main())

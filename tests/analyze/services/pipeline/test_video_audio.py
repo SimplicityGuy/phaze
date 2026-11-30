@@ -35,6 +35,7 @@ from phaze.services.video_audio import (
     AudioExtractionError,
     AudioSource,
     NoAudioTrackError,
+    UndecodableAudioError,
     _is_already_plain_audio,
     _select_track,
     extract_audio_track,
@@ -190,6 +191,30 @@ def make_fake_exec(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     _factory.calls = []  # type: ignore[attr-defined]
     monkeypatch.setattr("phaze.services.video_audio.tempfile.gettempdir", lambda: str(tmp_path))
     return _factory
+
+
+# Captured before the autouse fixture below replaces it, so the probe's own tests reach the real one.
+_REAL_ESSENTIA_DECODES = video_audio.essentia_decodes
+
+
+@pytest.fixture(autouse=True)
+def undecodable_codecs(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """phaze-evt9d: which codecs the "installed essentia" cannot decode, for this module's tests.
+
+    ``extract_audio_track`` now asks essentia, in a real subprocess, whether it can decode the
+    selected codec. Every double in this module answers ``create_subprocess_exec`` with ffprobe or
+    ffmpeg, so that question gets replaced here instead: empty by default (essentia decodes every
+    codec, which is the world every pre-phaze-evt9d test describes), and a test that wants the
+    transcode branch adds the codec. The real probe is tested on real essentia in
+    ``test_undecodable_codec_transcode.py``.
+    """
+    undecodable: set[str] = set()
+
+    async def _decodes(codec_name: str | None) -> bool | None:
+        return None if codec_name is None else codec_name not in undecodable
+
+    monkeypatch.setattr(video_audio, "essentia_decodes", _decodes)
+    return undecodable
 
 
 def _ffmpeg_argv(make_fake_exec: Any) -> tuple[Any, ...]:
@@ -377,6 +402,208 @@ async def test_extract_audio_track_downmixes_selected_multichannel_stream(make_f
     assert argv[argv.index("-c:a") + 1] == "flac"
     assert result.cleanup_path == result.analysis_path
     assert result.analysis_path.endswith(".flac")
+
+
+# phaze-evt9d: the decoder probe -- its protocol, its failure modes, its cache
+
+
+@pytest.fixture
+def fresh_verdicts(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool | None]:
+    verdicts: dict[str, bool | None] = {}
+    monkeypatch.setattr(video_audio, "_ESSENTIA_DECODER_VERDICTS", verdicts)
+    return verdicts
+
+
+def _probe_exec(monkeypatch: pytest.MonkeyPatch, proc: Any) -> list[tuple[Any, ...]]:
+    calls: list[tuple[Any, ...]] = []
+
+    async def _fake_exec(*args: Any, **_kwargs: Any) -> Any:
+        calls.append(args)
+        if isinstance(proc, BaseException):
+            raise proc
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    return calls
+
+
+def _verdict_line(payload: str) -> bytes:
+    from phaze.services.analysis_probe import DECODER_PROTOCOL_PREFIX as PROTOCOL_PREFIX
+
+    return f"2026 W tensorflow noise on stdout\n{PROTOCOL_PREFIX}{payload}\n".encode()
+
+
+@pytest.mark.usefixtures("fresh_verdicts")
+@pytest.mark.parametrize(("payload", "expected"), [('{"opus": false}', False), ('{"opus": true}', True)])
+async def test_the_probe_reads_its_verdict_from_the_protocol_line(monkeypatch: pytest.MonkeyPatch, payload: str, expected: bool) -> None:
+    calls = _probe_exec(monkeypatch, _FakeCommunicateProc(0, stdout=_verdict_line(payload)))
+
+    assert await _REAL_ESSENTIA_DECODES("opus") is expected
+    assert calls == [(sys.executable, "-m", "phaze.services.analysis_probe", "opus")], "it must ask the analysis child's own interpreter"
+
+
+async def test_the_probe_runs_once_per_codec_per_process(monkeypatch: pytest.MonkeyPatch, fresh_verdicts: dict[str, bool | None]) -> None:
+    calls = _probe_exec(monkeypatch, _FakeCommunicateProc(0, stdout=_verdict_line('{"opus": false}')))
+
+    assert [await _REAL_ESSENTIA_DECODES("opus") for _ in range(3)] == [False, False, False]
+    assert len(calls) == 1
+    assert fresh_verdicts == {"opus": False}
+
+
+@pytest.mark.usefixtures("fresh_verdicts")
+@pytest.mark.parametrize(
+    "proc",
+    [
+        _FakeCommunicateProc(1, stderr=b"ModuleNotFoundError: No module named 'essentia'"),
+        _FakeCommunicateProc(0, stdout=b"no protocol line at all\n"),
+        _FakeCommunicateProc(0, stdout=_verdict_line("not json")),
+        _FakeCommunicateProc(0, stdout=_verdict_line('["opus"]')),
+        _FakeCommunicateProc(0, stdout=_verdict_line('{"opus": "maybe"}')),
+        _FakeCommunicateProc(0, stdout=_verdict_line('{"flac": true}')),
+        FileNotFoundError(2, "No such file or directory"),
+    ],
+    ids=["nonzero_exit", "no_line", "bad_json", "not_a_dict", "not_a_bool", "other_codec", "spawn_fails"],
+)
+async def test_a_probe_that_cannot_answer_reports_unknown_and_logs(
+    monkeypatch: pytest.MonkeyPatch, proc: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    _probe_exec(monkeypatch, proc)
+
+    assert await _REAL_ESSENTIA_DECODES("opus") is None
+    assert "essentia_decoder_probe_failed" in caplog.text
+
+
+async def test_no_codec_name_is_unknown_without_spawning_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _probe_exec(monkeypatch, AssertionError("must not spawn"))
+
+    assert await _REAL_ESSENTIA_DECODES(None) is None
+    assert await _REAL_ESSENTIA_DECODES("") is None
+    assert calls == []
+
+
+# phaze-evt9d: a codec the installed essentia cannot decode is transcoded to FLAC, never handed on
+
+
+async def test_an_undecodable_plain_audio_file_is_transcoded_to_flac_not_skipped(make_fake_exec: Any, undecodable_codecs: set[str]) -> None:
+    """A bare ``.opus`` used to take the skip branch and reach essentia as it lies (phaze-j4xxl)."""
+    undecodable_codecs.add("opus")
+    make_fake_exec([{"index": 0, "codec_name": "opus", "channels": 2}], other_streams=[])
+
+    result = await extract_audio_track("/music/set.opus")
+
+    argv = _ffmpeg_argv(make_fake_exec)
+    assert argv[argv.index("-map") + 1] == "0:0"
+    assert argv[argv.index("-c:a") + 1] == "flac"
+    assert "-ac" not in argv, "a stereo track keeps its channels; only >2 channels is downmixed"
+    assert result.cleanup_path == result.analysis_path != "/music/set.opus"
+    assert result.analysis_path.endswith(".flac")
+
+
+async def test_an_undecodable_track_in_a_video_container_is_transcoded_not_stream_copied(make_fake_exec: Any, undecodable_codecs: set[str]) -> None:
+    """The video path stream-copied Opus into ``.mka``, which kept the codec and the crash."""
+    undecodable_codecs.add("opus")
+    make_fake_exec([{"index": 1, "codec_name": "opus", "channels": 1}])
+
+    result = await extract_audio_track("/video/set.webm")
+
+    argv = _ffmpeg_argv(make_fake_exec)
+    assert argv[argv.index("-c:a") + 1] == "flac"
+    assert "copy" not in argv
+    assert result.analysis_path.endswith(".flac")
+
+
+async def test_an_undecodable_multichannel_track_gets_the_downmix_argv(make_fake_exec: Any, undecodable_codecs: set[str]) -> None:
+    undecodable_codecs.add("opus")
+    make_fake_exec([{"index": 1, "codec_name": "opus", "channels": 6}])
+
+    await extract_audio_track("/video/set.mkv")
+
+    argv = list(_ffmpeg_argv(make_fake_exec))
+    assert argv[argv.index("-map") + 2 :][:5] == ["-vn", "-sn", "-dn", "-ac", "2"]
+    assert argv[argv.index("-c:a") + 1] == "flac"
+
+
+@pytest.mark.parametrize("codec", ["mp3", "flac", "aac"])
+async def test_a_decodable_plain_audio_file_keeps_the_skip_branch_with_no_transcode(make_fake_exec: Any, codec: str) -> None:
+    """Acceptance 2: a codec essentia decodes takes the unchanged path -- no ffmpeg at all."""
+    make_fake_exec([{"index": 0, "codec_name": codec}], other_streams=[])
+
+    result = await extract_audio_track(f"/music/track.{codec}")
+
+    assert result == AudioSource(analysis_path=f"/music/track.{codec}", cleanup_path=None)
+    assert not [c for c in make_fake_exec.calls if c[0][0] == "ffmpeg"], f"a decodable {codec} file must not be transcoded"
+
+
+@pytest.mark.parametrize("codec", ["mp3", "flac", "aac"])
+async def test_a_decodable_track_in_a_video_container_is_still_stream_copied(make_fake_exec: Any, codec: str, tmp_path: Path) -> None:
+    """Acceptance 2, extraction side: byte-for-byte the pre-phaze-evt9d argv (``-c:a copy`` into ``.mka``)."""
+    make_fake_exec([{"index": 1, "codec_name": codec}])
+
+    result = await extract_audio_track("/video/concert.mkv", scratch_dir=tmp_path)
+
+    argv = list(_ffmpeg_argv(make_fake_exec))
+    assert argv == [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-i",
+        "/video/concert.mkv",
+        "-map",
+        "0:1",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-c:a",
+        "copy",
+        result.analysis_path,
+    ]
+    assert result.analysis_path.endswith(".mka")
+
+
+async def test_an_unknown_decodability_is_transcoded_rather_than_risked(make_fake_exec: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that could not answer (``None``) costs a transcode, never a native abort."""
+
+    async def _unknown(_codec: str | None) -> bool | None:
+        return None
+
+    monkeypatch.setattr(video_audio, "essentia_decodes", _unknown)
+    make_fake_exec([{"index": 0, "codec_name": "mp3"}], other_streams=[])
+
+    result = await extract_audio_track("/music/track.mp3")
+
+    assert result.analysis_path.endswith(".flac")
+
+
+async def test_a_failed_transcode_of_an_undecodable_codec_is_a_typed_failure_naming_it(
+    make_fake_exec: Any, undecodable_codecs: set[str], tmp_path: Path
+) -> None:
+    """Acceptance 3, control flow: the failure is ``UndecodableAudioError`` and names the codec.
+
+    The real-input version (a real Opus stream ffmpeg itself cannot decode) is in
+    ``test_undecodable_codec_transcode.py``.
+    """
+    undecodable_codecs.add("opus")
+    make_fake_exec([{"index": 1, "codec_name": "opus"}], ffmpeg_returncode=69, ffmpeg_stderr_lines=[b"Decode error rate 1 exceeds maximum 0.666667"])
+
+    with pytest.raises(UndecodableAudioError, match=r"audio codec 'opus' cannot be decoded by the installed essentia") as caught:
+        await extract_audio_track("/video/set.webm", scratch_dir=tmp_path)
+
+    assert caught.value.codec == "opus"
+    assert isinstance(caught.value, AudioExtractionError), "both lanes' terminal handling keys on AudioExtractionError"
+    assert "Decode error rate" in str(caught.value)
+    assert list(tmp_path.iterdir()) == [], "the failed transcode's partial output must be deleted"
+
+
+async def test_a_failed_downmix_of_a_decodable_codec_keeps_the_old_error(make_fake_exec: Any) -> None:
+    make_fake_exec([{"index": 1, "codec_name": "ac3", "channels": 6}], ffmpeg_returncode=1)
+
+    with pytest.raises(AudioExtractionError, match="ffmpeg audio extraction failed") as caught:
+        await extract_audio_track("/video/concert.mkv")
+
+    assert not isinstance(caught.value, UndecodableAudioError)
 
 
 async def test_extract_audio_track_prefers_default_flagged_stream_over_first(make_fake_exec: Any) -> None:
