@@ -137,7 +137,7 @@ host loads)
 
 Control total 14786 cpu-s against 363 cpu-s for the EffNet arm over 91 windows: about 41 times less cpu
 (27 times on the `msd` files, 61 times on the ensemble files). Peak resident memory per container was
-1.0 to 2.0 GiB, well inside the 6 GiB cap. Decode took 15 to 36 s per file.
+0.95 to 1.95 GiB (970 to 2000 MiB / 1024), well inside the 6 GiB cap. Decode took 15 to 36 s per file.
 
 ## Verdict
 
