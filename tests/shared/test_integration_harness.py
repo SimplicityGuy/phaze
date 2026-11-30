@@ -69,7 +69,6 @@ def _fake_just(tmp_path: Path) -> Path:
     fake = tmp_path / "bin" / "just"
     fake.write_text(
         """#!/usr/bin/env bash
-printf '%s\\n' "$$" > "$FAKE_SUITE_PID"
 case "${FAKE_SUITE:-pass}" in
   pass) exit 0 ;;
   fail) exit 3 ;;
@@ -79,6 +78,8 @@ case "${FAKE_SUITE:-pass}" in
     sleep 60 &
     sleeper=$!
     trap 'kill "$sleeper"; exit 143' TERM
+    # Publish readiness only after an interrupt can safely stop the sleep and close stdout.
+    printf '%s\\n' "$$" > "$FAKE_SUITE_PID"
     wait "$sleeper"
     printf 'finished\\n' >> "$FAKE_SUITE_PID"
     exit 0
