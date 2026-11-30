@@ -417,46 +417,98 @@ def eligible_clause(stage: Stage) -> ColumnElement[bool]:
     return and_(*conjuncts)
 
 
+def hold_superseded_clause(
+    *,
+    skipped_override: ColumnElement[bool] | None = None,
+    done_override: ColumnElement[bool] | None = None,
+    failed_override: ColumnElement[bool] | None = None,
+) -> ColumnElement[bool]:
+    """Has the analyze stage reached a terminal state that SUPERSEDES the cloud hold? (phaze-8zf3w).
+
+    True when analyze is force-skipped (unconditionally, like :func:`domain_completed_clause`), or when
+    an analysis completed -- or, :data:`~phaze.enums.stage.FAILURE_IS_TERMINAL` permitting, failed --
+    AT OR AFTER the hold's chain began (``cloud_job.created_at``). A terminal analysis OLDER than the
+    hold does not supersede it: the hold was written after that result, so it is a request to analyze
+    the file again (a re-analysis producer, ``services/reanalysis_backfill.py``), and the drain must
+    offer it. That is the same attempt-relative rule ``recover_orphaned_work`` already applies to a lost
+    ``process_file`` obligation (an old success does not satisfy a newly enqueued, then lost, attempt;
+    ``tests/integration/test_reanalysis_backfill_recovery.py``).
+
+    WHY ``created_at``, not ``updated_at``: ``created_at`` is immutable for the life of the row, so it
+    names the start of one cloud chain; ``updated_at`` moves on every transition and on any re-stamp.
+    The first-pass case is unchanged by construction -- a file held before its first analysis can only
+    complete (locally after a spill, D-13, or in the cloud) AFTER the row was created, so its completion
+    supersedes the hold exactly as ``domain_completed_clause`` did. A re-analysis producer that finds a
+    surviving terminal row deletes it before holding, so the fresh row's ``created_at`` is the hold time
+    (``reanalysis_backfill.hold_for_reanalysis``); ``tasks/cloud_reconcile_observation.
+    observe_analysis_completed`` reads the same epoch, so a lost cloud re-analysis is not taken for done.
+
+    Callers MUST provide the ``CloudJob``-to-``FileRecord`` join. The overrides replace a disjunct with an
+    equivalent predicate (the polled count passes a joined, NULL-safe comparison instead of the
+    correlated ``exists``); the ``FAILURE_IS_TERMINAL`` gate still decides whether the failure disjunct is
+    present at all.
+
+    ``domain_completed_clause`` itself is deliberately unchanged: it answers "has the domain finished?"
+    for recovery, eligibility and the buckets, none of which is about a hold.
+    """
+    disjuncts = [
+        skipped_override if skipped_override is not None else skipped_clause(Stage.ANALYZE),
+        done_override
+        if done_override is not None
+        else exists(
+            select(AnalysisResult.id).where(AnalysisResult.file_id == FileRecord.id, AnalysisResult.analysis_completed_at >= CloudJob.created_at)
+        ),
+    ]
+    if FAILURE_IS_TERMINAL[Stage.ANALYZE]:
+        disjuncts.append(
+            failed_override
+            if failed_override is not None
+            else exists(select(AnalysisResult.id).where(AnalysisResult.file_id == FileRecord.id, AnalysisResult.failed_at >= CloudJob.created_at))
+        )
+    return or_(*disjuncts)
+
+
 def awaiting_candidate_clause(
     *,
     skipped_override: ColumnElement[bool] | None = None,
     done_override: ColumnElement[bool] | None = None,
     failed_override: ColumnElement[bool] | None = None,
 ) -> ColumnElement[bool]:
-    """Return the single-source awaiting-cloud candidate predicate (D-08/D-09).
+    """Return the single-source awaiting-cloud candidate predicate (D-08/D-09, phaze-8zf3w).
 
     A file is an awaiting-cloud candidate iff it carries a ``cloud_job(status='awaiting')`` sidecar
-    row AND is NOT analyze-in-flight AND has NOT domain-completed its analyze:
+    row AND is NOT analyze-in-flight AND no terminal analysis supersedes the hold:
 
-        ``and_(CloudJob.status == 'awaiting', ~inflight_clause(ANALYZE), ~domain_completed_clause(ANALYZE))``
+        ``and_(CloudJob.status == 'awaiting', ~inflight_clause(ANALYZE), ~hold_superseded_clause())``
 
-    -- the same three conjuncts, in the same order, as the two inline spellings this builder REPLACES
-    (``get_awaiting_cloud_count`` + ``get_cloud_staging_candidates`` in ``phaze.services.pipeline.jobs``), so the
-    card and the drain derive from ONE source and can NEVER disagree (D-08). A former third
-    consumer, ``recover_orphaned_work``'s ``_get_awaiting_cloud_ids``; 83-06 reversed D-09 and made the
-    drain the single owner of held files, so recovery now EXCLUDES awaiting-cloud files via a plain
-    ``cloud_job.status == 'awaiting'`` set rather than reusing this candidacy clause.)
+    The third conjunct was ``~domain_completed_clause(ANALYZE)`` until phaze-8zf3w. That made a hold
+    written over an already-analyzed file (a re-analysis, including every long-file hold
+    ``reenqueue-incomplete-analyses`` ever wrote) permanently undrainable: measured on real Postgres, a
+    held file with a completed or failed analysis row was never returned by the drain. See
+    :func:`hold_superseded_clause` for the attempt-relative rule that replaced it and why the first-pass
+    population is unaffected.
 
-    Composed ENTIRELY from the LOCKED :func:`inflight_clause` / :func:`domain_completed_clause`
-    builders verbatim (no re-spelled predicate) so the DERIV-04 equivalence guarantee holds. A file
+    The card and the drain still derive from this ONE builder and can never disagree (D-08). A file
     mid-local-analysis (which still carries an inert ``awaiting`` row until the D-14 reap seam) is
-    correctly excluded by ``~inflight_clause`` and never routed to a compute agent (D-08).
+    correctly excluded by ``~inflight_clause`` and never routed to a compute agent (D-08). (A former
+    consumer, ``recover_orphaned_work``'s ``_get_awaiting_cloud_ids``: 83-06 reversed D-09 and made the
+    drain the single owner of held files, so recovery EXCLUDES awaiting-cloud files via a plain
+    ``cloud_job.status == 'awaiting'`` set rather than reusing this candidacy clause.)
 
     Like :func:`dedup_resolved_clause`, this takes NO ``stage`` argument and is deliberately kept OUT
     of the ``Stage`` dispatch ladder (:func:`stage_status_case` et al.), so the equivalence test that
     raises on unknown stages does not pick it up (D-13). It needs only the AWAITING status literal (no
     ``backends.toml`` config), so it does not touch 83 D-12's pushing/pushed rejection (D-09).
 
-    Callers MUST provide the ``CloudJob`` ⋈ ``FileRecord`` join (INNER, on
-    ``CloudJob.file_id == FileRecord.id``) so the correlated ``~exists(... == FileRecord.id)`` inside
-    the composed builders resolves. The polled count may pass hashed membership predicates as
-    ``skipped_override`` / ``done_override`` / ``failed_override`` (forwarded to
-    :func:`domain_completed_clause`); the drain keeps the default correlated predicates.
+    Callers MUST provide the ``CloudJob``-to-``FileRecord`` join (INNER, on
+    ``CloudJob.file_id == FileRecord.id``) so the correlated predicates resolve. The polled count may
+    pass equivalent ``skipped_override`` / ``done_override`` / ``failed_override`` predicates
+    (forwarded to :func:`hold_superseded_clause`); the drain keeps the default correlated predicates.
     """
     return and_(
         CloudJob.status == CloudJobStatus.AWAITING.value,
         ~inflight_clause(Stage.ANALYZE),
-        ~domain_completed_clause(Stage.ANALYZE, skipped_override=skipped_override, done_override=done_override, failed_override=failed_override),
+        ~hold_superseded_clause(skipped_override=skipped_override, done_override=done_override, failed_override=failed_override),
     )
 
 

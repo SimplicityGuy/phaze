@@ -211,3 +211,110 @@ async def test_stranded_recovery_enqueues_only_selected_keys(
     assert "summary: reenqueued=2 skipped=0 errored=0 unreplayable=0" in capsys.readouterr().out
     assert recover.await_args.kwargs == {"force": True, "only_keys": keys}
     _stub_io.assert_awaited_once()
+
+
+# phaze-8zf3w: `phaze backfill reanalyze-completed` -- the wrapper only; behaviour is covered against real
+# Postgres in tests/integration/test_completed_reanalysis.py.
+
+
+def test_build_parser_reanalyze_completed_parses_cutoff_limit_and_repeatable_file_ids() -> None:
+    a, b = uuid.uuid4(), uuid.uuid4()
+    args = cli._build_parser().parse_args(
+        ["backfill", "reanalyze-completed", "--cutoff", "2026-12-01T00:00:00+00:00", "--limit", "12", "--file-id", str(a), "--file-id", str(b)]
+    )
+    assert args.backfill_command == "reanalyze-completed"
+    assert args.cutoff.isoformat() == "2026-12-01T00:00:00+00:00"
+    assert (args.limit, args.file_ids, args.apply) == (12, [a, b], False)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--cutoff", "2026-12-01T00:00:00"],  # naive
+        ["--cutoff", "yesterday"],
+        ["--cutoff", "2026-12-01T00:00:00+00:00", "--limit", "0"],
+        ["--cutoff", "2026-12-01T00:00:00+00:00", "--limit", "x"],
+        ["--cutoff", "2026-12-01T00:00:00+00:00", "--file-id", "not-a-uuid"],
+        [],  # --cutoff is required
+    ],
+)
+def test_build_parser_reanalyze_completed_refuses_bad_arguments(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli._build_parser().parse_args(["backfill", "reanalyze-completed", *argv])
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_completed_dry_run_prints_the_plan_in_a_read_only_transaction_and_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import UTC, datetime
+
+    statements: list[str] = []
+    rolled_back: list[bool] = []
+
+    class _Session:
+        async def execute(self, stmt: Any) -> None:
+            statements.append(str(stmt))
+
+        async def rollback(self) -> None:
+            rolled_back.append(True)
+
+    @asynccontextmanager
+    async def _fake_async_session() -> AsyncIterator[_Session]:
+        yield _Session()
+
+    plan = SimpleNamespace(lines=lambda: ["bucket A (...): 3 file(s) -- local=2 cloud=1", "bucket B (...): 0 file(s)"])
+    planner = AsyncMock(return_value=plan)
+    enqueuer = AsyncMock()
+    monkeypatch.setattr(cli, "async_session", _fake_async_session)
+    monkeypatch.setattr(cli, "plan_completed_reanalysis", planner)
+    monkeypatch.setattr(cli, "enqueue_completed_reanalysis", enqueuer)
+    cutoff = datetime(2026, 12, 1, tzinfo=UTC)
+
+    assert await cli._run_reanalyze_completed(cutoff=cutoff, file_ids=None, limit=12, apply=False) == 0
+
+    assert statements == ["SET TRANSACTION READ ONLY"]
+    assert rolled_back == [True]
+    planner.assert_awaited_once()
+    assert planner.await_args.kwargs == {"cutoff": cutoff, "file_ids": None, "limit": 12}
+    enqueuer.assert_not_awaited()
+    out = capsys.readouterr().out
+    assert "bucket A (...): 3 file(s) -- local=2 cloud=1" in out
+    assert "DRY RUN: nothing written" in out
+
+
+@pytest.mark.asyncio
+async def test_reanalyze_completed_apply_prints_each_outcome_and_a_bucketed_summary(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], _stub_io: AsyncMock
+) -> None:
+    from datetime import UTC, datetime
+
+    fid = uuid.uuid4()
+    outcome = ReanalysisOutcome(fid, "/m/a.mp3", "queued", bucket="A")
+
+    async def _enqueue(_session: Any, _state: Any, **kwargs: Any) -> tuple[Any, list[ReanalysisOutcome]]:
+        kwargs["on_outcome"](outcome)
+        return SimpleNamespace(lines=lambda: ["total: 1 file(s)"]), [outcome]
+
+    monkeypatch.setattr(cli, "enqueue_completed_reanalysis", _enqueue)
+
+    code = await cli._run_reanalyze_completed(cutoff=datetime(2026, 12, 1, tzinfo=UTC), file_ids=[fid], limit=None, apply=True)
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert f"  {fid}  A  queued" in out
+    assert "summary: A:queued=1" in out
+    _stub_io.assert_awaited_once()  # the task router is closed
+
+
+def test_main_dispatches_reanalyze_completed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``phaze backfill reanalyze-completed`` reaches its runner with the parsed arguments and returns its exit code."""
+    runner = AsyncMock(return_value=3)
+    monkeypatch.setattr(cli, "_run_reanalyze_completed", runner)
+    monkeypatch.setattr(cli, "configure_logging", lambda: None)
+
+    assert cli.main(["backfill", "reanalyze-completed", "--cutoff", "2026-12-01T00:00:00+00:00", "--apply"]) == 3
+
+    kwargs = runner.await_args.kwargs
+    assert (kwargs["file_ids"], kwargs["limit"], kwargs["apply"]) == (None, None, True)
+    assert kwargs["cutoff"].isoformat() == "2026-12-01T00:00:00+00:00"

@@ -26,6 +26,7 @@ from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.services.stage_status import (
     awaiting_candidate_clause,
     domain_completed_clause,
+    hold_superseded_clause,
     inflight_clause,
 )
 
@@ -51,17 +52,32 @@ def test_awaiting_candidate_clause_is_a_three_conjunct_and() -> None:
 
 
 def test_awaiting_candidate_clause_composes_locked_builders_verbatim() -> None:
-    """Byte-identical to ``and_(status==AWAITING, ~inflight(ANALYZE), ~domain_completed(ANALYZE))``.
+    """Byte-identical to ``and_(status==AWAITING, ~inflight(ANALYZE), ~hold_superseded())``.
 
-    Mutation guard: a divergent conjunct order, a dropped ``~domain_completed_clause``, or a
-    re-spelled inline predicate would change the compiled SQL and flip this RED.
+    Mutation guard: a divergent conjunct order, a dropped third conjunct, or a re-spelled inline
+    predicate would change the compiled SQL and flip this RED. phaze-8zf3w replaced the third
+    conjunct ``~domain_completed_clause(ANALYZE)`` with the attempt-relative ``~hold_superseded_clause()``.
     """
     expected = and_(
         CloudJob.status == CloudJobStatus.AWAITING.value,
         ~inflight_clause(Stage.ANALYZE),
-        ~domain_completed_clause(Stage.ANALYZE),
+        ~hold_superseded_clause(),
     )
     assert _sql(awaiting_candidate_clause()) == _sql(expected)
+
+
+def test_hold_superseded_clause_is_relative_to_the_chain_start() -> None:
+    """phaze-8zf3w: the done/failed disjuncts compare against ``cloud_job.created_at``, never bare existence.
+
+    Mutation guard: reverting to ``analysis_completed_at IS NOT NULL`` (the domain_completed form) or
+    comparing against the mutable ``updated_at`` changes the compiled SQL.
+    """
+    sql = _sql(hold_superseded_clause())
+    assert "analysis.analysis_completed_at >= cloud_job.created_at" in sql
+    assert "analysis.failed_at >= cloud_job.created_at" in sql
+    assert "updated_at" not in sql
+    assert "stage_skip" in sql  # force-skip stays unconditional
+    assert _sql(hold_superseded_clause()) != _sql(domain_completed_clause(Stage.ANALYZE))
 
 
 def test_awaiting_candidate_clause_encodes_the_awaiting_status_literal() -> None:

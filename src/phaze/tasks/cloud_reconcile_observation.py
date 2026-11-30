@@ -20,8 +20,6 @@ from phaze.services import kube_staging
 
 
 if TYPE_CHECKING:
-    import uuid
-
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from phaze.config_backends import KubeConfig
@@ -283,7 +281,18 @@ async def observe_pod_wedge_reason(job: Any, name: str, kube: KubeConfig) -> Wed
     return classify_pod_wedge(job, pods, now=datetime.now(UTC))
 
 
-async def observe_analysis_completed(session: AsyncSession, file_id: uuid.UUID) -> bool:
-    """Return whether the authoritative analysis callback already completed for ``file_id``."""
-    completed_at = (await session.execute(select(AnalysisResult.analysis_completed_at).where(AnalysisResult.file_id == file_id))).scalar_one_or_none()
-    return completed_at is not None
+async def observe_analysis_completed(session: AsyncSession, cloud_job: CloudJob) -> bool:
+    """Return whether the authoritative analysis callback completed THIS cloud chain's file.
+
+    A completion counts only when it is not older than ``cloud_job.created_at`` (phaze-8zf3w). A
+    re-analysis hold is written over a file that already has a completed analysis; reading bare
+    ``analysis_completed_at IS NOT NULL`` would take that OLD result for the callback of the current
+    attempt, so a vanished Job would be recorded SUCCEEDED with no re-analysis done and a wedged pod
+    would never be terminalized. ``created_at`` is the same chain epoch the drain's
+    :func:`~phaze.services.stage_status.hold_superseded_clause` reads. A first-pass file is unaffected:
+    its only completion is the callback of an attempt that started after the row was created.
+    """
+    completed_at = (
+        await session.execute(select(AnalysisResult.analysis_completed_at).where(AnalysisResult.file_id == cloud_job.file_id))
+    ).scalar_one_or_none()
+    return completed_at is not None and completed_at >= cloud_job.created_at

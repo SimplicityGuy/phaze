@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from phaze.runtime_config import current as current_runtime_config
 from phaze.schemas.agent_tasks import ProcessFilePayload
+from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
 
 
 if TYPE_CHECKING:
@@ -88,6 +89,7 @@ async def enqueue_process_file(
     *,
     expected_sha256: str | None = None,
     scratch_path: str | None = None,
+    reanalysis: bool = False,
 ) -> Any:
     """Enqueue ONE ``process_file`` job with the deterministic key + full payload + policy.
 
@@ -99,6 +101,12 @@ async def enqueue_process_file(
     ``ProcessFilePayload.model_validate`` (``extra="forbid"``) accepts it. Mirrors the working
     ``agent_files.py`` pattern -- the former routing bug enqueued only ``file_id`` and
     dead-lettered every job.
+
+    ``reanalysis=True`` (phaze-8zf3w) marks the job with SAQ's own ``Job.meta`` so the
+    ``apply_stage_control`` hook queues it at a LOWER priority than every first-pass job of the
+    stage (:data:`~phaze.tasks._shared.stage_control.REANALYSIS_PRIORITY_OFFSET`). ``meta`` is a
+    ``saq.Job`` field, not a function argument: SAQ splits it out of ``job.kwargs`` at enqueue, so
+    the payload the agent validates is byte-identical either way.
 
     Returns whatever ``queue.enqueue`` returns: a ``saq.Job`` normally, or ``None``
     when SAQ deduped the deterministic key (the file is already in-flight) -- so the
@@ -157,5 +165,8 @@ async def enqueue_process_file(
         # worker_max_retries(4). retries=2 is honored and stays in the locked 1-2 band,
         # killing the 4x re-analysis churn from the long-file incident (RESEARCH Pitfall 2).
         retries=2,
+        # phaze-8zf3w: a Job field (never a payload kwarg) -- see the docstring. Omitted entirely on a
+        # first pass so the serialized job stays byte-identical to before.
+        **({"meta": {REANALYSIS_META_KEY: True}} if reanalysis else {}),
         **payload.model_dump(mode="json"),
     )

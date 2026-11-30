@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import uuid
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from phaze.models.analysis import AnalysisResult
@@ -504,7 +504,9 @@ async def test_wedged_pod_with_landed_callback_is_not_terminalized(session: Asyn
     """
     _patch_cap(monkeypatch, cap=3)
     fid, name = await _seed(session, status=CloudJobStatus.RUNNING.value)
-    session.add(AnalysisResult(file_id=fid, analysis_completed_at=datetime.now(UTC).replace(tzinfo=None)))
+    session.add(
+        AnalysisResult(file_id=fid, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
     await session.commit()
     queue = DedupFakeQueue("controller")
     _, _, dj, s3 = _patch_seam(
@@ -642,7 +644,9 @@ async def test_stale_phantom_row_with_landed_callback_records_success(session: A
     """A phantom whose callback landed anyway (it keys off file_id, not the Job) finalizes as SUCCEEDED."""
     _patch_cap(monkeypatch, cap=3)
     fid = await _seed_phantom(session, status=CloudJobStatus.RUNNING.value)
-    session.add(AnalysisResult(file_id=fid, analysis_completed_at=datetime.now(UTC).replace(tzinfo=None)))
+    session.add(
+        AnalysisResult(file_id=fid, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
     await session.commit()
     await _backdate(session, fid, reconcile_mod.PENDING_SUBMIT_CONFIRMATION_SECONDS + 60)
     _, _, dj, s3 = _patch_seam(monkeypatch, get_job=GetJobSpy(None))

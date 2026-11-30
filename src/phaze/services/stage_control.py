@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any, cast as type_cast
 
 from sqlalchemy import text
 
-from phaze.tasks._shared.stage_control import SENTINEL, STAGE_TO_FUNCTION
+from phaze.tasks._shared.stage_control import REANALYSIS_PRIORITY_OFFSET, SENTINEL, STAGE_TO_FUNCTION
 
 
 if TYPE_CHECKING:
@@ -44,7 +44,12 @@ if TYPE_CHECKING:
 
 # Static, bound-param SQL (no user input interpolated -- T-37-01). ``:pfx`` carries the
 # allowlisted key prefix; ``:p`` / ``:s`` carry the new priority / sentinel.
-_SET_PRIORITY_SQL = text("UPDATE saq_jobs SET priority = :p WHERE status = 'queued' AND key LIKE :pfx")
+# phaze-8zf3w: a re-analysis job sits in the band ``priority >= REANALYSIS_PRIORITY_OFFSET`` (stage
+# priorities are CHECK-bounded to 0..100), so a move re-applies the offset to that band instead of
+# flattening re-analysis jobs onto first-pass priority.
+_SET_PRIORITY_SQL = text(
+    "UPDATE saq_jobs SET priority = :p + CASE WHEN priority >= :off THEN :off ELSE 0 END WHERE status = 'queued' AND key LIKE :pfx"
+)
 _PAUSE_SQL = text("UPDATE saq_jobs SET scheduled = :s WHERE status = 'queued' AND key LIKE :pfx")
 # Resume is sentinel-guarded: only rows pause parked (scheduled == SENTINEL) are un-parked,
 # so a genuine retry backoff (scheduled = now + delay, never == SENTINEL) is never clobbered.
@@ -94,9 +99,13 @@ def _key_prefix(stage: str) -> str:
 
 
 async def set_stage_priority(session: AsyncSession, stage: str, new_priority: int) -> None:
-    """Reorder the queued backlog for ``stage`` to ``new_priority`` (lower dequeues sooner)."""
+    """Reorder the queued backlog for ``stage`` to ``new_priority`` (lower dequeues sooner).
+
+    Re-analysis jobs keep their offset (phaze-8zf3w): they move to ``new_priority +
+    REANALYSIS_PRIORITY_OFFSET``, so they stay behind every first-pass job of the stage.
+    """
     pfx = _key_prefix(stage)
-    await session.execute(_SET_PRIORITY_SQL, {"p": new_priority, "pfx": pfx})
+    await session.execute(_SET_PRIORITY_SQL, {"p": new_priority, "pfx": pfx, "off": REANALYSIS_PRIORITY_OFFSET})
 
 
 async def pause_stage(session: AsyncSession, stage: str) -> None:
