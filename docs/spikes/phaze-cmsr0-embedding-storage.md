@@ -20,7 +20,7 @@ If phaze stores one embedding per analysis window (and possibly per 15 s sub-win
 
 **Data.** Synthetic: 20,000 rows (200 files x 100 windows), 1280-d unit-normalised Gaussian vectors, seeded. No production connection, no archive audio, no archive identifiers. Size per row is flat in the row count for fixed-width types (E6 of `phaze-ytgo.6` measured this), so per-row constants are measured once and multiplied. Synthetic random vectors are the **incompressible, worst-case** input for TOAST compression and for parquet encodings, and a **harder-than-real** case for ANN recall (`phaze-ytgo.6` E5: ~10 recall points).
 
-**Shapes measured**, all in an identical child table `(file_id uuid, window_index int, emb ...)` with primary key `(file_id, window_index)`, the `analysis_subwindow` shape of the 0026 record:
+**Shapes measured**, all in an identical child table `(file_id uuid, window_index int, emb ...)` with primary key `(file_id, window_index)`, the `analysis_subwindow` shape of the ADR-0026 (sub-window mood and beat grid) record:
 
 | Shape | Column |
 |---|---|
@@ -39,7 +39,7 @@ FROM metadata WHERE duration IS NOT NULL;
 
 No growth case is given: there is no stated basis for one. Previously recorded figures (11,492.2 h on 2026-07-28; a 120,429.1 h set-like inventory in `docs/spikes/phaze-5rhjq-collapse-ratio.md`) are superseded by this measurement.
 
-Rows per audio hour by tier: coarse 180 s = **20**; fine 30 s = **120**; sub-window 15 s = **240** (the 0026 record's slice length). Rows = hours x rows/hour. These are the row counts of an exhaustive pass over every file with a duration; they are upper bounds on today's stored windows, since analysis has strided long files (`phaze-ytgo.6` E2: 97.5% coarse and 51.5% fine coverage when measured).
+Rows per audio hour by tier: coarse 180 s = **20**; fine 30 s = **120**; sub-window 15 s = **240** (the ADR-0026 (sub-window mood and beat grid) slice length). Rows = hours x rows/hour. These are the row counts of an exhaustive pass over every file with a duration; they are upper bounds on today's stored windows, since analysis has strided long files (`phaze-ytgo.6` E2: 97.5% coarse and 51.5% fine coverage when measured).
 
 ## Evidence
 
@@ -61,13 +61,13 @@ Compression gave nothing on random data (the float16 parquet saving over the raw
 
 ### E2. Archive size, derived
 
-Multiplication of E1's measured per-row bytes by the row counts at **121,572.3 h**, decimal GB (1 GB = 10^9 B). Index = HNSW (m=16, ef_construction=64).
+Multiplication of E1's measured per-row bytes by the row counts at **121,572.3 h**, decimal GB (1 GB = 10^9 B); the last column is decimal KB (1 KB = 10^3 B), rows per audio hour x E1's bytes per row (for example 20 x 2,890.1 B = 57.8 KB). Index = HNSW (m=16, ef_construction=64).
 
 | Tier | Rows | `bytea` / `halfvec` data | `vector` / `real[]` data | HNSW on `halfvec` | HNSW on `vector` | parquet f16 | Per audio hour (`halfvec` / `vector`) |
 |---|---|---|---|---|---|---|---|
-| Coarse 180 s | 2,431,446 | **7.03 GB** | 15.38 GB | 9.96 GB | 19.92 GB | 5.87 GB | 56.4 / 123.6 KB |
-| Fine 30 s | 14,588,676 | **42.16 GB** | 92.29 GB | 59.76 GB | 119.52 GB | 35.25 GB | 338.7 / 741.4 KB |
-| Sub-window 15 s | 29,177,352 | **84.33 GB** | 184.58 GB | 119.52 GB | 239.03 GB | 70.50 GB | 677.4 / 1,482.7 KB |
+| Coarse 180 s | 2,431,446 | **7.03 GB** | 15.38 GB | 9.96 GB | 19.92 GB | 5.87 GB | 57.8 / 126.5 KB |
+| Fine 30 s | 14,588,676 | **42.16 GB** | 92.29 GB | 59.76 GB | 119.52 GB | 35.25 GB | 346.8 / 759.2 KB |
+| Sub-window 15 s | 29,177,352 | **84.33 GB** | 184.58 GB | 119.52 GB | 239.03 GB | 70.50 GB | 693.6 / 1,518.3 KB |
 
 A **file-level pooled vector** (one mean vector per file, an option rather than a tier) is 101,000 rows x 2,890.1 B = **0.29 GB**.
 
@@ -108,7 +108,7 @@ At 121,572.3 h, **window-level "sounds like" and window-level dedup both need an
 
 **Today the repo has no vector support, and the shared harness cannot create it.** Measured on the harness container: `pg_available_extensions` returns no `vector` row on `phaze-test-db` (`postgres:18-alpine`); on production, `phaze-ytgo.6` E1 measured the same. The test database is built with `Base.metadata.create_all` (`tests/conftest.py:363`), and no test fixture or provisioning script creates an extension today (`pg_trgm` is created only by the baseline migration, `alembic/versions/039_baseline_schema.py`, and exercised in `tests/integration/test_migrations/test_baseline_schema.py`).
 
-**pgvector (`vector` / `halfvec`)** changes these files, 9 distinct files plus 1 new:
+**pgvector (`vector` / `halfvec`)** changes these files, 11 existing files plus 1 new (rows 7 and 9 name more than one file):
 
 | # | File | Change |
 |---|---|---|
@@ -123,11 +123,11 @@ At 121,572.3 h, **window-level "sounds like" and window-level dedup both need an
 | 9 | `scripts/benchmark-db.sh`, `scripts/test-db-gc.sh` | image argument and age-clock comments that name the current image |
 | + | one Alembic migration | `CREATE EXTENSION IF NOT EXISTS vector` first; requires a role allowed to create the extension |
 
-Count: **10 files touched (9 existing + 1 new Dockerfile) plus 1 migration**, and **3 environments** (production compose, **2** CI service containers, the local harness plus the integration harness). `docker-compose.dev.yml`, `docker-compose.agent.yml` and `docker-compose.cloud-agent.yml` have no postgres service and do not change. Operationally it also adds a build-memory rule: an HNSW build needs `maintenance_work_mem` above the graph size (8,192.4 B/row `vector`, 4,096.4 `halfvec`) or it either fails on `/dev/shm` or crawls (`phaze-ytgo.6` E9).
+Count: **12 files touched (11 existing + 1 new Dockerfile) plus 1 migration** (existing, by row: 1 each in rows 2 to 6 and 8, 3 in row 7, 2 in row 9, so 6 + 3 + 2 = 11), and **5 environments of three kinds** (production compose, 1; CI, **2** service containers; local, the test harness and the integration harness, 2). `docker-compose.dev.yml`, `docker-compose.agent.yml` and `docker-compose.cloud-agent.yml` have no postgres service and do not change. Operationally it also adds a build-memory rule: an HNSW build needs `maintenance_work_mem` above the graph size (8,192.4 B/row `vector`, 4,096.4 `halfvec`) or it either fails on `/dev/shm` or crawls (`phaze-ytgo.6` E9).
 
-**float16 `bytea`** changes **no infrastructure**. It needs one Alembic migration creating the child table (as `095` did for the 0026 tables), one model, and a codec (`numpy.float16` `tobytes` / `frombuffer`, endianness fixed to little). No compose, CI, harness, image or role change.
+**float16 `bytea`** changes **no infrastructure**. It needs one Alembic migration creating the child table (as `alembic/versions/098_subwindow_mood_and_beat_grid.py` did for the ADR-0026 (sub-window mood and beat grid) tables), one model, and a codec (`numpy.float16` `tobytes` / `frombuffer`, endianness fixed to little). No compose, CI, harness, image or role change.
 
-**Exported columnar file (parquet or `.npy`)** needs no change to Postgres, compose or the harness, but it is **not a store**: it adds a writer job, a file location and a refresh policy; it has no transactional link to `files`, so the lifecycle the 0026 record requires (cascade on file delete, `invalidate_content_state` on changed bytes, `_merge_children` on duplicate merge) would have to be re-implemented in file form. It adds a reader dependency (pyarrow, or DuckDB) that phaze does not have today; this spike used pyarrow only in a throwaway environment.
+**Exported columnar file (parquet or `.npy`)** needs no change to Postgres, compose or the harness, but it is **not a store**: it adds a writer job, a file location and a refresh policy; it has no transactional link to `files`, so the lifecycle the ADR-0026 (sub-window mood and beat grid) record requires (cascade on file delete, `invalidate_content_state` on changed bytes, `_merge_children` on duplicate merge) would have to be re-implemented in file form. It adds a reader dependency (pyarrow, or DuckDB) that phaze does not have today; this spike used pyarrow only in a throwaway environment.
 
 ## Verdict
 
@@ -135,19 +135,19 @@ Count: **10 files touched (9 existing + 1 new Dockerfile) plus 1 migration**, an
 
 Re-check of the first version against the corrected scale, claim by claim:
 
-1. **Size is still not the discriminator, and the coarse tier is still affordable.** `bytea` and `halfvec` are the same bytes (2,890.1 B/row): coarse **7.03 GB**, fine **42.16 GB**, 15 s **84.33 GB**. Holds. Coarse-first still holds on size and on the 0026 record's argument that no consumer yet needs a finer embedding; fine and 15 s now cost 42 and 84 GB of data (60 and 120 GB more of HNSW if indexed) and stay deferred.
+1. **Size is still not the discriminator, and the coarse tier is still affordable.** `bytea` and `halfvec` are the same bytes (2,890.1 B/row): coarse **7.03 GB**, fine **42.16 GB**, 15 s **84.33 GB**. Holds. Coarse-first still holds on size and on the ADR-0026 (sub-window mood and beat grid) record's argument that no consumer yet needs a finer embedding; fine and 15 s now cost 42 and 84 GB of data (60 and 120 GB more of HNSW if indexed) and stay deferred.
 2. **"Only interactive similarity needs an index, and at coarse it does not" FAILS.** Exact window-level kNN at the coarse tier is ~0.90 s in SQL and ~0.66 s app-side with a 6.22 GB resident matrix, against a 200 ms budget. The first version put it at ~85 ms and ~62 ms. A coarse-tier "sounds like this window" query therefore needs pgvector (`halfvec` + HNSW: 7.03 GB data + 9.96 GB graph = **17.0 GB**).
 3. **"Dedup does not need an index" FAILS at window level**: exact all-pairs is 14.7 h at coarse. It still holds at **file level** (~92 s for 101,000 vectors), and file-level pooling needs no extension: 0.29 GB, ~37 ms exact scan in SQL.
 4. **"`bytea` converts losslessly to `halfvec` later" HOLDS** and is now the decisive reason to start with `bytea`: the 7.03 GB table converts server-side in one pass whenever an index is wanted, with no information loss.
 
-So the choice turns on a requirement, not on size: **file-level similarity and dedup need no new infrastructure; window-level similarity at the coarse tier or finer needs pgvector** (10 files, a published image, a harness change; E5) plus a build memory budget near the 9.96 GB graph (`phaze-ytgo.6` E9) and a re-read of free disk.
+So the choice turns on a requirement, not on size: **file-level similarity and dedup need no new infrastructure; window-level similarity at the coarse tier or finer needs pgvector** (12 files plus 1 migration, a published image, a harness change; E5) plus a build memory budget near the 9.96 GB graph (`phaze-ytgo.6` E9) and a re-read of free disk.
 
 ## Recommendation
 
-1. **Store** one row per coarse window in a child table keyed `(file_id, window_index)` with `emb bytea NOT NULL` (1280 x float16, little-endian, fixed length; 7.03 GB at 121,572.3 h). Follow the 0026 record: no FK to `analysis_window`, `ON DELETE CASCADE` on `files`, deleted by `invalidate_content_state`, moved by `_merge_children`, replaced wholesale on re-analysis. Add `CHECK (octet_length(emb) = 2560)`, and store the dimension and model id so a model change cannot be misread. Do **not** put the vector on `analysis_window` itself.
+1. **Store** one row per coarse window in a child table keyed `(file_id, window_index)` with `emb bytea NOT NULL` (1280 x float16, little-endian, fixed length; 7.03 GB at 121,572.3 h). Follow the ADR-0026 (sub-window mood and beat grid) record: no FK to `analysis_window`, `ON DELETE CASCADE` on `files`, deleted by `invalidate_content_state`, moved by `_merge_children`, replaced wholesale on re-analysis. Add `CHECK (octet_length(emb) = 2560)`, and store the dimension and model id so a model change cannot be misread. Do **not** put the vector on `analysis_window` itself.
 2. **Add a file-level pooled vector** (one row per file, `bytea`, 0.29 GB) if the decision bead wants file-level "sounds like" or dedup: it serves both with no extension (exact scan ~37 ms, all-pairs ~92 s, both scaled from measurements at 20,000 and 150,000 rows). How it should be pooled, and whether a mean of window vectors keeps duplicate detection quality, is **not measured** here.
-3. **Make pgvector an explicit decision for the decision bead**, keyed to this question: *is window-level similarity across the archive (which window of which set sounds like this one) a requirement?* If yes, adopt pgvector at the coarse tier: `halfvec(1280)` (never `vector`), HNSW `m=16, ef_construction=64`, the 10-file change set in E5, a published Postgres image first, `maintenance_work_mem` above the 9.96 GB graph and a larger `shm_size`, after re-reading free disk (17.0 GB at coarse). If no, do not adopt it. Either way the `bytea` table stays the system of record and converts in place.
-4. **Defer the fine (30 s) and 15 s tiers.** 42.16 GB and 84.33 GB of data, 14,588,676 and 29,177,352 rows, and 102 GB / 204 GB with an index. At the 15 s tier 0026 already adds 29,177,352 mood rows; no consumer needs a per-15 s embedding. An exact window-level scan is 5.4 s and 10.8 s there, and HNSW at fine would not build on the benchmark hardware of `phaze-ytgo.6` (E9).
+3. **Make pgvector an explicit decision for the decision bead**, keyed to this question: *is window-level similarity across the archive (which window of which set sounds like this one) a requirement?* If yes, adopt pgvector at the coarse tier: `halfvec(1280)` (never `vector`), HNSW `m=16, ef_construction=64`, the change set in E5 (12 files plus 1 migration), a published Postgres image first, `maintenance_work_mem` above the 9.96 GB graph and a larger `shm_size`, after re-reading free disk (17.0 GB at coarse). If no, do not adopt it. Either way the `bytea` table stays the system of record and converts in place.
+4. **Defer the fine (30 s) and 15 s tiers.** 42.16 GB and 84.33 GB of data, 14,588,676 and 29,177,352 rows, and 102 GB / 204 GB with an index. At the 15 s tier ADR-0026 (sub-window mood and beat grid) already adds 29,177,352 mood rows; no consumer needs a per-15 s embedding. An exact window-level scan is 5.4 s and 10.8 s there, and HNSW at fine would not build on the benchmark hardware of `phaze-ytgo.6` (E9).
 5. **Do not use `real[]`.** Float32 size, no distance operator, slowest fetch.
 6. **Columnar export** (parquet float16, 2,416.1 B/row, 5.87 GB at coarse) only as an offline dump, never the system of record. Its exact all-pairs cost is the same O(n^2).
 
@@ -164,4 +164,4 @@ So the choice turns on a requirement, not on size: **file-level similarity and d
 
 ## The general form
 
-Two lessons, one recorded here and one from this revision. First, an extension's cost is not its bytes: float16 in an ordinary column and in an extension type are the same bytes (2,890.1 B per row), and what differs is the number of environments that must agree on an image. Second, **a spike's verdict is a function of its scale input, and a scale taken from an old record is a claim**: the first version's verdict was correct at 11,492.2 h and wrong at 121,572.3 h, because two of its four reasons depended on a row count that had moved 10.6x. Sizes scaled linearly and survived; latencies and all-pairs costs scaled with the row count (or its square) and did not. Query the scale at the time of the decision, and re-run each verdict claim against it. This sits beside the 0026 record's attribution lesson and CLAUDE.md's rule that a belief carried from another time or system is a claim, not knowledge.
+Two lessons, one recorded here and one from this revision. First, an extension's cost is not its bytes: float16 in an ordinary column and in an extension type are the same bytes (2,890.1 B per row), and what differs is the number of environments that must agree on an image. Second, **a spike's verdict is a function of its scale input, and a scale taken from an old record is a claim**: the first version's verdict was correct at 11,492.2 h and wrong at 121,572.3 h, because two of its four reasons depended on a row count that had moved 10.6x. Sizes scaled linearly and survived; latencies and all-pairs costs scaled with the row count (or its square) and did not. Query the scale at the time of the decision, and re-run each verdict claim against it. This sits beside the ADR-0026 (sub-window mood and beat grid) record's attribution lesson and CLAUDE.md's rule that a belief carried from another time or system is a claim, not knowledge.
