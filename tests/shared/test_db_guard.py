@@ -11,6 +11,10 @@ are specifically defended against, because both were live defects:
 
 from __future__ import annotations
 
+from pathlib import Path
+import runpy
+from typing import Any
+
 import pytest
 
 from tests.db_guard import (
@@ -23,6 +27,17 @@ from tests.db_guard import (
     require_test_database,
     resolve_test_dsn,
 )
+
+
+def _load_guard() -> dict[str, Any]:
+    # A fresh namespace leaves the guard already imported by the live session unchanged.
+    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "db_guard.py"))
+
+
+@pytest.fixture
+def unconfigured_guard(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.delenv("PHAZE_TEST_DB_PORT", raising=False)
+    return _load_guard()
 
 
 @pytest.mark.parametrize(
@@ -92,14 +107,28 @@ def test_valid_test_database_returns_its_name() -> None:
     assert name == "phaze_test_m7ya"
 
 
-def test_default_dsn_targets_the_test_port_not_the_dev_port() -> None:
+def test_default_dsn_targets_the_test_port_not_the_dev_port(unconfigured_guard: dict[str, Any]) -> None:
     """phaze-osgt: bare ``uv run pytest`` must never resolve to 5432.
 
     5432 is where the justfile says the DEVELOPER's database lives. These fixtures create and
     drop schema, so resolving there is a data-loss shape, not merely a confusing error.
     """
-    assert ":5433/" in DEFAULT_TEST_DATABASE_URL
-    assert ":5432/" not in DEFAULT_TEST_DATABASE_URL
+    assert ":5433/" in unconfigured_guard["DEFAULT_TEST_DATABASE_URL"]
+    assert ":5432/" not in unconfigured_guard["DEFAULT_TEST_DATABASE_URL"]
+
+
+@pytest.mark.parametrize("port", ["15433", "25433"])
+def test_explicit_harness_port_is_honoured_without_changing_the_live_session(port: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PHAZE_TEST_DB_PORT", port)
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("PHAZE_QUEUE_URL", raising=False)
+    guard = _load_guard()
+
+    assert guard["DEFAULT_TEST_DATABASE_URL"] == f"postgresql+asyncpg://phaze:phaze@localhost:{port}/phaze_test"
+    assert guard["integration_dsns"]() == (
+        f"postgresql://phaze:phaze@localhost:{port}/phaze_test",
+        f"postgresql+asyncpg://phaze:phaze@localhost:{port}/phaze_test",
+    )
 
 
 def test_default_dsn_is_itself_accepted_by_the_guard() -> None:
@@ -135,12 +164,12 @@ def test_integration_dsns_describe_the_same_database(monkeypatch: pytest.MonkeyP
     assert database_name(broker) == database_name(sa) == "phaze_laqf_test"
 
 
-def test_integration_dsns_default_is_a_valid_test_target(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_integration_dsns_default_is_a_valid_test_target(monkeypatch: pytest.MonkeyPatch, unconfigured_guard: dict[str, Any]) -> None:
     """The old copy-pasted fallback named database ``phaze`` -- not a test name at all."""
     monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
     monkeypatch.delenv("PHAZE_QUEUE_URL", raising=False)
 
-    broker, sa = integration_dsns()
+    broker, sa = unconfigured_guard["integration_dsns"]()
 
     assert database_name(broker) == database_name(sa) == "phaze_test"
     assert ":5433/" in broker and ":5433/" in sa
