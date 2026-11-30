@@ -6,13 +6,22 @@ while dominant_style carries the duration-modal label. A score dictionary remain
 for rolling-upgrade agents.
 """
 
-from typing import Any, Literal
+from collections.abc import Iterable, Mapping
+import math
+from typing import Annotated, Any, Literal
 import uuid
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from phaze.schemas.wire_bounds import INT32_MAX
+from phaze.services.analysis_embeddings import (
+    decode_embedding,
+    record_embedding_drop,
+)
+from phaze.services.beat_grid import stored_beat_grid
+from phaze.services.grid_drops import record_grid_drop
 from phaze.services.pg_text import find_pg_unsafe_json_reason
+from phaze.services.set_projection import MOOD_ORDER
 
 
 def _reject_pg_unsafe_json(v: object, info: ValidationInfo) -> object:
@@ -105,6 +114,192 @@ class StyleScore(BaseModel):
     score: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
 
     _reject_pg_unsafe_name = field_validator("name", mode="after")(_reject_pg_unsafe_json)
+
+
+class SubwindowPayload(BaseModel):
+    """One 15 s mood slice of a coarse window (``analysis_subwindow``; docs/design/0026-subwindow-mood-and-beat-grid.md).
+
+    ``mood_scores`` is positional in ``MOOD_ORDER`` and ``None`` for a slice no patch centre falls in.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    window_index: int = Field(ge=0, le=INT32_MAX)
+    sub_index: int = Field(ge=0, le=INT32_MAX)
+    start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    # Finite like every other float on the wire (phaze-7hcgn.5 finding G): NaN or inf reaches the float[] column and
+    # every mean the river and the segments take over it.
+    mood_scores: list[Annotated[float, Field(allow_inf_nan=False)] | None] | None = Field(default=None, max_length=len(MOOD_ORDER))
+
+    @model_validator(mode="after")
+    def _span_and_vector_shape(self) -> "SubwindowPayload":
+        if self.end_sec <= self.start_sec:
+            raise ValueError("end_sec must be greater than start_sec")
+        if self.mood_scores is not None and len(self.mood_scores) != len(MOOD_ORDER):
+            raise ValueError(f"mood_scores must hold {len(MOOD_ORDER)} values (MOOD_ORDER) or be null")
+        return self
+
+
+# DoS bounds on work-per-request (wire_bounds rule 7), not column widths: 15 s slices of a 24 h file are 5,760;
+# a 24 h file at 300 BPM is 432,000 beats.
+MAX_SUBWINDOWS = 50000
+MAX_BEATS = 600000
+MAX_BEAT_GAPS = 50000
+
+
+class BeatGridPayload(BaseModel):
+    """A file's stitched beat grid (``analysis_beat_grid``). ``beat_count`` is derived server-side, never sent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    beats: list[float] = Field(max_length=MAX_BEATS)
+    gaps: list[list[float]] = Field(default_factory=list, max_length=MAX_BEAT_GAPS)
+
+    @field_validator("beats")
+    @classmethod
+    def _beats_ascending_and_stored(cls, value: list[float]) -> list[float]:
+        # Raises ValueError (422) on a duplicate/backwards beat; rounding is idempotent on an agent's already-rounded values.
+        # Whole-list checks in C (phaze-7hcgn.4): this runs synchronously in the request path on up to MAX_BEATS beats.
+        if not all(map(math.isfinite, value)) or (value and min(value) < 0.0):
+            raise ValueError("beats must be finite and non-negative")
+        return stored_beat_grid(value)
+
+    @field_validator("gaps")
+    @classmethod
+    def _gaps_are_spans(cls, value: list[list[float]]) -> list[list[float]]:
+        for span in value:
+            if len(span) != 2 or not all(math.isfinite(x) and x >= 0.0 for x in span) or span[1] <= span[0]:
+                raise ValueError("each gap must be a [start_sec, end_sec] pair with end > start")
+        return value
+
+
+#: One embedding per COARSE window: a DoS bound on work-per-request (wire_bounds rule 7), not a storage limit. A 24 h file at
+#: 180 s coarse windows is 480, so 5,000 admits ten times that; at ~3.4 kB a window the largest body is ~17 MB.
+MAX_EMBEDDING_WINDOWS = 5000
+#: base64 of 1280 float16 values: ceil(2560 / 3) * 4 characters. The cap refuses a longer string before it is decoded.
+EMBEDDING_VECTOR_CHARS = 3416
+
+
+class EmbeddingWindowPayload(BaseModel):
+    """One coarse window's pooled embedding on the wire: its index and base64 little-endian float16 bytes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    window_index: int = Field(ge=0, le=INT32_MAX)
+    vector: str = Field(max_length=EMBEDDING_VECTOR_CHARS)
+
+    @field_validator("vector")
+    @classmethod
+    def _vector_decodes_to_the_fixed_shape(cls, value: str) -> str:
+        decode_embedding(value)  # ValueError (422) on bad base64 or a wrong byte length, so storage can never see one
+        return value
+
+
+class EmbeddingsPayload(BaseModel):
+    """The ``embeddings`` value of ``analyze_file``'s result, as the completion PUT carries it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1, max_length=64)  # analysis_embedding.model is String(64)
+    output: str | None = Field(default=None, max_length=64)
+    dim: Literal[1280] = 1280  # == EMBEDDING_DIM; pinned by test_embedding_wire_literals_match_the_codec
+    format: Literal["float16le-base64"] = "float16le-base64"
+    windows: list[EmbeddingWindowPayload] = Field(max_length=MAX_EMBEDDING_WINDOWS)
+
+    @field_validator("windows")
+    @classmethod
+    def _window_indexes_are_unique(cls, value: list[EmbeddingWindowPayload]) -> list[EmbeddingWindowPayload]:
+        if len({w.window_index for w in value}) != len(value):
+            raise ValueError("embedding window indexes must be unique")
+        return value
+
+
+def grid_payload_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The optional grid fields of an :class:`AnalysisWritePayload`, from an ``analyze_file`` result.
+
+    Both producers (the worker lane's ``process_file`` and the pod lane's job runner) build their PUT body
+    through this one helper (phaze-7hcgn.4). The keys are present only when the child ran with
+    ``include_grids`` (phaze-ek9zf; an older child image omits both). A field is set ONLY when present: an
+    unset field is dropped by ``exclude_unset``, so a run without grids sends exactly the body it always
+    did (a ``null`` key would be an unknown field to a server that predates them).
+
+    **A grid that fails validation is dropped, never fatal (phaze-7hcgn.5 finding A).** This runs after a finished,
+    possibly hours-long analysis; letting a grid's ``ValidationError`` escape would abort the whole completion payload.
+    So each grid is validated through :class:`AnalysisWritePayload`'s OWN field (every constraint the server applies,
+    the wire caps included) in its own scope: a malformed sub-window row drops that coarse window's rows, a list over
+    the wire cap drops the sub-windows, a malformed beat grid drops the beat grid -- each logged and counted on
+    ``phaze.analysis.grids.dropped`` -- and the windows, bpm, key and mood go out exactly as without grids.
+    """
+    fields: dict[str, Any] = {}
+    raw_subwindows = result.get("subwindows")
+    if isinstance(raw_subwindows, list):
+        subwindows = _valid_subwindows(raw_subwindows)
+        if subwindows is not None:
+            fields["subwindows"] = subwindows
+    raw_beat_grid = result.get("beat_grid")
+    if isinstance(raw_beat_grid, dict):
+        try:
+            fields["beat_grid"] = AnalysisWritePayload.model_validate({"beat_grid": raw_beat_grid}).beat_grid
+        except ValidationError as exc:
+            record_grid_drop("payload", f"the file's beat_grid failed validation ({exc.error_count()} error(s))")
+    return fields
+
+
+def embedding_payload_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The optional ``embeddings`` field of an :class:`AnalysisWritePayload`, from an ``analyze_file`` result (phaze-qijoh).
+
+    Present only when the child ran with ``include_embeddings`` and assembled the key. Like a grid, an embeddings
+    value that fails validation is DROPPED, never fatal: it runs after a finished, possibly hours-long analysis, and
+    embeddings are secondary data. The drop is logged and counted on ``phaze.analysis.embeddings.dropped``
+    (``assembly``), and the windows, aggregates and grids go out exactly as without it.
+
+    **The agent half of the window-match rule (phaze-t04h6.4).** The server refuses embeddings that name a coarse
+    window the PUT does not carry, and a 422 on the completion is terminal. So only the embeddings whose coarse window
+    is in the same result's ``windows`` are kept; any other is dropped here (``assembly``, counted per window) and the
+    PUT always passes ``AnalysisWritePayload._embeddings_name_this_puts_coarse_windows``. ``analyze_file`` builds its
+    embeddings from the coarse windows it returns, so on a healthy run nothing is dropped.
+    """
+    raw = result.get("embeddings")
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        embeddings = EmbeddingsPayload.model_validate(raw)
+    except ValidationError as exc:
+        record_embedding_drop("assembly", f"the file's embeddings failed wire validation ({exc.error_count()} error(s))")
+        return {}
+    raw_windows = result.get("windows")
+    coarse = _coarse_window_indexes(raw_windows) if isinstance(raw_windows, list) else set()
+    stray = sorted(w.window_index for w in embeddings.windows if w.window_index not in coarse)
+    if stray:
+        record_embedding_drop("assembly", f"embeddings of coarse window(s) {stray[:10]} the result does not carry", count=len(stray))
+        embeddings = embeddings.model_copy(update={"windows": [w for w in embeddings.windows if w.window_index in coarse]})
+    return {"embeddings": embeddings}
+
+
+def _valid_subwindows(rows: list[Any]) -> list[SubwindowPayload] | None:
+    """The rows that validate, minus every row of a coarse window any of whose rows does not; ``None`` drops them all."""
+    built: list[tuple[int | None, SubwindowPayload | None]] = []
+    bad_windows: set[int | None] = set()
+    for row in rows:
+        raw_window = row.get("window_index") if isinstance(row, dict) else None
+        window = raw_window if isinstance(raw_window, int) and not isinstance(raw_window, bool) else None
+        try:
+            built.append((window, SubwindowPayload.model_validate(row)))
+        except ValidationError:
+            bad_windows.add(window)
+            built.append((window, None))
+    if None in bad_windows:  # a row that cannot even name its window: no way to drop only that window's rows
+        record_grid_drop("payload", "the file's subwindows (a row with no readable window_index)")
+        return None
+    if bad_windows:
+        record_grid_drop("payload", f"sub-window rows of coarse window(s) {sorted(w for w in bad_windows if w is not None)}", count=len(bad_windows))
+    kept = [model for window, model in built if model is not None and window not in bad_windows]
+    try:
+        return AnalysisWritePayload.model_validate({"subwindows": kept}).subwindows
+    except ValidationError as exc:
+        record_grid_drop("payload", f"the file's subwindows failed validation as a list ({exc.error_count()} error(s))")
+        return None
 
 
 class AnalysisWritePayload(BaseModel):
@@ -202,6 +397,47 @@ class AnalysisWritePayload(BaseModel):
     # the wire cap is once again a statement about work-per-request only, and the whole range
     # this field admits is actually storable.
     windows: list[AnalysisWindowPayload] | None = Field(default=None, max_length=50000)
+
+    # Sub-window mood and the beat grid (phaze-ek9zf, docs/design/0026-subwindow-mood-and-beat-grid.md). OPTIONAL, so an
+    # agent on the previous image (which never sends them) posts a valid payload: absent = this run produced none: the
+    # router deletes the stored rows whenever it replaces the windows (they belong to the run that wrote the windows); present = replace wholesale.
+    subwindows: list[SubwindowPayload] | None = Field(default=None, max_length=MAX_SUBWINDOWS)
+    beat_grid: BeatGridPayload | None = None
+    # Per-window embeddings (phaze-qijoh). OPTIONAL: an agent on the previous image never sends them. Like the grids,
+    # they belong to the run that wrote the windows: absent = this run produced none, so the router deletes the stored
+    # rows whenever it replaces the windows; present = replace wholesale.
+    embeddings: EmbeddingsPayload | None = None
+
+    @model_validator(mode="after")
+    def _embeddings_name_this_puts_coarse_windows(self) -> "AnalysisWritePayload":
+        """Embeddings ride only with the windows they were computed over (phaze-t04h6.4).
+
+        An embedding is one coarse window's vector, so a PUT carrying embeddings must carry its windows, and every
+        embedding's ``window_index`` must be one of this PUT's coarse windows. Anything else would store a vector
+        against a window the run did not produce, and is refused here, before the router writes anything. The agent
+        never sends such a body: :func:`embedding_payload_fields` keeps only the embeddings whose coarse window the
+        same result carries, so this refusal is the server's backstop, not a path a healthy agent can reach (a 422
+        here is terminal for the completion under ``FAILURE_IS_TERMINAL``).
+        """
+        if self.embeddings is None:
+            return self
+        if self.windows is None:
+            raise ValueError("embeddings require the windows they were computed over in the same PUT")
+        stray = sorted({w.window_index for w in self.embeddings.windows} - _coarse_window_indexes(self.windows))
+        if stray:
+            raise ValueError(f"embeddings name coarse window(s) this PUT does not carry: {stray[:10]}")
+        return self
+
+
+def _coarse_window_indexes(windows: Iterable[Any]) -> set[int]:
+    """The ``window_index`` of every coarse-tier window in ``windows`` (payload models or the result's plain dicts)."""
+    indexes: set[int] = set()
+    for window in windows:
+        tier = window.get("tier") if isinstance(window, Mapping) else getattr(window, "tier", None)
+        index = window.get("window_index") if isinstance(window, Mapping) else getattr(window, "window_index", None)
+        if tier == "coarse" and isinstance(index, int) and not isinstance(index, bool):
+            indexes.add(index)
+    return indexes
 
 
 class AnalysisWriteResponse(BaseModel):

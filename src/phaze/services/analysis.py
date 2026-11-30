@@ -50,10 +50,29 @@ from phaze.services.analysis_derive import (
     derive_mood,
     derive_style,
 )
+from phaze.services.analysis_embeddings import (
+    BATCH,
+    EMBEDDING_DIM,
+    EMBEDDING_OUTPUT,
+    FRAME_HOP,
+    FRAME_SIZE,
+    INPUT_NODE,
+    LOGITS_DIM,
+    LOGITS_OUTPUT,
+    MEL_BANDS,
+    count_patches,
+    embedding_of,
+    embeddings_payload,
+    encode_embedding,
+    patch_batches,
+    record_embedding_drop,
+    with_embedding,
+)
 from phaze.services.analysis_models import (
     _DEFAULT_TF_BATCH_SIZE,  # re-export only; see the note above  # noqa: F401
     _FIXED_BATCH_SIZE,  # re-export only; see the note above  # noqa: F401
     _TF_BATCH_SIZE_ENV,  # re-export only; see the note above  # noqa: F401
+    GENRE_EMBEDDING_MODEL,
     GENRE_MODEL,
     MODEL_SETS,
     ModelConfig,
@@ -66,6 +85,7 @@ from phaze.services.analysis_probe import (
     _probe_duration_sec,
 )
 from phaze.services.analysis_sizing import apply_thread_env
+from phaze.services.analysis_subwindows import PATCH_GEOMETRY, combine_variants, n_slices_for, pool_positive_class, with_patches
 from phaze.services.analysis_windows import (
     CoarseWindow,
     FineWindow,
@@ -75,7 +95,17 @@ from phaze.services.analysis_windows import (
     aggregate_danceability,
     aggregate_dominant,
     aggregate_key,
+    iter_subwindows,
 )
+from phaze.services.beat_grid import (
+    BEAT_PREROLL_SEC,
+    MIN_BEAT_CONFIDENCE,
+    SEAM_TOLERANCE_SEC,
+    stitch_beat_grid,
+    stored_beat_grid,
+    to_stored_precision,
+)
+from phaze.services.grid_drops import record_grid_drop, tally_grid_drops
 from phaze.telemetry import instruments as telemetry, tracing as otel
 
 
@@ -158,6 +188,10 @@ class AnalysisDecodeError(RuntimeError):
 # iterates MODEL-major, so each graph is constructed exactly once per file (the load cost
 # the cache existed to avoid is unchanged), swept across every coarse window, then released
 # by `_release_classifier` before the next is built.
+#
+# Keyed by `_classifier_key`, the model's full identity, never by its graph file alone (phaze-t04h6.4):
+# GENRE_MODEL and GENRE_EMBEDDING_MODEL share one `.pb` but build different classifiers (the wrapper and
+# FusedEffnetDiscogs), and a filename key would hand either sweep the other's object.
 _classifier_cache: dict[str, Any] = {}
 _labels_cache: dict[str, list[str]] = {}
 _essentia_logging_suppressed = False
@@ -238,9 +272,13 @@ def _get_classifier(model: ModelConfig, models_dir: str) -> Any:
     :func:`_release_classifier`, so this still constructs each graph exactly once per file
     -- the cache hit rate on the hot path is identical -- but the cache holds one graph
     instead of 34.
+
+    The cache key is :func:`_classifier_key`, so the plain and the fused EffNet classifier never stand in
+    for each other although they load the same graph file.
     """
-    if model.filename in _classifier_cache:
-        return _classifier_cache[model.filename]
+    key = _classifier_key(model)
+    if key in _classifier_cache:
+        return _classifier_cache[key]
 
     graph_path = str(Path(models_dir) / (model.filename + ".pb"))
     batch_size = _resolve_tf_batch_size(model)
@@ -255,8 +293,17 @@ def _get_classifier(model: ModelConfig, models_dir: str) -> Any:
     with otel.timed_metric("phaze.analysis.model.graph.build.duration", **_model_labels(model)):
         classifier = _construct_classifier(model, graph_path, batch_size)
 
-    _classifier_cache[model.filename] = classifier
+    _classifier_cache[key] = classifier
     return classifier
+
+
+def _classifier_key(model: ModelConfig) -> str:
+    """The cache identity of ``model``'s classifier: its graph file, plus the classifier kind built over it.
+
+    A plain model's key is its ``filename`` unchanged. The fused EffNet classifier loads the SAME file but is a
+    different object with a different call contract, so its key carries a suffix and the two never collide.
+    """
+    return f"{model.filename}+fused-embedding" if model.fused_embedding else model.filename
 
 
 def _model_labels(model: ModelConfig) -> dict[str, str]:
@@ -277,6 +324,10 @@ def _construct_classifier(model: ModelConfig, graph_path: str, batch_size: int) 
         classifier = es.TensorflowPredictMusiCNN(graphFilename=graph_path, batchSize=batch_size)
     elif model.classifier_type == "vggish":
         classifier = es.TensorflowPredictVGGish(graphFilename=graph_path, batchSize=batch_size)
+    elif model.classifier_type == "effnet_discogs" and model.fused_embedding:
+        # phaze-l5mzm: the same graph and the same logits, plus the embedding, from one session. The batch is
+        # the graph's fixed 64 (the wrapper's own, below), so ``batch_size`` has nothing to set here.
+        classifier = FusedEffnetDiscogs(graph_path)
     elif model.classifier_type == "effnet_discogs":
         # batchSize stays 64 here (via analysis_models._FIXED_BATCH_SIZE) because the graph's Placeholder
         # is fixed at 64, and `lastBatchMode` stays unpassed at its default "same" --
@@ -340,10 +391,13 @@ def _predict_single(audio_16k: Any, model: ModelConfig, models_dir: str) -> Any:
     # whose longest file has 241 coarse windows.
     with otel.timed_metric("phaze.analysis.model.inference.duration", **_model_labels(model)):
         activations = classifier(audio_16k)
-    return np.mean(np.atleast_2d(activations), axis=0)
+    matrix = np.atleast_2d(activations)
+    # The mean is computed from the SAME matrix as ever, so it is byte-identical; the matrix rides
+    # along on it (phaze-x3gak) for the sub-window pooling in _run_model_sets_over_windows.
+    return with_patches(np.mean(matrix, axis=0), matrix)
 
 
-def _release_classifier(model_filename: str) -> None:
+def _release_classifier(model_key: str) -> None:
     """Evict one graph from ``_classifier_cache`` and hand its native memory back.
 
     The `TensorflowPredict*` wrapper owns a C++ TF session; dropping the last Python
@@ -363,7 +417,7 @@ def _release_classifier(model_filename: str) -> None:
 
     No-op when the model is not cached, so it is safe in a ``finally``.
     """
-    if _classifier_cache.pop(model_filename, None) is None:
+    if _classifier_cache.pop(model_key, None) is None:
         return
     gc.collect()
 
@@ -377,7 +431,53 @@ def _release_classifier_timed(model: ModelConfig) -> None:
     Both callers reach the same eviction; only the timed one carries labels.
     """
     with otel.timed_metric("phaze.analysis.model.graph.release.duration", **_model_labels(model)):
-        _release_classifier(model.filename)
+        _release_classifier(_classifier_key(model))
+
+
+class FusedEffnetDiscogs:
+    """``TensorflowPredictEffnetDiscogs(output="PartitionedCall:0")`` plus the embedding, from ONE session (phaze-l5mzm).
+
+    Called like the wrapper: ``classifier(audio_16k)`` returns the same ``[patches, 400]`` logits matrix
+    the wrapper returns -- bit for bit, measured -- as an
+    :class:`~phaze.services.analysis_embeddings.EffnetActivations` carrying the window's pooled 1280-d
+    embedding, or a bare ``(0,)`` array (the wrapper's own answer) when the buffer holds under one patch.
+    Rationale, the measurements and the memory account: :mod:`phaze.services.analysis_embeddings`.
+
+    Only standard-mode algorithms, so there is no streaming network to disconnect (D-09). The graph is
+    held by ``_predict`` and released like any wrapper: :func:`_release_classifier` drops the instance.
+    """
+
+    def __init__(self, graph_path: str) -> None:
+        self._predict = es.TensorflowPredict(graphFilename=graph_path, inputs=[INPUT_NODE], outputs=[LOGITS_OUTPUT, EMBEDDING_OUTPUT])
+
+    def __call__(self, audio_16k: Any) -> Any:
+        bands = _effnet_mel_bands(audio_16k)
+        n_patches = count_patches(len(bands))
+        if n_patches == 0:
+            return np.zeros(0, dtype=np.float32)
+        logits = np.empty((n_patches, LOGITS_DIM), dtype=np.float32)
+        embedding_rows = np.empty((n_patches, EMBEDDING_DIM), dtype=np.float32)
+        start = 0
+        for batch, real in patch_batches(bands):
+            pool = essentia.Pool()
+            pool.set(INPUT_NODE, batch)
+            out = self._predict(pool)
+            logits[start : start + real] = np.asarray(out[LOGITS_OUTPUT]).reshape(BATCH, LOGITS_DIM)[:real]
+            embedding_rows[start : start + real] = np.asarray(out[EMBEDDING_OUTPUT]).reshape(BATCH, EMBEDDING_DIM)[:real]
+            start += real
+        # The same float32 mean _predict_single takes over the logits, so "pooled" means one thing for both.
+        return with_embedding(logits, np.mean(embedding_rows, axis=0))
+
+
+def _effnet_mel_bands(audio_16k: Any) -> Any:
+    """The wrapper's front end: ``TensorflowInputMusiCNN`` bands over 512/256 frames, as ``[frames, 96]``."""
+    cutter = es.FrameCutter(frameSize=FRAME_SIZE, hopSize=FRAME_HOP)
+    mel = es.TensorflowInputMusiCNN()
+    audio = np.ascontiguousarray(audio_16k, dtype=np.float32)
+    rows = []
+    while len(frame := cutter(audio)):
+        rows.append(mel(frame))
+    return np.asarray(rows, dtype=np.float32).reshape(-1, MEL_BANDS)
 
 
 def _vm_hwm_from_status_lines(status_lines: Iterable[str]) -> float | None:
@@ -872,6 +972,10 @@ def _run_model_sets_over_windows(
     models_dir: str,
     on_failure: Callable[[int], None],
     on_model_done: Callable[[], None] = _noop,
+    *,
+    slices_by_window: dict[int, int] | None = None,
+    pooled_out: dict[int, dict[str, list[tuple[list[float], list[int]]]]] | None = None,
+    embeddings_out: dict[int, str] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], set[int]]:
     """Run all 11 characteristic model sets + the genre model over EVERY coarse buffer of a chunk.
 
@@ -893,6 +997,18 @@ def _run_model_sets_over_windows(
     after each selected model sweep completes -- the liveness heartbeat for a chunk that can
     otherwise spend many minutes inside C++ without emitting a window completion.
 
+    **Sub-window pooling (phaze-x3gak).** When ``slices_by_window`` (window index -> number of
+    sub-window slices) and ``pooled_out`` are given, each model's patch matrix is pooled into that
+    window's slices by patch centre as the sweep returns it, and the pooled ``(sums, counts)`` are
+    appended to ``pooled_out[window_index][set_name]``, one entry per variant. The matrices are never
+    stored: what is kept is a few floats per slice, so nothing outlives the chunk. The return value
+    and the feature dicts are untouched.
+
+    **Embeddings (phaze-l5mzm).** When ``embeddings_out`` is given, the genre sweep reads each window's
+    pooled 1280-d Discogs-EffNet embedding from the same TensorFlow session as its genre logits and
+    stores it, encoded, in ``embeddings_out[window_index]``; see :func:`_sweep_genre`. The genre
+    predictions are bit-identical either way. ``None`` (the default) runs the genre model exactly as before.
+
     Returns ``({window_index: features}, {failed window_index})``. Feature-dict key
     insertion order is pinned to ``MODEL_SETS`` order (pre-seeded) with ``"genre"`` last,
     matching the window-major build byte for byte -- the dicts are JSON-serialized
@@ -900,6 +1016,7 @@ def _run_model_sets_over_windows(
     """
     features: dict[int, dict[str, Any]] = {key: {model_set.name: {} for model_set in MODEL_SETS} for key, _ in buffers}
     failed: set[int] = set()
+    pool_failed: set[int] = set()  # windows whose sub-window pooling raised: no sub-window mood, mood kept
     audible_buffers = []
     for key, buf in buffers:
         if _has_analyzable_signal(buf):
@@ -914,9 +1031,28 @@ def _run_model_sets_over_windows(
                 features[key][model_set.name][model.variant] = [
                     {"label": label, "prediction": float(pred)} for label, pred in zip(labels, predictions, strict=False)
                 ]
+                patches = getattr(predictions, "patches", None)
+                if (
+                    pooled_out is not None
+                    and slices_by_window is not None
+                    and patches is not None
+                    and key in slices_by_window
+                    and key not in pool_failed
+                    and model.classifier_type in PATCH_GEOMETRY
+                ):
+                    # Pooling has its OWN per-window failure scope (phaze-7hcgn.5 finding C): a raise drops this
+                    # window's sub-window mood -- all of it, never a partial set of variants -- and keeps its mood.
+                    try:
+                        pooled = pool_positive_class(patches, labels, model.classifier_type, slices_by_window[key])
+                    except Exception:
+                        pool_failed.add(key)
+                        pooled_out.pop(key, None)
+                        record_grid_drop("coarse_pooling", f"coarse window {key} sub-window mood", exc_info=True)
+                    else:
+                        pooled_out.setdefault(key, {}).setdefault(model_set.name, []).append(pooled)
             on_model_done()
 
-    for key, (genre_predictions, genre_labels) in _sweep_one_model(GENRE_MODEL, audible_buffers, models_dir, failed, on_failure).items():
+    for key, (genre_predictions, genre_labels) in _sweep_genre(audible_buffers, models_dir, failed, on_failure, embeddings_out).items():
         genre_pairs = list(zip(genre_labels, genre_predictions, strict=False))
         genre_pairs.sort(key=lambda pair: float(pair[1]), reverse=True)
         features[key]["genre"] = {
@@ -925,6 +1061,76 @@ def _run_model_sets_over_windows(
     on_model_done()
 
     return features, failed
+
+
+def _sweep_genre(
+    buffers: list[tuple[int, Any]],
+    models_dir: str,
+    failed: set[int],
+    on_failure: Callable[[int], None],
+    embeddings_out: dict[int, str] | None,
+) -> dict[int, tuple[Any, list[str]]]:
+    """The genre sweep, reading each window's embedding alongside its logits when ``embeddings_out`` is given.
+
+    ``None``: exactly :func:`_sweep_one_model` over :data:`GENRE_MODEL`, the path phaze has always run.
+
+    Otherwise the sweep runs :data:`GENRE_EMBEDDING_MODEL` (the fused classifier, same graph, same logits)
+    and an embedding failure is never an analysis failure:
+
+    - a fused graph that cannot be BUILT is found once, before the sweep (phaze-t04h6.4): the whole sweep's
+      embeddings are dropped with ONE logged error (``inference``, counted per live window) and the sweep is
+      exactly the plain one above. Without this, the build raised inside every window's call, so the build
+      was retried and a traceback logged once per window;
+    - a window whose fused call raises is NOT killed. It goes on a private kill list, its traceback is
+      logged, and once the fused graph is released it is re-swept on the plain wrapper under the real kill
+      list and reporter, so its genre is what it would have been without the option and only a failure
+      THERE kills it. Its embedding drop (``inference``) is counted only if that re-sweep keeps the window:
+      a window the plain classifier also kills lost its genre, not merely its embedding, and is reported
+      as a window failure. The re-sweep builds its graph after the fused one is released, so one graph is
+      resident at a time;
+    - a pooled vector float16 cannot hold drops that window's embedding (``encode``) and nothing else;
+    - a window with no embedding at all (under one patch, where the graph yields no patch) is absent,
+      not dropped.
+    """
+    if embeddings_out is None:
+        return _sweep_one_model(GENRE_MODEL, buffers, models_dir, failed, on_failure)
+
+    live = [key for key, _buf in buffers if key not in failed]
+    if live:
+        try:
+            _get_classifier(GENRE_EMBEDDING_MODEL, models_dir)  # the sweep below finds it cached and builds nothing
+        except Exception:
+            record_embedding_drop(
+                "inference",
+                f"{len(live)} coarse window(s): the fused genre graph could not be built, so this sweep runs the plain genre classifier",
+                count=len(live),
+                exc_info=True,
+                level=logging.ERROR,
+            )
+            return _sweep_one_model(GENRE_MODEL, buffers, models_dir, failed, on_failure)
+
+    def _note_fused_failure(window_index: int) -> None:
+        log.warning("fused genre call failed on coarse window %d; its genre is re-run without the embedding", window_index, exc_info=True)
+
+    fused_failed = set(failed)  # private: a fused failure must not reach the shared kill list
+    swept = _sweep_one_model(GENRE_EMBEDDING_MODEL, buffers, models_dir, fused_failed, _note_fused_failure)
+    for key, (predictions, _labels) in swept.items():
+        embedding = embedding_of(getattr(predictions, "patches", None))
+        if embedding is None:
+            continue  # under one patch: there is no embedding to drop
+        try:
+            embeddings_out[key] = encode_embedding(embedding)
+        except Exception:
+            record_embedding_drop("encode", f"coarse window {key}", exc_info=True)
+    retry = [(key, buf) for key, buf in buffers if key in fused_failed and key not in failed]
+    if retry:
+        kept = _sweep_one_model(GENRE_MODEL, retry, models_dir, failed, on_failure)
+        swept.update(kept)
+        if kept:
+            record_embedding_drop(
+                "inference", f"coarse window(s) {sorted(kept)}: the fused genre call raised; genre re-run without the embedding", count=len(kept)
+            )
+    return swept
 
 
 def _run_model_sets(audio_16k: Any, models_dir: str) -> dict[str, Any]:
@@ -974,6 +1180,7 @@ def _measure_fine_window(
     span: tuple[int, float, float],
     decoded_chunk: dict[int, Any],
     on_skip: Callable[[int, float, float, bool], None],
+    preroll_sec: float = 0.0,
 ) -> FineWindow | None:
     """Consume ONE window's PCM out of a decoded chunk and measure its tempo and key.
 
@@ -995,14 +1202,31 @@ def _measure_fine_window(
     ``on_skip``'s ``exc_info=True`` still renders the live exception's traceback.
     """
     idx, start, end = span
-    buf = decoded_chunk.pop(idx, None)  # pop, not [], so each window's PCM dies as it is consumed
-    if buf is None:
+    full = decoded_chunk.pop(idx, None)  # pop, not [], so each window's PCM dies as it is consumed
+    if full is None:
         return None  # no audio for this window; already reported by the decode
+    # With a pre-roll the decoded buffer starts ``lead`` seconds before the window. bpm and key are measured
+    # on the window's OWN samples (a view past the lead, so no copy and byte-identical to the pre-roll-free
+    # decode); only the beat ticks come from the longer buffer. See beat_grid.BEAT_PREROLL_SEC.
+    lead = min(preroll_sec, start)
+    lead_samples = round(lead * _FINE_SAMPLE_RATE)
+    buf = full[lead_samples:] if lead_samples else full
     try:
         if not _has_analyzable_signal(buf):
             return FineWindow(window_index=idx, start_sec=start, end_sec=end, bpm=None, musical_key=None)
-        bpm, _beats, confidence, _, _beats_intervals = rhythm_extractor(buf)
+        bpm, beat_ticks, confidence, _, _beats_intervals = rhythm_extractor(buf)
         key, scale, _strength = key_extractor(buf)
+        tick_origin = start
+        beat_confidence = confidence
+        if lead_samples:
+            # The tick-only call has its OWN failure scope (phaze-7hcgn.5 finding B): ticks are grid data, so a raise
+            # here costs this window its beats -- a recorded gap in the grid -- never its bpm and key.
+            try:
+                _bpm, beat_ticks, beat_confidence, _, _ = rhythm_extractor(full)
+                tick_origin = start - lead
+            except Exception:
+                record_grid_drop("fine_ticks", f"fine window {idx} [{start}, {end}) beat ticks", exc_info=True)
+                beat_ticks, beat_confidence = (), 0.0
         return FineWindow(
             window_index=idx,
             start_sec=start,
@@ -1010,12 +1234,44 @@ def _measure_fine_window(
             bpm=round(float(bpm), 1) if confidence > 0.0 else None,
             musical_key=f"{key} {scale}" if _strength > 0.0 else None,
             confidence=float(confidence),
+            # Window-relative ticks -> file-relative seconds. Python floats, so no essentia array
+            # outlives the window (phaze-0296l).
+            beats=_owned_ticks(beat_ticks, tick_origin, start) if beat_confidence >= MIN_BEAT_CONFIDENCE else (),
         )
     except Exception:  # per-window failure isolation: skip, never fail the file
         on_skip(idx, start, end, True)
         return None
     finally:
-        del buf
+        del buf, full
+
+
+def _owned_ticks(ticks: Any, origin_sec: float, start_sec: float) -> tuple[float, ...]:
+    """File-relative ticks a window owns: those from ``SEAM_TOLERANCE_SEC`` before its start on.
+
+    ``origin_sec`` is the file time of the buffer the ticks are relative to (the window start, or the
+    start of its pre-roll). Ticks inside the pre-roll belong to the previous window and are dropped.
+    """
+    floor = start_sec - SEAM_TOLERANCE_SEC
+    return tuple(t for t in (origin_sec + float(tick) for tick in ticks) if t >= floor)
+
+
+def _own_span_reporter(
+    spans: Sequence[tuple[int, float, float]],
+    on_skip: Callable[[int, float, float, bool], None],
+) -> Callable[[int, float, float, bool], None]:
+    """Wrap ``on_skip`` so a skip reported with a pre-rolled decode span names the window's own span.
+
+    The fine pass decodes each window from ``BEAT_PREROLL_SEC`` before its start, and the decode reports
+    a skipped window with the span it was given. A factory, for the same reason as
+    :func:`_make_span_reporter`: built per chunk, it binds this chunk's geometry rather than the loop's.
+    """
+    geometry = {idx: (start, end) for idx, start, end in spans}
+
+    def _report(window_index: int, start: float, end: float, exc_info: bool = True) -> None:
+        own_start, own_end = geometry.get(window_index, (start, end))
+        on_skip(window_index, own_start, own_end, exc_info)
+
+    return _report
 
 
 def _analyze_fine_windows(
@@ -1026,6 +1282,7 @@ def _analyze_fine_windows(
     *,
     signals: AnalysisSignals = NO_SIGNALS,
     coarse_total: int = 0,
+    beats: bool = True,
 ) -> tuple[list[FineWindow], int]:
     """FINE pass: BPM + key for EVERY ``win_sec`` window, in bounded 44.1 kHz chunks.
 
@@ -1072,6 +1329,13 @@ def _analyze_fine_windows(
     rather than interleaved with it (phaze-5lop): only the ORDER of the warnings moves, never
     which windows are dropped.
 
+    ``beats`` (phaze-7hcgn.4) asks for each window's beat ticks. They need a buffer pre-rolled by
+    ``BEAT_PREROLL_SEC`` and a SECOND tracker call on it, because bpm must stay a measurement of the
+    window's own samples (byte-identical to before the grid existed). With ``beats=False`` the windows
+    are decoded without pre-roll and the tracker runs once per window. ``analyze_file`` passes its
+    ``include_grids``. The cost of ``beats=True`` is measured in
+    ``docs/design/0026-subwindow-mood-and-beat-grid.md`` section 8.
+
     One window's measurement lives in :func:`_measure_fine_window` (phaze-48ghg.3). The D-07
     structure above it is deliberately whole and stays here: the chunk list, the per-chunk
     decode with its ``stop_at_sec`` gate, the window loop, and the ``clear`` + ``_malloc_trim``
@@ -1090,6 +1354,7 @@ def _analyze_fine_windows(
 
     rhythm_extractor = es.RhythmExtractor2013(method="multifeature")
     key_extractor = es.KeyExtractor(profileType="edma")
+    preroll_sec = BEAT_PREROLL_SEC if beats else 0.0
     fine_windows: list[FineWindow] = []
     chunks = _chunked(natural, _FINE_CHUNK_WINDOWS)
     with otel.timed(
@@ -1113,8 +1378,12 @@ def _analyze_fine_windows(
                     decoded = _decode_windows(
                         file_path,
                         _FINE_SAMPLE_RATE,
-                        chunk,
-                        _skip,
+                        # With beats, each window is decoded from BEAT_PREROLL_SEC early (never before 0): a few seconds
+                        # of overlap per window, so the chunk's PCM bound (D-07) is unchanged for practical purposes.
+                        [(idx, max(0.0, start - preroll_sec), end) for idx, start, end in chunk],
+                        # The decode reports a skip with the span it was handed, which starts at the pre-roll;
+                        # the report names the window's OWN span (phaze-7hcgn.4).
+                        _own_span_reporter(chunk, _skip),
                         stop_at_sec=_chunk_stop_sec(chunks, position),
                         # Keeps the per-window EasyLoader fallback audible to the stall watchdog; see
                         # _decode_windows' docstring for why an unbeaten fallback is always killed.
@@ -1125,7 +1394,7 @@ def _analyze_fine_windows(
                     # "inference proper", so it gets the same per-unit histogram treatment
                     # (acceptance 1 -- the two tiers must be comparable).
                     with otel.timed_metric("phaze.analysis.fine_window.duration"):
-                        measured = _measure_fine_window(rhythm_extractor, key_extractor, (idx, start, end), decoded, _skip)
+                        measured = _measure_fine_window(rhythm_extractor, key_extractor, (idx, start, end), decoded, _skip, preroll_sec)
                     if measured is None:
                         continue  # no audio, or a failed measurement already reported in-handler
                     fine_windows.append(measured)
@@ -1165,6 +1434,8 @@ def _derive_coarse_window(
     features_by_window: dict[int, dict[str, Any]],
     failed: set[int],
     on_skip: Callable[[int, float, float, bool], None],
+    pooled: dict[str, list[tuple[list[float], list[int]]]] | None = None,
+    embedding: str | None = None,
 ) -> CoarseWindow | None:
     """Derive mood / style / danceability for ONE swept window and assemble its record.
 
@@ -1183,6 +1454,14 @@ def _derive_coarse_window(
     idx, start, end = span
     if idx in failed:
         return None  # already reported, in-handler, by the model sweep that failed it
+    # () when the patch matrices were unavailable: absent, not a row of NULLs. Combined in its OWN try, before the
+    # window's (phaze-7hcgn.5 finding C): a sub-window error costs the window its slices, never its mood or style.
+    subwindow_moods: tuple[tuple[float, ...] | None, ...] = ()
+    if pooled:
+        try:
+            subwindow_moods = combine_variants(pooled, n_slices_for(start, end))
+        except Exception:
+            record_grid_drop("coarse_pooling", f"coarse window {idx} sub-window mood", exc_info=True)
     try:
         features = features_by_window[idx]
         return CoarseWindow(
@@ -1193,6 +1472,8 @@ def _derive_coarse_window(
             style=derive_style(features["genre"]),
             danceability=derive_danceability(features),
             features=features,
+            subwindow_moods=subwindow_moods,
+            embedding=embedding,
         )
     except Exception:  # per-window failure isolation: skip, never fail the file
         on_skip(idx, start, end, True)
@@ -1208,6 +1489,7 @@ def _analyze_coarse_windows(
     signals: AnalysisSignals = NO_SIGNALS,
     fine_analyzed: int = 0,
     fine_total: int = 0,
+    include_embeddings: bool = False,
 ) -> tuple[list[CoarseWindow], int]:
     """COARSE pass: mood/style/danceability for EVERY ``win_sec`` window (no length floor).
 
@@ -1323,7 +1605,18 @@ def _analyze_coarse_windows(
                     signals.beat("coarse_model", len(coarse_windows), total)
                     signals.beat("coarse_work", _chunk_start + models_done, work_total)
 
-                features_by_window, failed = _run_model_sets_over_windows(buffers, models_dir, _make_span_reporter(spans, _skip), _model_done)
+                pooled_by_window: dict[int, dict[str, list[tuple[list[float], list[int]]]]] = {}
+                # One encoded vector per window, ~3.4 kB: like the pooled mood, nothing larger outlives the sweep.
+                embeddings_by_window: dict[int, str] | None = {} if include_embeddings else None
+                features_by_window, failed = _run_model_sets_over_windows(
+                    buffers,
+                    models_dir,
+                    _make_span_reporter(spans, _skip),
+                    _model_done,
+                    slices_by_window={idx: n_slices_for(start, end) for idx, start, end in spans},
+                    pooled_out=pooled_by_window,
+                    embeddings_out=embeddings_by_window,
+                )
                 buffers.clear()  # the peak is behind us; do not carry ~345 MB of PCM through assembly
                 _malloc_trim()
 
@@ -1335,7 +1628,14 @@ def _analyze_coarse_windows(
                     tier="coarse",
                 ):
                     for span in spans:
-                        derived = _derive_coarse_window(span, features_by_window, failed, _skip)
+                        derived = _derive_coarse_window(
+                            span,
+                            features_by_window,
+                            failed,
+                            _skip,
+                            pooled_by_window.get(span[0]),
+                            embedding=embeddings_by_window.get(span[0]) if embeddings_by_window is not None else None,
+                        )
                         if derived is None:
                             continue  # killed by the sweep, or a failed derivation -- either way already reported in-handler
                         coarse_windows.append(derived)
@@ -1360,6 +1660,8 @@ def analyze_file(
     fine_min_sec: int = _DEFAULT_FINE_MIN_SEC,
     progress_cb: Callable[[int, int, int, int], None] | None = None,
     heartbeat_cb: Callable[[str, int, int], None] | None = None,
+    include_grids: bool = False,
+    include_embeddings: bool = False,
 ) -> dict[str, Any]:
     """Analyze a single audio file via essentia as a two-tier time-series.
 
@@ -1446,6 +1748,21 @@ def analyze_file(
     now decides "stuck" from ABSENCE OF PROGRESS rather than from elapsed wall clock — see
     ``services/analysis_exec.py``. It carries no I/O either; the child turns it into a
     protocol line and the parent turns that into a watchdog reset.
+
+    ``include_grids`` (phaze-x3gak / phaze-0296l, default ``False``) adds two keys to the result:
+    ``subwindows`` (the mood pooled into fixed sub-windows) and ``beat_grid`` (the one stitched
+    file-relative beat grid). Off, the returned dict is byte-for-byte what it was before they
+    existed -- the contract the completion PUT and the recorded equivalence tests pin. The data is
+    computed either way (it is a few floats per slice and per beat); the flag only decides whether it
+    travels, so the wire bead can switch it on once the control plane accepts it.
+
+    ``include_embeddings`` (default ``False``) adds one key, ``embeddings``: the model identity plus one
+    pooled 1280-d Discogs-EffNet vector per coarse window, as base64 of little-endian float16
+    (:func:`~phaze.services.analysis_embeddings.embeddings_payload`). Unlike the grids it also changes
+    what RUNS: the genre sweep reads both graph outputs from one session instead of the logits alone,
+    which is measured to cost nothing (``analysis_embeddings``' docstring) and leaves the genre output
+    bit-identical. Off, neither the path nor the returned dict changes. An embedding failure drops that
+    window's embedding, or at assembly the key, and never fails the analysis.
     """
     _suppress_essentia_logging()
 
@@ -1453,7 +1770,7 @@ def analyze_file(
     # keeps the two raw callbacks unchanged (analysis_child.py passes both by keyword), and
     # builds the seam once here rather than threading progress_cb/heartbeat_cb separately.
     signals = AnalysisSignals(progress_cb, heartbeat_cb)
-    with otel.span("analysis.file", {"phaze.file.path": file_path}) as file_span:
+    with otel.span("analysis.file", {"phaze.file.path": file_path}) as file_span, tally_grid_drops(f"analysis of {file_path}"):
         return _analyze_file_traced(
             file_path,
             models_dir,
@@ -1462,6 +1779,8 @@ def analyze_file(
             fine_window_sec=fine_window_sec,
             coarse_window_sec=coarse_window_sec,
             fine_min_sec=fine_min_sec,
+            include_grids=include_grids,
+            include_embeddings=include_embeddings,
         )
 
 
@@ -1474,6 +1793,8 @@ def _analyze_file_traced(
     fine_window_sec: int,
     coarse_window_sec: int,
     fine_min_sec: int,
+    include_grids: bool = False,
+    include_embeddings: bool = False,
 ) -> dict[str, Any]:
     """:func:`analyze_file`'s body, inside its root span (phaze-m1drf.1).
 
@@ -1499,12 +1820,21 @@ def _analyze_file_traced(
         # reporting it only once the coarse tier begins.
         coarse_total_natural = len(_iter_windows(total_sec, coarse_window_sec, 0, drop_short_trailing=False))
         fine_windows, fine_total = _analyze_fine_windows(
-            file_path, total_sec, fine_window_sec, fine_min_sec, signals=signals, coarse_total=coarse_total_natural
+            file_path, total_sec, fine_window_sec, fine_min_sec, signals=signals, coarse_total=coarse_total_natural, beats=include_grids
         )
         coarse_windows, coarse_total = _analyze_coarse_windows(
-            file_path, total_sec, coarse_window_sec, models_dir, signals=signals, fine_analyzed=len(fine_windows), fine_total=fine_total
+            file_path,
+            total_sec,
+            coarse_window_sec,
+            models_dir,
+            signals=signals,
+            fine_analyzed=len(fine_windows),
+            fine_total=fine_total,
+            include_embeddings=include_embeddings,
         )
-        result = _assemble_analysis_result(file_path, fine_windows, fine_total, coarse_windows, coarse_total)
+        result = _assemble_analysis_result(
+            file_path, fine_windows, fine_total, coarse_windows, coarse_total, include_grids=include_grids, include_embeddings=include_embeddings
+        )
         outcome = "ok"
     finally:
         telemetry.record("phaze.analysis.run.duration", time.perf_counter() - started, outcome=outcome)
@@ -1524,12 +1854,54 @@ def _analyze_file_traced(
     return result
 
 
+def _subwindow_payloads(coarse_windows: list[CoarseWindow]) -> list[dict[str, Any]]:
+    """One dict per sub-window slice of every coarse window that carries pooled mood (phaze-x3gak).
+
+    ``mood_scores`` is positional in ``MOOD_ORDER`` and ``None`` for a slice holding no patch centre
+    (docs/design/0026-subwindow-mood-and-beat-grid.md section 2). A window without pooled mood contributes no rows at all.
+    """
+    rows: list[dict[str, Any]] = []
+    for window in coarse_windows:
+        if not window.subwindow_moods:
+            continue
+        for (sub_index, sub_start, sub_end), mood in zip(iter_subwindows(window.start_sec, window.end_sec), window.subwindow_moods, strict=True):
+            rows.append(
+                {
+                    "window_index": window.window_index,
+                    "sub_index": sub_index,
+                    "start_sec": sub_start,
+                    "end_sec": sub_end,
+                    "mood_scores": list(mood) if mood is not None else None,
+                }
+            )
+    return rows
+
+
+def _beat_grid_payload(fine_windows: list[FineWindow]) -> dict[str, Any]:
+    """The file's one stitched beat grid, at stored (float32) precision (phaze-0296l).
+
+    Positions are rounded BEFORE stitching, so "strictly ascending" and "no duplicate at the seam"
+    are judged on the values that will actually be stored. Silent or failed windows add no beats and
+    are left as recorded gaps, never interpolated.
+    """
+    stitched = stitch_beat_grid(
+        tuple(to_stored_precision(beat) for beat in window.beats) for window in sorted(fine_windows, key=lambda w: w.start_sec)
+    )
+    return {
+        "beats": stored_beat_grid(stitched.beats),
+        "gaps": [[to_stored_precision(start), to_stored_precision(end)] for start, end in stitched.gaps],
+    }
+
+
 def _assemble_analysis_result(
     file_path: str,
     fine_windows: list[FineWindow],
     fine_total: int,
     coarse_windows: list[CoarseWindow],
     coarse_total: int,
+    *,
+    include_grids: bool = False,
+    include_embeddings: bool = False,
 ) -> dict[str, Any]:
     """The zibn floor plus the returned aggregate dict, unchanged. See :func:`analyze_file`."""
 
@@ -1551,7 +1923,7 @@ def _assemble_analysis_result(
     # See _log_job_peak_rss's docstring for what this does and does not measure post-15sw.
     _log_job_peak_rss()
 
-    return {
+    result: dict[str, Any] = {
         "bpm": aggregate_bpm(fine_windows),
         "musical_key": aggregate_key(fine_windows),
         "mood": aggregate_dominant(coarse_windows, "mood"),
@@ -1564,3 +1936,18 @@ def _assemble_analysis_result(
         "coarse_windows_analyzed": len(coarse_windows),
         "coarse_windows_total": coarse_total,
     }
+    if include_grids:
+        # Each grid in its own scope (phaze-7hcgn.5): a grid that cannot be assembled is left OUT of the result, which
+        # the writer reads as "this run produced none" -- the windows and aggregates above are already complete.
+        for key, build in (("subwindows", lambda: _subwindow_payloads(coarse_windows)), ("beat_grid", lambda: _beat_grid_payload(fine_windows))):
+            try:
+                result[key] = build()
+            except Exception:
+                record_grid_drop("assembly", f"the file's {key}", exc_info=True)
+    if include_embeddings:
+        # Its own scope, like each grid: an embeddings key that cannot be built is left OUT, and everything above stands.
+        try:
+            result["embeddings"] = embeddings_payload({w.window_index: w.embedding for w in coarse_windows if w.embedding is not None})
+        except Exception:
+            record_embedding_drop("assembly", "the file's embeddings", exc_info=True)
+    return result

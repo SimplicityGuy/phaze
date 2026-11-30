@@ -19,8 +19,8 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=50.0.2",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.162.0",
-    "httpx>=0.28.1",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
     # via the kube API, watches them to completion, and reconciles their status. Lives on the
@@ -59,9 +59,9 @@ dependencies = [
     # is a pointer, not a coupling -- nothing enforces it, and the cost of forgetting lands on
     # whoever gates next, ~23 minutes into a suite, in a file they did not touch (phaze-85zxu).
     "litellm>=1.100.5,<1.101.0",
-    "lxml>=6.1.3",
+    "lxml>=6.2.1",
     "mutagen>=1.48.1",
-    "numpy>=2.5.4",
+    "numpy>=2.5.5",
 
     # phaze-m1drf.1: OpenTelemetry. THREE packages, deliberately -- api + sdk + the
     # OTLP **HTTP/protobuf** exporter. No `opentelemetry-instrumentation-*` package is
@@ -75,45 +75,45 @@ dependencies = [
     # heavy binary wheel that must build for every platform in the essentia/TF matrix)
     # and its channel keeps its own retry state across a shutdown, which is exactly the
     # blocking-at-exit shape phaze-m1drf.2 §2 has to bound for a k8s analyze Job.
-    "opentelemetry-api>=1.45.1",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.1",
-    "opentelemetry-sdk>=1.45.1",
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+    "opentelemetry-sdk>=1.45.2",
 
-    "psycopg[binary]>=3.3.6",
-    "pydantic-settings>=2.16.1",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.3",
 
     # Direct dep since v4.0.1: config.py reads the configured `.env` for `<VAR>_FILE`
     # secret resolution. Already installed transitively via pydantic-settings' env_file
     # support; declared explicitly so the direct import is not a transitive accident.
     "python-dotenv>=1.2.4",
-    "python-multipart>=0.0.32",
+    "python-multipart>=0.0.34",
 
     # Phase 70 (MKUE-01): kube_staging parses inline kubeconfig YAML content into a dict for the
     # per-backend kr8s client. Already resolved transitively via the pinned kr8s -- declared
     # explicitly (hygiene) so a future kr8s dropping PyYAML cannot silently break the kubeconfig
-    # parse. Floor at the currently-resolved 6.0.3.
-    "PyYAML>=6.0.3",
+    # parse. Floor at the currently-resolved 6.0.4.
+    "PyYAML>=6.0.4",
     "rapidfuzz>=3.14.6",
     # Direct dep since Phase 36: dropping `saq[redis]` removes the transitive `redis`,
     # but `redis.asyncio` is imported directly across the codebase (cache_redis handle,
     # pipeline counters). Declared explicitly so the import is not a transitive accident.
-    "redis>=8.1.0,<9.0",
+    "redis>=8.2.0,<9.0",
 
     # Phase 36: postgres extra pulls psycopg[pool]>=3.3.4 for the PostgresQueue broker.
     # phaze-mvq8z.10: capped to the 0.26 minor line. phaze.tasks._shared.live_worker hooks SAQ's
     # PRIVATE worker/queue internals (docs/design/0019-runtime-config-hot-reload.md §8), which a
     # release may change without calling it breaking; tests/shared/tasks/test_saq_worker_contract.py
     # fails on any version it was not verified against, so a bump is a compatibility review.
-    "saq[postgres]>=0.26.4,<0.27.0",
+    "saq[postgres]>=0.26.5,<0.27.0",
     # phaze-dixnj: the [asyncio] extra is what installs `greenlet` at runtime. SQLAlchemy's asyncio
     # bridge raises ImportError without it; patchright used to pull it in transitively and its removal
     # (phaze-7muoo) left the api image without it, because the dev-group pin never reaches the image.
-    "sqlalchemy[asyncio]>=2.1.6",
-    "sse-starlette>=3.6.0",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "sse-starlette>=3.7.1",
     "structlog>=26.1.0",
     "tenacity>=9.2.1",
-    "uvicorn>=0.54.0",
-    "watchdog>=6.0.0",
+    "uvicorn>=0.55.0",
+    "watchdog>=7.1.1",
 ]
 
 [project.scripts]
@@ -219,6 +219,7 @@ disallow_incomplete_defs = true
 disallow_untyped_decorators = true
 disallow_untyped_defs = true
 exclude = "^(tests/|prototype/|services/|scripts/vendor/diagram_design/|vulture_whitelist\\.py)"
+exclude_gitignore = true
 mypy_path = ["src"]
 no_implicit_optional = true
 python_version = "3.14"
@@ -415,7 +416,7 @@ constraint-dependencies = [
 
 [dependency-groups]
 browser = [
-    "playwright==1.64.1",
+    "playwright==1.65.2",
 ]
 dev = [
     "bandit>=1.9.4",
@@ -435,7 +436,7 @@ dev = [
     # Coverage tooling only (concurrency = ["greenlet"]). It is NOT the runtime greenlet: that comes from
     # sqlalchemy[asyncio] in [project].dependencies, and this group never reaches the image.
     "greenlet>=3.5.6",
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
 
     # phaze-frq98 (seam F1): validates `kube_staging.build_job_manifest`'s output against the REAL
     # Kubernetes Job schema -- the vendored, OpenAPI-derived artifact under
@@ -457,16 +458,16 @@ dev = [
     # ThreadedMotoServer -- required because aiobotocore's async response parsing
     # is incompatible with moto's in-process `mock_aws`, so the SDK must talk real HTTP to a
     # wire-compatible moto server (this is what makes presigned-URL round-trips testable).
-    "moto[server]>=5.2.4",
-    "mypy>=2.4.0",
+    "moto[server]>=5.2.6",
+    "mypy>=2.4.1",
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
-    "pytest>=9.1.1",
-    "pytest-asyncio>=1.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "respx>=0.23.1",
-    "ruff>=0.17.3",
+    "ruff>=0.17.6",
     "types-defusedxml>=0.7.0.20260504",
     "vulture>=2.16",
 ]

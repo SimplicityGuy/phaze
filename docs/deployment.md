@@ -307,6 +307,7 @@ The `api` container does **not** start uvicorn directly. It runs `uv run python 
 
 1. Runs `phaze.cert_bootstrap.ensure_certs_present(/certs, ...)` to generate (or no-op past) the internal CA + leaf cert **before** uvicorn binds.
 2. `os.execvp`-replaces the process with `uvicorn phaze.main:app --ssl-keyfile /certs/phaze-server.key --ssl-certfile /certs/phaze-server.crt`, so signals and PID 1 propagate cleanly.
+3. A failed application startup ends the container non-zero. uvicorn exits 3 ("Application startup failed. Exiting."), and the entrypoint's exit status is the container's, so `restart: unless-stopped` recovers it once the cause is fixed (for example a rotated database or broker password). The broker pool is closed when its connect fails (`ResilientPostgresQueue.connect`); before that fix, its retrying pool workers kept the process alive, and the container stayed up and unhealthy.
 
 The entrypoint reads three env vars, all with safe defaults so a plain `docker compose up` works in dev: `PHAZE_CERTS_DIR` (default `/certs`), `PHAZE_API_HOST` (default `localhost`, baked into the leaf CN), and `PHAZE_API_TLS_SANS` (default `localhost,127.0.0.1,api`). The bootstrap is idempotent — restarts against a populated `/certs/` skip regeneration.
 
@@ -363,6 +364,11 @@ opaque crash-loop. A fresh `git clone` already materializes `./certs/` (it ships
 `.gitkeep`) owned by the cloning operator, and `just up` re-creates it defensively; the explicit
 `mkdir -p certs` above is belt-and-suspenders. If you hit the crash anyway, the entrypoint now prints
 the exact fix: `sudo chown -R 1000:1000 certs`.
+
+**The `analytics_ro` database role must exist before `api` starts.** Migration 095 grants to it, never creates it,
+and fails the upgrade while it is absent. A fresh `pgdata` volume gets it from `deploy/postgres-init/` (mounted at
+`/docker-entrypoint-initdb.d`). An existing volume, or a Postgres you provision yourself, needs that file run as the
+cluster superuser first. See [Provisioning the role](analytics-read-only-access.md#provisioning-the-role).
 
 On first start, the `api` container's entrypoint generates the internal CA + leaf cert into
 `./certs/`. Watch the logs:
@@ -680,6 +686,39 @@ services:
 ```
 
 The same pattern works for the agent's bearer token on a file server — mount the secret and set `PHAZE_AGENT_TOKEN_FILE=/run/secrets/phaze_agent_token`. The file's trailing newline is stripped, so the hashed wire string still matches the `token_hash` row (a stray `\n` would otherwise cause a permanent 401). A `_FILE` path that is missing or unreadable fails fast at startup with a clear error.
+
+## Upgrading: server first, then agents
+
+Upgrade the **application server first**, then the file-server agents and any burst (Kueue / cloud) images.
+Never the other way round.
+
+The analysis completion callback (`PUT /api/internal/agent/analysis/{file_id}`) gained optional fields:
+`subwindows` and `beat_grid` (`docs/design/0026-subwindow-mood-and-beat-grid.md` section 5), and `embeddings`, the
+per-window Discogs-EffNet embeddings (base64 little-endian float16, 1280 values per coarse window).
+
+- **Older agent, newer server:** works. The fields are optional, the analysis persists as before, and any grids
+  and embeddings stored for that file are deleted, because they belonged to a previous run.
+- **Newer agent, older server:** the agent asks `whoami` first and sends `subwindows`, `beat_grid` and `embeddings`
+  only to a server that lists `analysis_grids` / `analysis_embeddings`, so the analysis completes without them.
+  Do not rely on that: the supported order is still server first. A server that predates a field rejects it with
+  a 422, and `FAILURE_IS_TERMINAL[ANALYZE]` makes that permanent, so a finished multi-hour analysis is discarded and
+  the file does not come back around.
+- **A `whoami` that fails** (rather than answering without a capability) sends no PUT at all. The completion is
+  retried the way a failed PUT is: the worker lane's SAQ retry, or the burst pod's `EXIT_CALLBACK` re-drive. A PUT
+  stripped of fields the server merely failed to confirm would make the server delete the file's stored grids and
+  embeddings and keep none of this run's.
+- **Turning embeddings off without a rollback:** set `PHAZE_ANALYSIS_EMBEDDINGS=off` in the agent's environment (and
+  in the agent-env ConfigMap for burst pods) and restart. The genre sweep then runs the plain classifier and the PUT
+  carries no `embeddings`; see `docs/configuration.md`.
+- **Body size:** embeddings cost about 3.4 kB per coarse window (3,416 base64 characters), so a 12 h file at 180 s
+  coarse windows (240 windows) adds about 0.8 MB to the PUT. The application sets no request-body limit on this
+  route (uvicorn and FastAPI have none by default); the schema caps `embeddings` at 5,000 windows (about 17 MB).
+  If you put a reverse proxy in front of the app server, its body limit (for example nginx's
+  `client_max_body_size`, whose default is 1 MB and which a 12 h file's embeddings already approach) must be raised to
+  at least 20 MB.
+
+So before pulling a new `PHAZE_IMAGE_TAG` on any file server, or dispatching a burst image built from the new
+tag, confirm the app server is already running it. A rollback runs the other way: agents first, then the server.
 
 ## Rollback Procedure
 
