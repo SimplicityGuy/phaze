@@ -30,6 +30,13 @@ An MPEG audio file that FFmpeg misdetects because of a junk prefix (phaze-oap6y)
 remuxed: it is byte-spliced into a scratch ``.mp3`` of its ID3v2 tag plus its real frames, found
 by :mod:`phaze.services.mpeg_frames`. Both lanes get that through this one seam.
 
+A track whose codec the installed essentia cannot decode (phaze-evt9d; Opus on the Linux x86_64
+wheel) is transcoded to FLAC in scratch, exactly like a >2-channel track, whether it is a plain
+audio file or a track inside a video container. Which codecs that is gets asked of essentia itself,
+in a subprocess (:func:`essentia_decodes`, :mod:`phaze.services.analysis_probe`). Every track
+essentia CAN decode keeps the path it had before. If even the FLAC transcode fails, the file fails
+with :class:`UndecodableAudioError`, which names the codec, and essentia never sees it.
+
 This module must not import ``phaze.database``, ``phaze.tasks.session``, SQLAlchemy, or Essentia:
 both the agent worker and the Postgres-free one-shot job runner import it.
 """
@@ -42,6 +49,7 @@ import contextlib
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -51,6 +59,7 @@ import structlog
 
 from phaze.services import mpeg_frames
 from phaze.services.analysis_exec import _STDERR_LINE_MAX, _STDERR_TAIL_LINES
+from phaze.services.analysis_probe import DECODER_PROTOCOL_PREFIX as _DECODER_PROTOCOL_PREFIX
 
 
 if TYPE_CHECKING:
@@ -80,6 +89,16 @@ _DEFAULT_HEARTBEAT_INTERVAL_SEC = 5.0
 # (review correction, phaze-3ea41) rather than re-declaring the same two numbers a second
 # time -- both modules bound a subprocess's trailing stderr the same way for the same reason
 # (diagnosis without an unbounded string), so one definition is the source of truth.
+
+# phaze-evt9d: the module that answers "can the installed essentia decode this codec?" in a
+# subprocess of the SAME interpreter the analysis child runs under (analysis_exec execs
+# ``sys.executable -m phaze.analysis_child``), so it asks the library that will do the decode.
+_DECODER_PROBE_MODULE = "phaze.services.analysis_probe"
+# Verdicts per codec name for this process's lifetime: the installed library does not change
+# under a running process, and an agent worker would otherwise pay an essentia import per file.
+# ``None`` records a probe that could not answer, so a broken environment is reported once per
+# codec rather than once per file.
+_ESSENTIA_DECODER_VERDICTS: dict[str, bool | None] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +154,77 @@ class AudioExtractionError(RuntimeError):
     stored ``error_message`` immediately and do not fall through to their generic
     retryable-aware handler for this error.
     """
+
+
+class UndecodableAudioError(AudioExtractionError):
+    """The selected track's codec is one essentia cannot decode, and transcoding it to FLAC failed too.
+
+    phaze-evt9d. A subclass of :class:`AudioExtractionError`, so both lanes give it the same
+    terminal, stored, non-retried treatment; its message names the codec, so the stored
+    ``error_message`` says WHICH codec could not be analyzed rather than only that ffmpeg failed.
+    Raised before essentia ever opens the file, which is the point: handing essentia a codec it
+    cannot decode is a native abort (phaze-j4xxl), not an exception.
+    """
+
+    def __init__(self, message: str, *, codec: str | None) -> None:
+        super().__init__(message)
+        self.codec = codec
+
+
+async def essentia_decodes(codec_name: str | None) -> bool | None:
+    """Whether the installed essentia can decode ``codec_name`` (an ffprobe ``codec_name``).
+
+    ``True`` / ``False`` come from essentia's own libavcodec (:mod:`phaze.services.analysis_probe`),
+    asked once per codec per process and remembered. ``None`` means the question could not be
+    answered: no codec name, or a probe that failed (logged). Callers treat ``None`` like ``False``
+    and transcode, because a FLAC transcode costs time while a codec essentia cannot decode costs a
+    native abort.
+    """
+    if not codec_name:
+        return None
+    if codec_name not in _ESSENTIA_DECODER_VERDICTS:
+        _ESSENTIA_DECODER_VERDICTS[codec_name] = await _probe_essentia_decoder(codec_name)
+    return _ESSENTIA_DECODER_VERDICTS[codec_name]
+
+
+async def _probe_essentia_decoder(codec_name: str) -> bool | None:
+    """Run :mod:`phaze.services.analysis_probe` for one codec name; ``None`` when it cannot answer.
+
+    Deliberately unbounded, like every ffprobe in this module: it imports a library and makes two
+    lookups, and a wall clock here would be the phaze-1b39 shape.
+    """
+    argv = [sys.executable, "-m", _DECODER_PROBE_MODULE, codec_name]
+    try:
+        # Fixed list argv, never a shell (S603/B603-clean, as above).
+        proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except OSError as exc:
+        logger.warning("essentia_decoder_probe_failed", codec=codec_name, error=str(exc)[:_STDERR_LINE_MAX])
+        return None
+    stdout, stderr = await proc.communicate()
+    verdict = _parse_decoder_verdict(stdout.decode("utf-8", errors="replace"), codec_name) if proc.returncode == 0 else None
+    if verdict is None:
+        tail = stderr.decode("utf-8", errors="replace").strip().splitlines()[-_STDERR_TAIL_LINES:]
+        logger.warning(
+            "essentia_decoder_probe_failed",
+            codec=codec_name,
+            returncode=proc.returncode,
+            error=" | ".join(line[:_STDERR_LINE_MAX] for line in tail) or "no verdict line",
+        )
+    return verdict
+
+
+def _parse_decoder_verdict(stdout: str, codec_name: str) -> bool | None:
+    """The verdict for ``codec_name`` from the probe's protocol line, or ``None`` if there is none."""
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith(_DECODER_PROTOCOL_PREFIX):
+            continue
+        try:
+            verdicts = json.loads(line[len(_DECODER_PROTOCOL_PREFIX) :])
+        except ValueError:
+            return None
+        verdict = verdicts.get(codec_name) if isinstance(verdicts, dict) else None
+        return verdict if isinstance(verdict, bool) else None
+    return None
 
 
 async def probe_container_streams(file_path: str, *, deep: bool = False) -> list[dict[str, Any]]:
@@ -322,9 +412,21 @@ def _resolve_dest_path(scratch_dir: str | Path | None, *, downmix: bool = False,
 
 
 def _build_ffmpeg_argv(
-    file_path: str, selected_index: Any, dest_path: Path, *, want_progress: bool, downmix: bool = False, deep_probe: bool = False
+    file_path: str,
+    selected_index: Any,
+    dest_path: Path,
+    *,
+    want_progress: bool,
+    downmix: bool = False,
+    deep_probe: bool = False,
+    transcode: bool = False,
 ) -> list[str]:
-    """Build stream-copy extraction or compressed stereo downmix argv.
+    """Build stream-copy extraction, compressed stereo downmix, or FLAC transcode argv.
+
+    ``downmix`` is ``-ac 2 -c:a flac``, as it always was. ``transcode`` (phaze-evt9d, a codec
+    essentia cannot decode) is ``-c:a flac`` with the track's own channel count; both together are
+    the downmix argv. The output is a FILE in scratch, never a pipe: PCM held in memory would break
+    D-07's chunk bound, and the chunked decode re-opens the file from its start for every chunk.
 
     Review correction (phaze-3ea41): ``-progress pipe:1`` is requested ONLY when
     ``want_progress`` holds -- with no consumer for it, the extra pipe/pump is pure overhead,
@@ -354,6 +456,8 @@ def _build_ffmpeg_argv(
     )
     if downmix:
         argv.extend(("-ac", "2", "-c:a", "flac"))
+    elif transcode:
+        argv.extend(("-c:a", "flac"))
     else:
         argv.extend(("-c:a", "copy"))
     if want_progress:
@@ -386,8 +490,20 @@ async def _spawn_ffmpeg(argv: list[str], *, want_progress: bool) -> asyncio.subp
     return proc
 
 
-def _check_ffmpeg_result(returncode: int | None, dest_path: Path, stderr_tail: deque[str], file_path: str) -> None:
+def _check_ffmpeg_result(
+    returncode: int | None,
+    dest_path: Path,
+    stderr_tail: deque[str],
+    file_path: str,
+    *,
+    undecodable_codec: bool = False,
+    codec: str | None = None,
+) -> None:
     """Raise :class:`AudioExtractionError` for a failed or empty extraction, cleaning up first.
+
+    With ``undecodable_codec`` (the run was a FLAC transcode BECAUSE essentia cannot decode
+    ``codec``, phaze-evt9d) the failure is an :class:`UndecodableAudioError` naming the codec:
+    the file cannot be analyzed at all, and the stored error should say why.
 
     Review correction (phaze-3ea41): do NOT re-truncate the already-bounded joined tail
     (<=20 lines * 500 chars) down to 500 chars -- that discarded everything but the EARLIEST
@@ -399,6 +515,12 @@ def _check_ffmpeg_result(returncode: int | None, dest_path: Path, stderr_tail: d
         return
     dest_path.unlink(missing_ok=True)
     detail = " | ".join(stderr_tail) or "no stderr output"
+    if undecodable_codec:
+        msg = (
+            f"audio codec {codec!r} cannot be decoded by the installed essentia, and transcoding it to FLAC failed "
+            f"(exit {returncode}) for {file_path!r}: {detail}"
+        )
+        raise UndecodableAudioError(msg, codec=codec)
     msg = f"ffmpeg audio extraction failed (exit {returncode}) for {file_path!r}: {detail}"
     raise AudioExtractionError(msg)
 
@@ -660,6 +782,12 @@ async def extract_audio_track(
     this is the single highest-risk line in the change and the reason the return type is a pair
     of named fields rather than a string.
 
+    **The transcode branch (phaze-evt9d).** When the installed essentia cannot decode the selected
+    track's codec (:func:`essentia_decodes` is not ``True``), the skip branch does not apply and the
+    track is transcoded to a scratch FLAC instead of stream-copied, keeping its channel count
+    (``-ac 2`` still applies above two). A failed transcode raises :class:`UndecodableAudioError`.
+    A track essentia can decode takes exactly the path it took before.
+
     **The splice branch (phaze-oap6y)** runs first. When FFmpeg misdetects an MPEG audio file
     behind a junk prefix (:func:`_splice_if_misdetected`), this returns a scratch ``.mp3``
     holding the ID3v2 tag and the real frames, with ``cleanup_path`` equal to ``analysis_path``
@@ -705,8 +833,15 @@ async def extract_audio_track(
             msg = f"audio stream parameters unavailable after deep probe in {file_path!r}"
             raise AudioExtractionError(msg)
     downmix = isinstance(selected.get("channels"), int) and selected["channels"] > 2
+    # phaze-evt9d: a codec the installed essentia cannot decode (or whose decodability could not
+    # be established) is transcoded to FLAC, never handed to essentia -- whose AudioLoader aborts
+    # natively on one rather than raising. Everything it CAN decode keeps its old path.
+    raw_codec = selected.get("codec_name")
+    codec = raw_codec if isinstance(raw_codec, str) else None
+    undecodable_codec = (await essentia_decodes(codec)) is not True
+    transcode = downmix or undecodable_codec
 
-    if _is_already_plain_audio(container) and not recovered_probe and not downmix:
+    if _is_already_plain_audio(container) and not recovered_probe and not transcode:
         # phaze-l832u decision 2: nothing to demux and nothing to disambiguate -- analyze the
         # file where it lies. cleanup_path is None precisely so the caller's unconditional
         # unlink cannot reach this path (see AudioSource's docstring).
@@ -720,6 +855,8 @@ async def extract_audio_track(
 
     if others:
         _log_multi_track_selection(file_path, file_id, selected, others)
+    if undecodable_codec:
+        logger.info("video_audio_transcoding_undecodable_codec", file=file_path, file_id=file_id, codec=codec, selected_index=selected.get("index"))
 
     # CLEANUP GUARANTEE: this function deletes dest_path on every ONE OF ITS OWN failure exits
     # (ffmpeg nonzero exit / empty output, and the exceptional-exit branch below) -- never
@@ -728,9 +865,11 @@ async def extract_audio_track(
     # returned path in their own outer ``finally`` on every terminal exit (success or later
     # failure), unconditionally and independent of the pushed-original scratch copy's
     # retry-preserving cleanup (see each lane's own comment on why that copy differs).
-    dest_path = _resolve_dest_path(scratch_dir, downmix=downmix)
+    dest_path = _resolve_dest_path(scratch_dir, downmix=transcode)
     want_progress = heartbeat_cb is not None
-    argv = _build_ffmpeg_argv(file_path, selected["index"], dest_path, want_progress=want_progress, downmix=downmix, deep_probe=recovered_probe)
+    argv = _build_ffmpeg_argv(
+        file_path, selected["index"], dest_path, want_progress=want_progress, downmix=downmix, deep_probe=recovered_probe, transcode=transcode
+    )
     proc = await _spawn_ffmpeg(argv, want_progress=want_progress)
 
     # Review correction (phaze-3ea41): heartbeat_cb is FIRE-AND-FORGET (spawned, never awaited
@@ -767,7 +906,7 @@ async def extract_audio_track(
         dest_path.unlink(missing_ok=True)
         raise
 
-    _check_ffmpeg_result(returncode, dest_path, pump.stderr_tail, file_path)
+    _check_ffmpeg_result(returncode, dest_path, pump.stderr_tail, file_path, undecodable_codec=undecodable_codec, codec=codec)
 
     # Extraction branch: analysis_path IS the scratch file, so cleanup_path is the same path --
     # the caller deletes exactly what this call created, and never its input.

@@ -34,6 +34,8 @@ import gc
 import hashlib
 import math
 import resource
+import shutil
+import subprocess
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 import wave
@@ -99,6 +101,45 @@ def long_audio(tmp_path: Path) -> str:
     path = str(tmp_path / "sine_long.wav")
     _write_sine_wav(path, int(_LEAK_SPAN_SEC) + 10)
     return path
+
+
+_HAS_FFMPEG_LIBOPUS = (
+    shutil.which("ffmpeg") is not None
+    and shutil.which("ffprobe") is not None
+    # Fixed argv, no shell (a test fixture).
+    and " libopus " in subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=False).stdout  # noqa: S607
+)
+
+
+@pytest.fixture
+async def transcoded_long_audio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """`long_audio`'s shape, but the artifact phaze-evt9d's transcode produces (acceptance 5).
+
+    A real Opus file of the same length, put through the REAL `extract_audio_track` with Opus
+    declared undecodable (as the Linux x86_64 wheel reports it), so what the leak guard decodes is
+    the scratch FLAC the pipeline now hands essentia in place of Opus. Opus is 48 kHz, so this
+    variant also resamples from a different source rate than the WAV does.
+    """
+    if not _HAS_FFMPEG_LIBOPUS:
+        pytest.skip("ffmpeg/ffprobe with the libopus encoder is not installed on this runner")
+    import phaze.services.video_audio as video_audio
+
+    async def _opus_undecodable(codec_name: str | None) -> bool | None:
+        return codec_name != "opus"
+
+    monkeypatch.setattr(video_audio, "essentia_decodes", _opus_undecodable)
+    source = tmp_path / "long.opus"
+    seconds = int(_LEAK_SPAN_SEC) + 10
+    proc = subprocess.run(  # noqa: S603
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=220:duration={seconds}", "-c:a", "libopus", "-b:a", "32k", str(source)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    extracted = await video_audio.extract_audio_track(str(source), scratch_dir=tmp_path / "scratch")
+    assert extracted.analysis_path.endswith(".flac"), "the fixture must be the transcode's output, or it guards nothing new"
+    return extracted.analysis_path
 
 
 def _sha(buf: Any) -> str:
@@ -595,8 +636,12 @@ def _hwm_bytes() -> int:
 
 
 @pytest.mark.integration
-def test_repeated_gated_chunk_decodes_do_not_grow_peak_rss(long_audio: str) -> None:
+@pytest.mark.parametrize("source", ["long_audio", "transcoded_long_audio"])
+def test_repeated_gated_chunk_decodes_do_not_grow_peak_rss(source: str, request: pytest.FixtureRequest) -> None:
     """The bug itself: N identical chunk decodes must not cost N times one chunk's memory.
+
+    Run on two inputs: the original 8 kHz WAV, and (phaze-evt9d) the scratch FLAC the pipeline now
+    transcodes an undecodable codec into, so the guard covers the path those files take.
 
     Nothing about the chunk changes between calls — same file, same windows, same rate, same
     gate — so the process cannot legitimately need more memory on call 3 than on call 1. Before
@@ -615,6 +660,7 @@ def test_repeated_gated_chunk_decodes_do_not_grow_peak_rss(long_audio: str) -> N
     growth against a 150 MiB budget) while leaving room for allocator noise and whatever
     essentia caches on first use.
     """
+    long_audio: str = request.getfixturevalue(source)
     windows = [(i, i * _LEAK_WINDOW_SEC, (i + 1) * _LEAK_WINDOW_SEC) for i in range(_LEAK_WINDOWS)]
 
     for _ in range(_LEAK_WARMUP):  # the first call also pays one-off essentia/allocator init
