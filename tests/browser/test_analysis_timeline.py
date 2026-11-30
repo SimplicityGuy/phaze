@@ -569,6 +569,105 @@ async def test_one_elapsed_time_drives_every_inspection_target_from_pointer_glyp
     assert left == resting
 
 
+# Scrolls whatever holds ``selector`` until that element has left the point (x, y), exactly as a
+# focus scroll or a reflow would, WITHOUT moving the pointer. The spacer only guarantees there is
+# room to scroll. Resolves once the browser has delivered the boundary event that scroll causes --
+# ``leave`` on ``boundary`` -- so the caller is ordered AFTER it, not racing it.
+_SCROLL_OUT_FROM_UNDER_POINTER_JS = """([selector, boundary, leave, x, y]) => new Promise((resolve, reject) => {
+    const el = document.querySelector(selector);
+    if (!el.contains(document.elementFromPoint(x, y))) return reject(new Error('the pointer is not resting on ' + selector));
+    let scroller = el.parentElement;
+    // `overflow-x: auto` wrappers compute `overflow-y: auto` too, so also require room to scroll.
+    while (scroller && !(/(auto|scroll)/.test(getComputedStyle(scroller).overflowY) && scroller.scrollHeight > scroller.clientHeight + 1))
+        scroller = scroller.parentElement;
+    scroller = scroller || document.scrollingElement;
+    const spacer = document.createElement('div');
+    spacer.style.height = '3000px';
+    spacer.style.flexShrink = '0';
+    scroller.appendChild(spacer);
+    const guard = setTimeout(() => reject(new Error('the scroll never delivered ' + leave + ' on ' + boundary)), 10000);
+    document.querySelector(boundary).addEventListener(leave, () => { clearTimeout(guard); resolve(); }, { once: true });
+    // All the way into the spacer: the wheel's column is `sticky` and only leaves once its grid has.
+    scroller.scrollTop = scroller.scrollHeight;
+})"""
+
+
+@pytest.mark.parametrize(
+    ("rests_on", "boundary", "leave"),
+    [
+        pytest.param('[data-track-row][data-track-position="1"]', "[data-tracklist-index]", "mouseleave", id="tracklist"),
+        pytest.param("[data-set-glyph]", "[data-set-glyph]", "pointerleave", id="glyph"),
+        pytest.param("[data-timeline-inspector]", "[data-timeline-inspector]", "pointerleave", id="inspector"),
+        pytest.param('[data-journey-node][data-node-index="0"]', "[data-harmonic-wheel]", "mouseleave", id="wheel"),
+        pytest.param('[data-journey-row][data-node-index="0"]', "[data-harmonic-runs]", "mouseleave", id="runs-table"),
+    ],
+)
+async def test_a_scroll_under_a_resting_pointer_does_not_override_the_keyboard(
+    page: Any, seed: Seeder, rests_on: str, boundary: str, leave: str
+) -> None:
+    """phaze-2sr06: content moving under a pointer nobody moved is not operator input.
+
+    A browser sends ``mouseleave``/``pointerleave`` when a scroll carries a target out from under a
+    stationary pointer, and those handlers rest the page on the peak. Focusing the inspector scrolls
+    the page, so the event raced the operator's keys: in CI it landed between Home and ArrowRight,
+    which then stepped from the peak (537.143 s) to 540 instead of from 0 to 15. This forces that
+    ordering, so it does not depend on which side of a key press the browser happens to deliver it.
+    """
+    _file, timeline, _rest_sec = await _open_inspectable_record(page, seed)
+    inspector = timeline.locator("[data-timeline-inspector]")
+    target = page.locator(rests_on).first
+    await target.scroll_into_view_if_needed()
+    await page.evaluate(_INSPECTOR_AT_REST_JS)
+    box = await target.bounding_box()
+    assert box is not None
+    # Near the left edge: the inspector is wider than the viewport that clips it, so its centre is not on screen.
+    offset = {"x": min(box["width"] / 2, 100.0), "y": min(box["height"] / 2, 20.0)}
+    await target.hover(position=offset)
+    box = await target.bounding_box()
+    assert box is not None
+    point = [box["x"] + offset["x"], box["y"] + offset["y"]]
+
+    # `preventScroll` keeps this focus from moving anything: the scroll below is the only one, and it
+    # happens at a known place in the key sequence.
+    await inspector.evaluate("el => el.focus({ preventScroll: true })")
+    await page.keyboard.press("Home")
+    await page.evaluate(_SCROLL_OUT_FROM_UNDER_POINTER_JS, [rests_on, boundary, leave, *point])
+    assert (await _marks(page))["valueNow"] == "0"
+    await page.keyboard.press("ArrowRight")
+    assert (await _marks(page))["valueNow"] == "15"
+
+    # The keyboard holds the inspection only until the pointer is really used again.
+    await _hover_inspector(page, inspector, 0.3)
+    await _wait_for_inspected_time(page, _INSPECTION_DURATION_SEC * 0.3, tolerance=2.0)
+    await page.mouse.move(2, 2)
+    await _wait_for_inspected_time(page, _rest_sec, tolerance=0.001)
+
+
+@pytest.mark.parametrize("scrolls_with", ["no-keyboard", "mouse-wheel"])
+async def test_a_pointer_users_scroll_still_moves_the_inspection(page: Any, seed: Seeder, scrolls_with: str) -> None:
+    """The other side of phaze-2sr06: only a keyboard-held inspection ignores a still pointer.
+
+    A reader who never touched the keyboard still has the page rest when a scroll carries the row away,
+    and a real mouse wheel hands the inspection back to the pointer even though the pointer never moves.
+    """
+    _file, timeline, rest_sec = await _open_inspectable_record(page, seed)
+    row_selector = '[data-track-row][data-track-position="1"]'
+    row = page.locator(row_selector)
+    await row.hover()
+    await _wait_for_inspected_time(page, _TRACK_ONE_MIDPOINT_SEC)
+    box = await row.bounding_box()
+    assert box is not None
+    point = [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2]
+
+    if scrolls_with == "no-keyboard":
+        await page.evaluate(_SCROLL_OUT_FROM_UNDER_POINTER_JS, [row_selector, "[data-tracklist-index]", "mouseleave", *point])
+    else:
+        await timeline.locator("[data-timeline-inspector]").evaluate("el => el.focus({ preventScroll: true })")
+        await page.keyboard.press("Home")
+        await page.mouse.wheel(0, 5000)
+    await _wait_for_inspected_time(page, rest_sec, tolerance=0.001)
+
+
 async def test_the_inspection_wait_fails_when_the_pointer_sample_is_never_applied(page: Any, seed: Seeder) -> None:
     """Negative control for `_wait_for_inspected_time`: a wait that cannot fail proves nothing.
 
