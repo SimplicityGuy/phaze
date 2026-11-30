@@ -185,7 +185,7 @@ the archive.
 ## Blast-radius statement (CLAUDE.md rule 4)
 
 This changes the coarse-tier model path, and the stored per-window `features`, `mood`, `danceability`, `mood_scores` and
-`energy`, for **all 101,000 files and 121,572.3 audio hours** in the corpus (the population `phaze-webi9` measured),
+`energy`, for **all 101,000 files and 121,572.3 audio hours** in the corpus (the population the dispatcher measured with a read-only query on 2026-11-11, recorded in `docs/spikes/phaze-cmsr0-embedding-storage.md`; `phaze-webi9` reuses it),
 plus every derived `set_profile` projection built from them. What currently works that this could break:
 
 1. **Stored scores change level, not just noise.** On this input `mood_sad` moves 0.76 to 0.18 and `danceability`

@@ -80,11 +80,11 @@ Three repetitions, 3 windows of 180 s each, fresh process per arm, interleaved. 
 
 An earlier 4-window pass at load 214 to 228 agreed (wall 1.44 / 2.00 / 3.81 s). Read-out:
 
-- **Reading the embedding instead of the logits costs the same** (cpu 2.99 vs 3.05 mean). The output node is a `Flatten` *before* the classification head, so nothing extra is computed.
-- **Reading it in addition costs one more full effnet pass**: `both2pass` is **1.9x** the single arm in cpu (5.92 vs 3.05 s mean) and 1.6 to 2.0x in wall. A second wrapper re-runs the mel front-end and the whole network; essentia keeps no shared state between wrappers.
+- **Reading the embedding instead of the logits costs the same** (cpu 3.06 vs 3.05 s mean). The output node is a `Flatten` *before* the classification head, so nothing extra is computed.
+- **Reading it in addition costs one more full effnet pass**: `both2pass` is **1.9x** the single arm in cpu (5.92 vs 3.05 s mean) and 1.5 to 2.0x in wall (against `logits`, repetition by repetition: 3.70 / 1.86 = 1.99, 2.91 / 1.90 = 1.53, 3.38 / 1.70 = 1.99). A second wrapper re-runs the mel front-end and the whole network; essentia keeps no shared state between wrappers.
 - **Graph construction is negligible**: 0.03 to 0.12 s, against 1.7 to 3.7 s of inference per 180 s window.
 
-**Peak RSS shows no systematic difference between arms.** The three arms span 1.12 to 1.40 GiB and the spread *within* an arm (1203 to 1402 MiB for `logits`) is larger than the spread *between* arms. The process baseline before any graph is 0.31 to 0.36 GiB. The one thing that differs is the returned array, `(180, 1280)` float32 = 0.92 MB against `(180, 400)` = 0.29 MB per window, which is below the noise. Under this load a difference of a few MiB cannot be measured, and none was seen above noise.
+**Peak RSS shows no systematic difference between arms.** The three arms span 1.09 to 1.37 GiB (1121 to 1402 MiB / 1024) and the spread *within* an arm (1203 to 1402 MiB for `logits`) is larger than the spread *between* arms. The process baseline before any graph is 0.30 to 0.35 GiB (309 to 361 MiB across these runs and the earlier 4-window pass, from the recorded run output, / 1024). The one thing that differs is the returned array, `(180, 1280)` float32 = 0.92 MB against `(180, 400)` = 0.29 MB per window, which is below the noise. Under this load a difference of a few MiB cannot be measured, and none was seen above noise.
 
 ### E4. Per archive-hour and for the archive
 
@@ -93,7 +93,7 @@ Coarse tier is 20 windows of 180 s per audio hour (`docs/spikes/phaze-cmsr0-embe
 | | per audio hour | archive (121,572.3 h) |
 |---|---|---|
 | `emb` replacing `logits` | +0 | +0 |
-| `emb` **in addition** (second wrapper pass) | **about +61 cpu-s** (+5.9 s wall at the measured wall rate, 20 x 2.9 to 3.7 s total vs 20 x 1.7 to 1.9) | about **+7.4 M cpu-s, about 2,060 cpu-hours** |
+| `emb` **in addition** (second wrapper pass) | **about +61 cpu-s** (about +30 s wall at the measured mean wall rates: `both2pass` (3.70 + 2.91 + 3.38) / 3 = 3.33 s, `logits` (1.86 + 1.90 + 1.70) / 3 = 1.82 s, 20 x (3.33 - 1.82) = 30.2 s) | about **+7.4 M cpu-s, about 2,060 cpu-hours** |
 
 The same per-audio-hour figure is expected for the fine tier (120 windows of 30 s per hour at about 29 patches each is the same patch count per hour as the coarse tier), **linear in patches by construction, not measured here**.
 

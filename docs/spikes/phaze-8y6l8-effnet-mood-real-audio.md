@@ -38,7 +38,7 @@ that the deployed MusiCNN/VGGish graphs stored in Postgres closely enough to rep
 - **Control arm.** The production model-major sweep (`_run_model_sets_over_windows`) with the image's
   own models, in the variant mode that matches what was stored for each file:
   `msd` (11 graphs) for `<set-01>` to `<set-04>`, and `all` (the 33-graph ensemble) for `<set-05>` to `<set-07>`.
-  The stored variant sets are mixed across the archive; this is a finding in its own right (below).
+  The stored variant sets are therefore mixed across the archive, which Recommendation 3 asks to have recorded.
 - **EffNet arm.** One `discogs-effnet-bs64-1` embedding sweep, then all 11 public mood/attribute heads
   (`TensorflowPredict2D`), same windows. Licence: CC BY-NC-SA 4.0 for all MTG models, as recorded in
   the parent spike.
@@ -63,7 +63,7 @@ that the deployed MusiCNN/VGGish graphs stored in Postgres closely enough to rep
 | max absolute difference, any of the 11 scores | 2.4e-7 |
 | worst per-score mean absolute difference | 2.7e-8 |
 | Pearson control vs stored, every score | 1.0000 |
-| `<set-05>` to `<set-07>` (2 threads) against the 1e-6 tolerance | met (max 2.4e-7 across all 91) |
+| `<set-05>` to `<set-07>` (2 threads) against the 1e-6 tolerance | met: all 35 windows within 1e-6 (this stratum's own max was not recorded separately; it cannot exceed 2.4e-7, the max across all 91) |
 | `<set-01>` to `<set-04>` (1 thread) | max 2.4e-7; exact on one file |
 
 All 91 windows are within 1e-6 (largest difference 2.4e-7). The re-run is a valid reference for the
@@ -137,7 +137,7 @@ host loads)
 
 Control total 14786 cpu-s against 363 cpu-s for the EffNet arm over 91 windows: about 41 times less cpu
 (27 times on the `msd` files, 61 times on the ensemble files). Peak resident memory per container was
-1.0 to 2.0 GiB, well inside the 6 GiB cap. Decode took 15 to 36 s per file.
+0.95 to 1.95 GiB (970 to 2000 MiB / 1024), well inside the 6 GiB cap. Decode took 15 to 36 s per file.
 
 ## Verdict
 
@@ -146,7 +146,7 @@ Control total 14786 cpu-s against 363 cpu-s for the EffNet arm over 91 windows: 
 - The control reproduces the stored scores, so the comparison is sound.
 - The EffNet heads track the stored scores as a ranking signal for several moods (Pearson 0.76 to 0.86
   for electronic, party, relaxed, acoustic, danceability and gender) but not for aggressive (0.48),
-  happy (0.63), sad (0.59) or tonality (0.41).
+  happy (0.63), sad (0.59), voice_instrumental (0.70) or tonality (0.41).
 - Absolute levels differ by up to 0.29 in the mean. The UI and any threshold on stored values would
   change meaning, so existing thresholds cannot carry over unchanged.
 - Dominant-mood agreement is 25 of 91 against the stored label (24 of 91 against the control-derived
