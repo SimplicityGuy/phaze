@@ -8,7 +8,7 @@ re-hashes the harness role once, and these tests hold three things in place:
 
 * both harness entry points still call it -- ``just up-test-db`` for the local 5433 container and the
   CI matrix job for its ``services.postgres`` container -- so the saving cannot silently regress;
-* against a real throwaway ``postgres:18-alpine``, it leaves the role at one iteration, keeps the
+* against a real throwaway ``postgres:19-alpine``, it leaves the role at one iteration, keeps the
   password ``phaze`` working over real SCRAM, and is a no-op the second time;
 * it refuses any container that is not the ephemeral harness BEFORE touching Postgres, because
   re-setting a password to ``phaze`` is a no-op only where ``phaze`` already is the password.
@@ -37,7 +37,7 @@ _SCRIPT = _REPO_ROOT / "scripts" / "harness-scram-iterations.sh"
 _JUSTFILE = _REPO_ROOT / "justfile"
 _TESTS_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "tests.yml"
 
-_PG_IMAGE = "postgres:18-alpine"
+_PG_IMAGE = "postgres:19-alpine"
 _HARNESS_ENV = ("POSTGRES_USER=phaze", "POSTGRES_PASSWORD=phaze", "POSTGRES_DB=phaze_test")
 
 

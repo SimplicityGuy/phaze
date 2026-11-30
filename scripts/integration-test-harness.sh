@@ -8,7 +8,7 @@ set -euo pipefail
 
 docker_bin="${DOCKER_BIN:-docker}"
 just_bin="${JUST_BIN:-just}"
-pg_image="${PHAZE_INTEGRATION_POSTGRES_IMAGE:-postgres:18-alpine}"
+pg_image="${PHAZE_INTEGRATION_POSTGRES_IMAGE:-postgres:19-alpine}"
 pg_shm_size="${PHAZE_INTEGRATION_POSTGRES_SHM_SIZE:-256m}"
 valkey_image="${PHAZE_INTEGRATION_VALKEY_IMAGE:-valkey/valkey:9-alpine}"
 bind_ip="${PHAZE_INTEGRATION_BIND_IP:-127.0.0.1}"

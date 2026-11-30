@@ -42,27 +42,49 @@ The collector uses Docker Compose's `com.docker.compose.project.working_dir` lab
 |---------|---------------|---------|-------|------|
 | `api` | build `Dockerfile` | `uv run python -m phaze.entrypoint` | `${API_PORT:-8000}:8000` | FastAPI + admin UI behind TLS. Mounts `${CA_PATH:-./certs}:/certs:rw` for the cert bootstrap. |
 | `worker` | build `Dockerfile` | `uv run saq phaze.tasks.controller.settings` | — | Control-role SAQ worker (`PHAZE_ROLE=control`). Fileless; no volume mounts. |
-| `postgres` | `postgres:18-alpine` | — | `${POSTGRES_BIND_IP:-127.0.0.1}:5432:5432` | Primary database. Loopback-only by default; set `POSTGRES_BIND_IP` to the app-server's private LAN IP in production so agents reach the SAQ broker (mirrors `REDIS_BIND_IP`). `POSTGRES_PASSWORD` is `${POSTGRES_PASSWORD:?}` — compose parse fails if unset. `shm_size: "256m"`  — Docker's 64 MB `/dev/shm` default starves Postgres's parallel dynamic-shared-memory allocations, which surfaces as failed parallel queries and index builds rather than as an obvious out-of-memory; `justfile:21` mirrors the same value for the test container. Data on the `pgdata` named volume mounted at `/var/lib/postgresql`. |
+| `postgres` | `postgres:19-alpine` | — | `${POSTGRES_BIND_IP:-127.0.0.1}:5432:5432` | Primary database. Loopback-only by default; set `POSTGRES_BIND_IP` to the app-server's private LAN IP in production so agents reach the SAQ broker (mirrors `REDIS_BIND_IP`). `POSTGRES_PASSWORD` is `${POSTGRES_PASSWORD:?}` — compose parse fails if unset. `shm_size: "256m"`  — Docker's 64 MB `/dev/shm` default starves Postgres's parallel dynamic-shared-memory allocations, which surfaces as failed parallel queries and index builds rather than as an obvious out-of-memory; `justfile:21` mirrors the same value for the test container. Data on the `pgdata` named volume mounted at `/var/lib/postgresql`. |
 | `redis` | `valkey/valkey:9-alpine` | `valkey-server --requirepass ${REDIS_PASSWORD:?...}` | `${REDIS_BIND_IP:-127.0.0.1}:6379:6379` | Cache / rate-limit / counters (no longer the SAQ broker — Postgres is, via `PHAZE_QUEUE_URL`). `--requirepass` fails fast at compose-parse time if `REDIS_PASSWORD` is unset. |
 
 `api` and `worker` are built from the same `Dockerfile` and differ only by their `command`: `api` runs the cert-bootstrap entrypoint then uvicorn; `worker` runs the controller SAQ worker with `PHAZE_ROLE=control`.
 
 #### Bumping the Postgres tag
 
-The pinned Postgres image lives in **exactly three** places, and all three must move together:
+The main Postgres image pins must move together:
 
 | # | Site | Form |
 |---|------|------|
-| 1 | `justfile` (`postgres_image`) | `postgres_image := "postgres:18-alpine"` (test container) |
-| 2 | `docker-compose.yml` (`postgres.image`) | `image: postgres:18-alpine` (production) |
-| 3 | `.github/workflows/tests.yml` (`services.postgres.image`) | `image: postgres:18-alpine` (CI service) |
+| 1 | `justfile` (`postgres_image`) | `postgres_image := "postgres:19-alpine"` (test container) |
+| 2 | `docker-compose.yml` (`postgres.image`) | `image: postgres:19-alpine` (production) |
+| 3 | `.github/workflows/tests.yml` (`services.postgres.image`) | `image: postgres:19-alpine` (test and browser CI services) |
 
 `tests/agents/deployment/test_postgres_image_pin.py` fails the build if they disagree, so a
 partial bump is caught in CI rather than in production. This is the archive rollout outcome: the tag
 was previously hardcoded in **10** places — four of them `echo` strings, so a partial bump would
 happily *print* the old tag while *running* the new one. That was consolidated to these three
 sites plus the guard test, not to a single source of truth, because Compose and GitHub Actions
-cannot read a `justfile` variable.
+cannot read a `justfile` variable. The standalone integration harness fallback and the real-server
+fixtures for SCRAM, seat registration and test-database garbage collection must match too; the
+same guard checks these defaults.
+
+**Existing PostgreSQL 18 clusters need an explicit major upgrade.** Changing this image tag does
+not migrate data. The parent volume mount remains `/var/lib/postgresql`; the default data directory
+changes from `18/docker` to `19/docker`. The official image detects older cluster directories and
+refuses to initialize over them. Do not delete the volume, change `PGDATA` to hide the old cluster,
+or run `docker compose down -v` to bypass that refusal.
+
+Keep an existing installation on its PostgreSQL 18 image until a planned migration. Stop all
+writers, including API/controller workers and file-server agents using the SAQ broker, and take a
+verified backup of databases and roles. Rehearse a logical dump/restore using PostgreSQL 19 dump
+tools into a **separate PostgreSQL 19 volume**, or `pg_upgrade --check` with both major versions
+installed, before the cutover. Preserve
+the original volume; verify application migrations, row counts, roles and queue health on 19 before
+allowing writes. See the [PostgreSQL upgrade guide](https://www.postgresql.org/docs/19/upgrading.html).
+
+Before writes resume, an untouched 18 volume and matching image provide a rollback point. Once 19
+accepts writes, reverting to that volume loses the new writes; rollback then needs an explicit data
+reconciliation/restore plan. `pg_upgrade --link` also invalidates the old cluster when the new server
+starts, so it needs a separate backup rather than relying on the linked old volume. A binary
+downgrade cannot reuse the 19 cluster. This repository update does not perform the migration.
 
 #### The `redis` service runs Valkey
 

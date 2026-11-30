@@ -144,7 +144,7 @@ alias worktree-integrity := check-worktree-integrity
 # literal pins; tests/agents/deployment/test_postgres_image_pin.py is the mechanical guard that
 # keeps all three in step -- bump this value AND the other two pins together, or the
 # guard test fails and names the mismatch.
-postgres_image := "postgres:18-alpine"
+postgres_image := "postgres:19-alpine"
 # phaze-knwk: match production's docker-compose.yml `shm_size: "256m"` on every
 # justfile-launched Postgres container (up-test-db, test-integration, up-benchmark-db), so a
 # harness run cannot pass on a Postgres feature (a bigger parallel index build, a

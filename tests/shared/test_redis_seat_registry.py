@@ -86,9 +86,9 @@ _HIGHWATER_KEY = "phaze:test:redis-db-counter"
 # ask — telling those two apart is the whole of phaze-gmkua defect B.
 _ABSENT_PG_CONTAINER = "phaze-seatreg-test-no-such-postgres"
 
-# Matches docker-compose/CI (CLAUDE.md pins the harness to postgres:18-alpine), so the catalogue
+# Matches docker-compose/CI, so the catalogue
 # view these tests read is the one the script meets in production.
-_PG_IMAGE = "postgres:18-alpine"
+_PG_IMAGE = "postgres:19-alpine"
 
 
 def _docker(*args: str) -> subprocess.CompletedProcess[str]:
@@ -137,7 +137,7 @@ def throwaway_redis() -> Iterator[str]:
 def _postgres_ready(container: str) -> bool:
     """True once the FINAL server -- not the image's temporary init server -- is accepting connections.
 
-    ``postgres:18-alpine``'s entrypoint initialises a fresh data directory by starting a TEMPORARY
+    The image's entrypoint initialises a fresh data directory by starting a TEMPORARY
     server with ``listen_addresses=''`` (Unix socket only), running ``initdb``, then stopping it and
     starting the real server. A readiness probe over the socket (``docker exec ... psql -tAc 'select
     1'`` with no ``-h``) can observe that temporary server as ready, and the *next* probe then lands
