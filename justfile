@@ -164,8 +164,9 @@ test_db_bind_ip := env_var_or_default("PHAZE_TEST_DB_BIND_IP", "127.0.0.1")
 # `provision-test-db-seat`, and `check`) -- see phaze-20vd/phaze-pik6 for the concurrency invariants that
 # protect it. `test-integration` does NOT use this container; it has its own dedicated pair below.
 test_db_port := env_var_or_default("PHAZE_TEST_DB_PORT", "5433")
-# Fixed container name for the SHARED test-harness Postgres
-test_db_container := "phaze-test-db"
+# Shared by default; an owned container permits image-upgrade validation without replacing
+# another seat's running harness. All reuse/image/port and busy-seat guards still apply.
+test_db_container := env_var_or_default("PHAZE_TEST_DB_CONTAINER", "phaze-test-db")
 # THE TEST HARNESS RUNS VALKEY (phaze-8o294), and since phaze-aje5d every name says so. Each
 # `PHAZE_TEST_VALKEY_*` knob below still reads its pre-rename `PHAZE_TEST_REDIS_*` spelling as a
 # FALLBACK, so a shell or a CI secret that exports the old name keeps working; when both are set
