@@ -11,6 +11,42 @@
     // lanes and nothing else, which is exactly right because it has no satellites.
     const SCOPE_SELECTOR = "[data-inspection-scope]";
 
+    // phaze-2sr06: a scroll or a reflow moves content under a pointer nobody touched, and the browser
+    // answers with the same `mouseover` / `mouseleave` / `pointerleave` a hand would cause. Focusing
+    // the inspector scrolls the page, so those events arrived AFTER the operator's keys and rested or
+    // re-scrubbed over what the keyboard had just chosen. So once the keyboard has the inspection, a
+    // boundary event counts only if the pointer is somewhere new. It keeps the inspection until the
+    // pointer is really used -- moved, pressed or wheeled -- which is why a mouse-only reader who
+    // scrolls the tracklist past a still pointer is unaffected. One pointer and one keyboard per page,
+    // so this is module state, and these listeners are installed once however many records are swapped in.
+    let keyboardHolds = false;
+    let pointerAt = null;
+
+    function pointerHasNotMoved(event) {
+        // Within a pixel: Chromium reports fractions on pointer events and integers on mouse events.
+        return pointerAt !== null && Math.abs(event.clientX - pointerAt.x) < 1 && Math.abs(event.clientY - pointerAt.y) < 1;
+    }
+
+    function isStrayBoundary(event) {
+        // With no position seen yet there is nothing to have moved from; a real move reports one at once.
+        return keyboardHolds && (pointerAt === null || pointerHasNotMoved(event));
+    }
+
+    function releaseToPointer() {
+        keyboardHolds = false;
+    }
+
+    document.addEventListener(
+        "pointermove",
+        (event) => {
+            if (!pointerHasNotMoved(event)) releaseToPointer();
+            pointerAt = { x: event.clientX, y: event.clientY };
+        },
+        { capture: true, passive: true },
+    );
+    document.addEventListener("pointerdown", releaseToPointer, { capture: true, passive: true });
+    document.addEventListener("wheel", releaseToPointer, { capture: true, passive: true });
+
     function clamp(value, minimum, maximum) {
         return Math.min(Math.max(value, minimum), maximum);
     }
@@ -449,6 +485,11 @@
             inspect(time, false, false);
         }
 
+        /** The pointer left a target: rest, unless it was the target that left. */
+        function pointerRest(event) {
+            if (!isStrayBoundary(event)) rest();
+        }
+
         function pointerTime(event) {
             const bounds = inspector.getBoundingClientRect();
             return clamp((event.clientX - bounds.left) / bounds.width, 0, 1) * duration;
@@ -492,8 +533,11 @@
 
         inspector.addEventListener("pointermove", (event) => inspectFromPointer(pointerTime(event)));
         inspector.addEventListener("pointerdown", (event) => inspect(pointerTime(event), false, false));
-        inspector.addEventListener("pointerleave", rest);
-        inspector.addEventListener("focus", () => inspect(currentTime, true, false));
+        inspector.addEventListener("pointerleave", pointerRest);
+        inspector.addEventListener("focus", () => {
+            keyboardHolds = true;
+            inspect(currentTime, true, false);
+        });
         // Deliberately on the INSPECTOR, never on `document`. A global keydown handler would take
         // Left/Right away from every text field, dialog and native control on the page and would
         // shadow the browser's own shortcuts; the inspector is a `role="slider"` with `tabindex`,
@@ -506,6 +550,7 @@
             if (event.key === "ArrowLeft") next = [...stops].reverse().find((stop) => stop < currentTime - 1e-6) ?? 0;
             if (next === null) return;
             event.preventDefault();
+            keyboardHolds = true;
             inspect(next, true, false);
         });
 
@@ -514,7 +559,7 @@
                 const time = glyphTime(event);
                 if (time !== null) inspectFromPointer(time);
             });
-            glyph.addEventListener("pointerleave", rest);
+            glyph.addEventListener("pointerleave", pointerRest);
         }
 
         // Delegated on the tracklist SECTION, which htmx never replaces -- the Prioritize/Refresh
@@ -528,9 +573,14 @@
                 const time = rowTime(row);
                 if (time !== null) inspect(time, event.type === "focusin", false);
             };
-            tracklist.addEventListener("mouseover", enter);
-            tracklist.addEventListener("focusin", enter);
-            tracklist.addEventListener("mouseleave", rest);
+            tracklist.addEventListener("mouseover", (event) => {
+                if (!isStrayBoundary(event)) enter(event);
+            });
+            tracklist.addEventListener("focusin", (event) => {
+                keyboardHolds = true;
+                enter(event);
+            });
+            tracklist.addEventListener("mouseleave", pointerRest);
             tracklist.addEventListener("focusout", (event) => {
                 if (!tracklist.contains(event.relatedTarget)) rest();
             });
@@ -548,9 +598,14 @@
                 const time = nodeTime(node);
                 if (time !== null) inspect(time, event.type === "focusin", false);
             };
-            wheel.addEventListener("mouseover", enter);
-            wheel.addEventListener("focusin", enter);
-            wheel.addEventListener("mouseleave", rest);
+            wheel.addEventListener("mouseover", (event) => {
+                if (!isStrayBoundary(event)) enter(event);
+            });
+            wheel.addEventListener("focusin", (event) => {
+                keyboardHolds = true;
+                enter(event);
+            });
+            wheel.addEventListener("mouseleave", pointerRest);
             wheel.addEventListener("focusout", (event) => {
                 if (!wheel.contains(event.relatedTarget)) rest();
             });
@@ -572,12 +627,13 @@
         if (runsTable) {
             const rowOf = (event) => (event.target instanceof Element ? event.target.closest("[data-journey-row][data-node-index]") : null);
             runsTable.addEventListener("mouseover", (event) => {
+                if (isStrayBoundary(event)) return;
                 const row = rowOf(event);
                 if (!row) return;
                 const time = nodeTime(row);
                 if (time !== null) inspect(time, false, false);
             });
-            runsTable.addEventListener("mouseleave", rest);
+            runsTable.addEventListener("mouseleave", pointerRest);
         }
 
         viewport.addEventListener("scroll", updateOverflow, { passive: true });
