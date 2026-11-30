@@ -114,7 +114,7 @@ services:
     # container) -- Compose can't read a justfile variable, so this stays a literal pin.
     # tests/agents/deployment/test_postgres_image_pin.py mechanically asserts all three agree;
     # bump them together or the guard test fails and names the mismatch.
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     # phaze-rnh7 (D-05 / AUTH-03, mirrored from redis below): Postgres holds ALL of
     # the project's crown-jewel data (file metadata, proposals, tracklists, agent
     # token hashes), so it gets the SAME hardening as redis:
