@@ -528,6 +528,141 @@ owning agent at run time. Bring that agent back online and re-run the command â€
 a repeat enqueue of an already-queued file a clean no-op reported as `in_flight`) â€” no manual
 bookkeeping is needed to avoid double-enqueuing.
 
+## Re-analysing completed analyses (`backfill reanalyze-completed`)
+
+`phaze backfill reanalyze-completed` re-enqueues analyses that have already **finished**. Nothing
+else in phaze does that: `reenqueue-incomplete-analyses` (above) selects only files whose coverage is
+incomplete, the Retry buttons select only failed files, and Run Analysis selects only files with no
+analysis. It is the producer for the archive-wide re-analysis; the selection and routing logic lives in
+`phaze.services.reanalysis_backfill`.
+
+It is a `phaze.cli` command run by hand from the `api` container, like the backfill above:
+
+```bash
+docker compose exec api uv run phaze backfill reanalyze-completed --cutoff <ts> [--limit <n>] [--file-id <id> ...] [--apply]
+```
+
+Run `docker compose exec api uv run phaze backfill reanalyze-completed --help` for the flag summary.
+
+### Cutoff
+
+`--cutoff` is required and must be a timezone-aware ISO-8601 timestamp, normally the **start of the
+run**, for example `2026-12-01T00:00:00+00:00`. The cutoff is what makes the command safe to re-run:
+a file re-analysed after the cutoff is no longer selected, even when it legitimately stores no
+embedding. Use the same cutoff for every re-run of the same operation; a new cutoff selects the
+files again.
+
+### What gets selected: bucket A and bucket B
+
+Both buckets require the file to be present (not missing), of an analyzable music or video type, not
+yet applied or moved (an executed proposal leaves its `original_path` unusable), and not skipped for
+the analyze stage.
+
+- **Bucket A**: analysis completed **before the cutoff** and **no** `analysis_embedding` row. These
+  were analysed by a build that stored no embeddings, sub-windows or beat grid.
+- **Bucket B**: analysis failed **before the cutoff** with the child-died error, "... without a
+  result". Other failures are out of scope for this command.
+
+A file with a **live** cloud job (`awaiting`, `uploading`, `uploaded`, `submitted` or `running`) or a
+live `process_file` job is not enqueued again. The dry run counts these separately (see the output
+below). A finished `succeeded` or `failed` cloud job is not live and does not block the file.
+
+### Routing and priority
+
+Every selected file that is not live is routed by the **live** `cloud_route_threshold_sec` setting.
+The code default is 5400 seconds (90 minutes). The dry run prints the value in effect in its
+`routing:` line, so read that line rather than this page.
+
+- **At or above the threshold**, and cloud analysis is enabled and not forced local: the file is
+  **held for the cloud drain**. The hold replaces any terminal `cloud_job` row for that file. The
+  file then enters the drain CUE band first, then FIFO by `files.created_at`, like every other held
+  file.
+- **Under the threshold, or with no duration**, or with cloud analysis disabled or forced local: the
+  file is **enqueued on the owning file server's analyze lane** at a **lower priority than every
+  first-pass job** on that lane. Priority is offset by 1000 (`REANALYSIS_PRIORITY_OFFSET`), so a
+  first-pass file that is queued arrives first.
+
+### Dry run and sample
+
+Without `--apply` the command runs in a **read-only** transaction and writes nothing. It prints the
+cutoff, then one line per bucket, a total line and the routing line, then `DRY RUN: nothing written`.
+Each bucket line shows the count for every route: `local`, `cloud`, `in_cloud_pipeline` (live cloud
+job, skipped), and `live_job` (live `process_file` job, skipped).
+
+```bash
+docker compose exec api uv run phaze backfill reanalyze-completed --cutoff <ts>
+```
+
+To run a sample, restrict the selection before any routing:
+
+- `--limit <n>` keeps the first `n` selected files **ordered by file id**. It is not random, so the
+  same cutoff and `--limit` always select the same files.
+- `--file-id <id>` restricts the selection to that file. It is repeatable. A listed file that is in
+  neither bucket is silently not selected.
+
+Both are applied before routing, so a sample's dry run and its `--apply` run see the same files:
+
+```bash
+docker compose exec api uv run phaze backfill reanalyze-completed --cutoff <ts> --limit <n>
+docker compose exec api uv run phaze backfill reanalyze-completed --cutoff <ts> --limit <n> --apply
+```
+
+### Applying
+
+`--apply` holds the long files and enqueues the rest. The command prints the cutoff line, then one
+line per file as its outcome is decided, then the same per-bucket and routing lines as the dry run,
+then a summary:
+
+```
+cutoff: <ts>
+  <file-id>  <bucket>  <outcome>  <original_path>
+bucket A (...): ...
+...
+summary: A:queued=<n> B:in_flight=<n> ...
+```
+
+The outcome labels are `queued`, `in_flight` (a live job from an earlier run already holds the key),
+`awaiting_cloud` (held for the drain), `in_cloud_pipeline` and `live_job` (skipped as live), `blocked`
+(a dead job holds the deterministic key; see
+["blocked" remediation](#blocked-remediation) above), `unknown` (the key collided and could not be
+classified), `enqueue_error`, `no_active_agent` (the owning file server is offline; the file is not
+rerouted), and `vanished` (the file was deleted while being held).
+
+Exit status is `0` when the selection was empty or at least one file was productively routed
+(`queued`, `in_flight`, `awaiting_cloud`, `in_cloud_pipeline` or `live_job`). It is `1` only when
+candidates existed and none could be routed, for example when every owning agent was offline. A
+`1` needs attention; a `0` can still hide per-file `blocked` or `no_active_agent` lines, so read the
+summary.
+
+Measured on 2026-11-30 for the archive re-analysis: 24,867 bucket-A files and 236 bucket-B files.
+Run the dry run again for current counts before applying.
+
+### Re-running
+
+Re-running with the **same cutoff** is idempotent. SAQ's deterministic job key makes a repeat enqueue
+of a live job a no-op reported as `in_flight`. A held file reads `in_cloud_pipeline`. A job lost to a
+restart is re-driven by orphan recovery (`recover_orphaned_work`), which judges completion per attempt,
+so an old completion does not satisfy a newer, lost re-analysis. Bucket B keeps its `failed_at` and `error_message` until the re-run either succeeds (the analysis
+write clears them) or fails again.
+
+Progress is visible in the dry run too. Once a file's re-run completes after the cutoff, it leaves
+bucket A (or B), so the same dry run's counts go down.
+
+### Watching progress
+
+- The `--apply` output lists each file's outcome as it happens, so an interrupted run still leaves an
+  audit trail.
+- Watch the `analyze` lane cards in the Analyze workspace and `phaze queue status --queue
+  phaze-agent-<agent>-analyze` (see "Stranded `active` SAQ jobs" above for reading that output).
+- Watch the Awaiting-cloud card and `phaze queue status` for held long files.
+- Re-run the dry run with the same cutoff to see the remaining bucket counts.
+
+### Cancelling
+
+**There is no cancel yet.** This command has no cancel option, and stopping it does not withdraw jobs
+already enqueued or files already held. Adding a cancel is a planned follow-up. Until it ships, do not
+treat a stopped run as cancelled: check the lane and the Awaiting-cloud card.
+
 ## Local companion text and import backfill
 
 After deploying migration `087` and updated controller/agent workers, inspect all eligible sources
