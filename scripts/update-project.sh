@@ -217,12 +217,13 @@ capture_package_changes() {
     return
   fi
 
-  if [[ -f "$BACKUP_DIR/uv.lock.backup" ]]; then
+  local old_lock="${1:-$BACKUP_DIR/uv.lock.backup}"
+  if [[ -f "$old_lock" ]]; then
     print_info "$EMOJI_CHANGES Analyzing package changes..."
 
     local diff_output
     diff_output=$(
-      OLD_LOCK="$BACKUP_DIR/uv.lock.backup" NEW_LOCK="uv.lock" uv run python - <<'PY'
+      OLD_LOCK="$old_lock" NEW_LOCK="uv.lock" uv run python - <<'PY'
 import os
 import re
 from pathlib import Path
@@ -655,10 +656,20 @@ update_python_packages() {
     return
   fi
 
+  # Reporting needs a before-image even when retained rollback backups are disabled.
+  local old_lock
+  old_lock=$(mktemp "${TMPDIR:-/tmp}/phaze-update-lock.XXXXXX")
+  cp uv.lock "$old_lock"
   if just upgrade-lock && just setup; then
     print_success "Root packages updated"
-    capture_package_changes
+    if ! cmp -s "$old_lock" uv.lock; then
+      CHANGES_MADE=true
+      FILE_CHANGES+=("uv.lock: Refreshed dependency lock")
+    fi
+    capture_package_changes "$old_lock"
+    rm -f "$old_lock"
   else
+    rm -f "$old_lock"
     print_error "Failed to update root packages"
     exit 1
   fi
@@ -1120,26 +1131,31 @@ run_tests() {
 
   print_section "$EMOJI_TEST" "Running Tests"
 
+  local failed=0
   print_info "Running linters..."
   if just lint; then
     print_success "Linting passed"
   else
-    print_warning "Linting failed - review the changes"
+    print_error "Linting failed - review the changes"
+    failed=1
   fi
 
   print_info "Running type checks..."
   if just typecheck; then
     print_success "Type checks passed"
   else
-    print_warning "Type checks failed - review the changes"
+    print_error "Type checks failed - review the changes"
+    failed=1
   fi
 
   print_info "Running Python tests..."
   if just test; then
     print_success "Python tests passed"
   else
-    print_warning "Python tests failed - review the changes"
+    print_error "Python tests failed - review the changes"
+    failed=1
   fi
+  return "$failed"
 }
 
 # === Summary ===
