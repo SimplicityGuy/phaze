@@ -4,7 +4,9 @@ Real Postgres, the real SAQ broker with its production hooks, the real producer,
 ``recover_orphaned_work`` and the real ``LocalBackend.dispatch`` (what the drain calls to spill a file).
 Every write here COMMITS (``committed_db``): cancel commits per chunk and takes advisory locks, and the
 broker writes on its own connection, so one shared rolled-back transaction would not exercise either.
-Postgres ``now()`` therefore advances between transactions, as in production.
+Postgres ``now()`` therefore advances between transactions, as in production. A terminal analysis seeded as
+NEWER than a hold is stamped with ``func.now()``, as ``report_analysis_failed`` does: the database clock runs
+ahead of the host's, so a host timestamp taken just after the hold can read as older than it.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 import uuid
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from phaze import cli
 from phaze.config import get_settings
@@ -194,7 +196,7 @@ async def _seed_mixed_run(w: _World) -> dict[str, FileRecord]:
     f["fp_held_then_failed"] = await w.file(duration=w.long)
     await w.hold(f["fp_held_then_failed"])
     async with w.maker() as session:
-        session.add(AnalysisResult(file_id=f["fp_held_then_failed"].id, failed_at=datetime.now(UTC), error_message=_CHILD_DIED))
+        session.add(AnalysisResult(file_id=f["fp_held_then_failed"].id, failed_at=func.now(), error_message=_CHILD_DIED))
         await session.commit()
     # An older completion that already has an embedding is in neither bucket: not a hold this producer writes.
     f["other_hold_with_embedding"] = await w.file(duration=w.long, completed=True, embedding=True)
@@ -375,7 +377,7 @@ async def test_a_first_pass_file_spilled_to_local_stays_at_first_pass_priority(w
     await w.hold(fresh)
     if failed_after_hold:
         async with w.maker() as session:
-            session.add(AnalysisResult(file_id=fresh.id, failed_at=datetime.now(UTC), error_message=_CHILD_DIED))
+            session.add(AnalysisResult(file_id=fresh.id, failed_at=func.now(), error_message=_CHILD_DIED))
             await session.commit()
 
     async with w.maker() as session:
