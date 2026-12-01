@@ -200,7 +200,7 @@ async def test_apply_lets_the_drain_route_the_rows_to_cloud(session: AsyncSessio
 
 @pytest.mark.asyncio
 async def test_rows_with_analysis_are_reset_only_when_the_analysis_is_partial(session: AsyncSession) -> None:
-    """A partial analysis row is re-analysed. A complete, failed, in-flight or applied file is excluded and left untouched."""
+    """A partial analysis row is re-analysed. A file completed or failed since its hold, in flight or applied is excluded and left untouched."""
     partial = await _seed_row(session, order=0)
     complete = await _seed_row(session, order=1)
     failed = await _seed_row(session, order=2)
@@ -233,6 +233,40 @@ async def test_rows_with_analysis_are_reset_only_when_the_analysis_is_partial(se
         assert await _budget(session, excluded) is not None
         assert by_file[excluded].ledger is LedgerAction.UNTOUCHED
     assert "analysis rows by disposition: excluded_analyze_done=2 reset=1" in report.breakdown_lines()
+
+
+@pytest.mark.asyncio
+async def test_a_reanalysis_hold_with_a_spent_budget_is_reset_and_then_drained(session: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    """phaze-3wvoz: "analyze done" is relative to the hold, as the drain reads it.
+
+    An analysis that completed or failed BEFORE the row's ``created_at`` is what a re-analysis hold asks
+    to replace, so its spent budget is reset; the real drain then takes both to cloud. (The case above
+    keeps the other half: a terminal analysis at or after ``created_at`` stays excluded.)
+    """
+    cloud = _CloudStub(id=BURST, cap=5)
+    monkeypatch.setattr("phaze.tasks.release_awaiting_cloud.get_settings", lambda: _BudgetCfg())
+    monkeypatch.setattr("phaze.services.backends.resolve_backends", lambda cfg: [cloud, _FullLocalBackend(id="local", rank=99, cap=1)])  # noqa: ARG005
+    await seed_active_agent(session, agent_id="nox", kind="fileserver")
+    completed, failed = await _seed_row(session, order=0), await _seed_row(session, order=1)
+    older = INSIDE - timedelta(days=1)
+    session.add_all(
+        [
+            AnalysisResult(file_id=completed, analysis_completed_at=older),
+            AnalysisResult(file_id=failed, failed_at=older, error_message="analysis child exited without a result"),
+        ]
+    )
+    await session.commit()
+
+    report = await apply_reset(session, SCOPE)
+    await session.commit()
+
+    assert [(row.file_id, row.disposition, row.analysis) for row in report.rows] == [
+        (completed, Disposition.RESET, AnalysisState.COMPLETE),
+        (failed, Disposition.RESET, AnalysisState.FAILED),
+    ]
+    assert report.rows_reset == 2
+    assert (await stage_cloud_window(_make_ctx(DedupFakeTaskRouter())))["staged"] == 2
+    assert cloud.dispatched == [completed, failed]
 
 
 @pytest.mark.asyncio

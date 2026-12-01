@@ -12,6 +12,7 @@ import structlog
 from phaze.services.scheduling_ledger import insert_ledger_rows_if_absent
 from phaze.tasks._shared.attempt_context import ATTEMPT_META_KEY
 from phaze.tasks._shared.deterministic_key import _KEY_BUILDERS
+from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
 
 
 if TYPE_CHECKING:
@@ -57,6 +58,9 @@ def _classify_saq_job_row(row: Any) -> dict[str, Any] | None:
     kwargs = data.get("kwargs")
     meta = data.get("meta")
     epoch = meta.get(ATTEMPT_META_KEY) if isinstance(meta, dict) else None
+    payload = dict(kwargs) if isinstance(kwargs, dict) else {}
+    if isinstance(meta, dict) and meta.get(REANALYSIS_META_KEY):
+        payload[REANALYSIS_META_KEY] = True  # phaze-3wvoz: the same mark the enqueue hook writes
     try:
         timestamp = datetime.fromisoformat(epoch) if isinstance(epoch, str) else None
         if timestamp is not None and timestamp.utcoffset() is None:
@@ -67,7 +71,7 @@ def _classify_saq_job_row(row: Any) -> dict[str, Any] | None:
         "enqueued_at": timestamp,
         "key": key,
         "function": function,
-        "kwargs": dict(kwargs) if isinstance(kwargs, dict) else {},
+        "kwargs": payload,
         "timeout": _serialized_job_bound(data, "timeout"),
         "retries": _serialized_job_bound(data, "retries"),
     }

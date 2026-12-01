@@ -6,6 +6,7 @@ Command groups:
     phaze queue status --queue <name>
     phaze backfill reenqueue-incomplete-analyses
     phaze backfill reanalyze-completed --cutoff <ts> [--limit <n>] [--file-id <id> ...] [--apply]
+    phaze backfill reanalyze-completed --cancel [--apply]
     phaze backfill recover-stranded-analyses [--enqueue]
     phaze backfill set-projection
     phaze backfill reset-cloud-attempts --backend <id> --window-start <ts> --window-end <ts> --attempts-floor <n> [--apply]
@@ -152,12 +153,14 @@ from phaze.services.live_sentinel import ensure_live_sentinel
 from phaze.services.queue_introspection import ActiveJobBreakdown, summarize_active_jobs
 from phaze.services.reanalysis_backfill import (
     ReanalysisOutcome,
+    cancel_completed_reanalysis,
     compute_exit_code,
     count_applied_incomplete_analyses_rows,
     count_null_windows_columns_rows,
     enqueue_completed_reanalysis,
     enqueue_incomplete_reanalysis,
     plan_completed_reanalysis,
+    plan_reanalysis_cancel,
 )
 from phaze.services.scan_deletion import moved_twin_candidates, retire_moved_twins
 from phaze.services.set_projection_backfill import run_backfill
@@ -366,16 +369,21 @@ def _build_parser() -> argparse.ArgumentParser:
             "Idempotent: re-running with the same --cutoff enqueues nothing twice and picks up anything lost."
         ),
     )
-    reanalyze.add_argument(
+    mode = reanalyze.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--cancel",
+        action="store_true",
+        help="Abort: remove queued re-analysis jobs and re-analysis cloud holds. Dry run unless --apply. Running work is left.",
+    )
+    mode.add_argument(
         "--cutoff",
         dest="cutoff",
         type=_aware_datetime,
-        required=True,
         help="Timezone-aware ISO-8601 timestamp, normally the run's start (e.g. 2026-12-01T00:00:00+00:00).",
     )
     reanalyze.add_argument("--limit", dest="limit", type=_positive_int, default=None, help="Keep only the first N selected files (by file id).")
     reanalyze.add_argument("--file-id", dest="file_ids", type=uuid.UUID, action="append", default=None, help="Restrict to this file id. Repeatable.")
-    reanalyze.add_argument("--apply", action="store_true", help="Hold and enqueue. Without it this is a dry run.")
+    reanalyze.add_argument("--apply", action="store_true", help="Hold and enqueue (or, with --cancel, remove). Without it this is a dry run.")
     # phaze-x1qr3.3: the set-projection backfill. Reads only already-stored analysis_window rows
     # (musical_key/bpm/features JSONB) -- NEVER re-analyzes -- and writes the per-window
     # energy/camelot/mood_scores plus the per-file set_profile row for every file whose profile is
@@ -601,6 +609,11 @@ def _main_backfill(args: argparse.Namespace) -> int:
     if args.backfill_command == "reenqueue-incomplete-analyses":
         return asyncio.run(_run_reenqueue_incomplete_analyses())
     if args.backfill_command == "reanalyze-completed":
+        if args.cancel:
+            if args.limit is not None or args.file_ids:
+                print("error: --cancel removes all queued and held re-analysis work; --limit and --file-id do not apply", file=sys.stderr)
+                return 2
+            return asyncio.run(_run_cancel_reanalysis(apply=args.apply))
         return asyncio.run(_run_reanalyze_completed(cutoff=args.cutoff, file_ids=args.file_ids, limit=args.limit, apply=args.apply))
     if args.backfill_command == "set-projection":
         return asyncio.run(_run_backfill_set_projection())
@@ -1047,6 +1060,30 @@ def _positive_int(value: str) -> int:
     if parsed < 1:
         raise argparse.ArgumentTypeError(f"must be at least 1: {value!r}")
     return parsed
+
+
+async def _run_cancel_reanalysis(*, apply: bool) -> int:
+    """Run ``phaze backfill reanalyze-completed --cancel`` (phaze-3wvoz). Returns a process exit code.
+
+    The dry run reads in a ``READ ONLY`` transaction and rolls back. ``--apply`` prints the same plan and
+    what was removed; exit 1 when a locked file was skipped, so the operator knows to run it again.
+    """
+    async with async_session() as session:
+        if not apply:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            plan = await plan_reanalysis_cancel(session)
+            await session.rollback()
+            for line in plan.lines():
+                print(line)
+            print("DRY RUN: nothing written. Re-run with --cancel --apply to remove.")
+            return 0
+        plan, result = await cancel_completed_reanalysis(session)
+    for line in plan.lines():
+        print(line)
+    print(result.line())
+    if plan.active_jobs or plan.cloud_in_flight:
+        print("running work was left alone; a retry or cloud spill can queue it again, so re-run --cancel once it settles")
+    return 1 if result.busy else 0
 
 
 async def _run_reanalyze_completed(*, cutoff: datetime, file_ids: list[uuid.UUID] | None, limit: int | None, apply: bool) -> int:

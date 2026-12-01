@@ -70,6 +70,7 @@ import structlog
 from phaze.services.pipeline_counters import incr_completed, incr_enqueued
 from phaze.tasks._shared.attempt_context import ATTEMPT_META_KEY, enqueue_authority, ledger_enqueue_session
 from phaze.tasks._shared.replay_safety import LEDGER_REPLAY_REGENERATED, find_time_limited_paths
+from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
 
 
 if TYPE_CHECKING:
@@ -237,6 +238,10 @@ async def apply_deterministic_key(job: Job) -> None:
 
             kwargs = dict(job.kwargs or {})
             _warn_if_payload_is_time_limited(job.function, job.key, kwargs)
+            # phaze-3wvoz: Job.meta dies with a lost broker row, so the re-analysis mark is ALSO kept on the
+            # ledger payload (a copy: never job.kwargs, so never the agent). Recovery turns it back into meta.
+            if job.function == "process_file" and (job.meta or {}).get(REANALYSIS_META_KEY):
+                kwargs[REANALYSIS_META_KEY] = True
             borrowed = ledger_enqueue_session.get()
             async with nullcontext(borrowed) if borrowed is not None else sm() as session:
                 # apply_project_job_defaults is registered BEFORE this hook (queue_factory), so

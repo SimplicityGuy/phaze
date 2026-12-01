@@ -13,6 +13,7 @@ from phaze.services.cloud_staging import NoCloudJobToRedriveError
 from phaze.services.enqueue_router import NoActiveAgentError, lane_for_task, select_agents_by_ids
 from phaze.services.s3_staging import S3StagingError
 from phaze.tasks._shared.replay_safety import LEDGER_REPLAY_REGENERATED, find_time_limited_paths
+from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
 from phaze.tasks.recovery_policy import _OwnerGroup, _plan_owner_groups, _RegenTarget, _zero
 
 
@@ -50,8 +51,13 @@ async def _replay_row(queue: Any, row: SchedulingLedger, tally: dict[str, int]) 
         policy["timeout"] = row.timeout
     if row.retries is not None:
         policy["retries"] = row.retries
+    payload = dict(row.payload or {})
+    # phaze-3wvoz: the ledger's re-analysis mark is not a task argument (the payload schema forbids extras);
+    # restore it as Job.meta so the re-driven job stays behind every first pass.
+    if payload.pop(REANALYSIS_META_KEY, False):
+        policy["meta"] = {REANALYSIS_META_KEY: True}
     await queue.connect()
-    job = await queue.enqueue(row.function, key=row.key, **policy, **(row.payload or {}))
+    job = await queue.enqueue(row.function, key=row.key, **policy, **payload)
     if job is None:
         tally["skipped"] += 1
     else:
