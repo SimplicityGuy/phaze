@@ -730,16 +730,20 @@ _CANCEL_CHUNK = 500
 """Files per cancel transaction: each takes one advisory xact lock, and the shared lock table is finite."""
 
 # The blob is SAQ's default JSON in BYTEA; the NUL-escape strip is the one ``services/stage_control`` needs
-# before any ``::jsonb`` cast (phaze-a0m3z).
-_MARKED_JOB = "(replace(convert_from(job, 'UTF8'), '\\u0000', '')::jsonb -> 'meta' ->> :mark) = 'true'"
-_MARKED_JOBS_SQL = text(f"SELECT key FROM saq_jobs WHERE status = :status AND key LIKE 'process_file:%' AND {_MARKED_JOB}")  # noqa: S608
+# before any ``::jsonb`` cast (phaze-a0m3z). The marked-job predicate is spelled out in both statements below
+# rather than interpolated: every ``text()`` here stays a literal, so no scanner has to trust a format string.
+_MARKED_JOBS_SQL = text(
+    "SELECT key FROM saq_jobs WHERE status = :status AND key LIKE 'process_file:%' "
+    "AND (replace(convert_from(job, 'UTF8'), '\\u0000', '')::jsonb -> 'meta' ->> :mark) = 'true'"
+)
 _ACTIVE_KEYS_SQL = text("SELECT key FROM saq_jobs WHERE status = 'active' AND key LIKE 'process_file:%'")
 _LOST_OBLIGATIONS_SQL = text(
     "SELECT l.key FROM scheduling_ledger l WHERE l.function = 'process_file' AND l.payload ->> :mark = 'true' "
     "AND NOT EXISTS (SELECT 1 FROM saq_jobs s WHERE s.key = l.key AND s.status IN ('queued', 'active'))"
 )
 _DELETE_JOBS_SQL = text(
-    f"DELETE FROM saq_jobs WHERE status = 'queued' AND key = ANY(:keys) AND {_MARKED_JOB} RETURNING key"  # noqa: S608
+    "DELETE FROM saq_jobs WHERE status = 'queued' AND key = ANY(:keys) "
+    "AND (replace(convert_from(job, 'UTF8'), '\\u0000', '')::jsonb -> 'meta' ->> :mark) = 'true' RETURNING key"
 )
 # A ledger row goes when this run removed its job, or when it is marked; never while a job holds the key.
 _DELETE_OBLIGATIONS_SQL = text(
