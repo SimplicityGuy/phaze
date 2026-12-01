@@ -86,8 +86,9 @@ def streaming_decode_under_mocked_essentia() -> Iterator[None]:
         ``_release_classifier_timed`` remains untouched and calls this seam, so mocked
         sweeps still execute the production timing wrapper around cache eviction.
         """
-        classifier = analysis_mod._classifier_cache.get(model_filename)
-        if isinstance(analysis_mod.es, MagicMock) and isinstance(classifier, MagicMock):
+        # Do not retain a real classifier in this frame across production's cache pop
+        # and collection: its last reference must drop at the same point as in production.
+        if isinstance(analysis_mod.es, MagicMock) and isinstance(analysis_mod._classifier_cache.get(model_filename), MagicMock):
             analysis_mod._classifier_cache.pop(model_filename)
             return
         real_release_classifier(model_filename)
