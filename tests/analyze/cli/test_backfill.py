@@ -235,7 +235,8 @@ def test_build_parser_reanalyze_completed_parses_cutoff_limit_and_repeatable_fil
         ["--cutoff", "2026-12-01T00:00:00+00:00", "--limit", "0"],
         ["--cutoff", "2026-12-01T00:00:00+00:00", "--limit", "x"],
         ["--cutoff", "2026-12-01T00:00:00+00:00", "--file-id", "not-a-uuid"],
-        [],  # --cutoff is required
+        [],  # --cutoff (or --cancel) is required
+        ["--cancel", "--cutoff", "2026-12-01T00:00:00+00:00"],  # one mode or the other
     ],
 )
 def test_build_parser_reanalyze_completed_refuses_bad_arguments(argv: list[str]) -> None:
@@ -318,3 +319,63 @@ def test_main_dispatches_reanalyze_completed(monkeypatch: pytest.MonkeyPatch) ->
     kwargs = runner.await_args.kwargs
     assert (kwargs["file_ids"], kwargs["limit"], kwargs["apply"]) == (None, None, True)
     assert kwargs["cutoff"].isoformat() == "2026-12-01T00:00:00+00:00"
+
+
+# phaze-3wvoz: `reanalyze-completed --cancel` -- the dispatch only; behaviour is covered against real Postgres in
+# tests/integration/test_reanalysis_cancel_and_priority.py.
+
+
+@pytest.mark.parametrize(("extra", "apply"), [([], False), (["--apply"], True)])
+def test_main_dispatches_cancel_as_a_dry_run_unless_applied(monkeypatch: pytest.MonkeyPatch, extra: list[str], apply: bool) -> None:
+    cancel, producer = AsyncMock(return_value=3), AsyncMock()
+    monkeypatch.setattr(cli, "_run_cancel_reanalysis", cancel)
+    monkeypatch.setattr(cli, "_run_reanalyze_completed", producer)
+    monkeypatch.setattr(cli, "configure_logging", lambda: None)
+
+    assert cli.main(["backfill", "reanalyze-completed", "--cancel", *extra]) == 3
+
+    cancel.assert_awaited_once_with(apply=apply)
+    producer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("restriction", [["--limit", "5"], ["--file-id", "00000000-0000-0000-0000-000000000001"]])
+def test_main_refuses_a_restricted_cancel_instead_of_ignoring_the_restriction(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], restriction: list[str]
+) -> None:
+    cancel = AsyncMock()
+    monkeypatch.setattr(cli, "_run_cancel_reanalysis", cancel)
+    monkeypatch.setattr(cli, "configure_logging", lambda: None)
+
+    assert cli.main(["backfill", "reanalyze-completed", "--cancel", "--apply", *restriction]) == 2
+
+    cancel.assert_not_awaited()
+    assert "--limit and --file-id do not apply" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_cancel_dry_run_opens_a_read_only_transaction_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events: list[str] = []
+
+    class _Session:
+        async def execute(self, stmt: Any) -> None:
+            events.append(str(stmt))
+
+        async def rollback(self) -> None:
+            events.append("rollback")
+
+    @asynccontextmanager
+    async def _fake_async_session() -> AsyncIterator[_Session]:
+        yield _Session()
+
+    apply = AsyncMock()
+    monkeypatch.setattr(cli, "async_session", _fake_async_session)
+    monkeypatch.setattr(cli, "plan_reanalysis_cancel", AsyncMock(return_value=SimpleNamespace(lines=lambda: ["to remove: x"])))
+    monkeypatch.setattr(cli, "cancel_completed_reanalysis", apply)
+
+    assert await cli._run_cancel_reanalysis(apply=False) == 0
+
+    assert events == ["SET TRANSACTION READ ONLY", "rollback"]
+    apply.assert_not_awaited()
+    assert "DRY RUN: nothing written" in capsys.readouterr().out

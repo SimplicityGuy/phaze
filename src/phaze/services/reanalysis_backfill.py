@@ -64,6 +64,17 @@ Bucket B is not cleared before routing: its ``failed_at`` / ``error_message`` st
 re-run succeeds (``put_analysis`` clears them) or fails again (``report_analysis_failed`` re-stamps
 them, after the cutoff). This is the implementer's decision, not the operator's; the bulk Retry button
 clears first because its files have nothing else to show.
+
+CANCEL (phaze-3wvoz, ``reanalyze-completed --cancel``) aborts a run without touching first-pass work. It
+removes, and only these: queued ``process_file`` jobs whose ``Job.meta`` carries the re-analysis mark, with
+their ledger rows; marked ledger rows whose job is already lost (else ``recover_orphaned_work`` would
+re-drive them after the abort); and ``awaiting`` cloud rows that satisfy a bucket's predicate with the
+row's ``created_at`` as the cutoff, i.e. holds over an OLDER terminal analysis
+(:func:`~phaze.services.stage_status.reanalysis_hold_clause`, narrowed to buckets A and B). A hold that
+``reenqueue-incomplete-analyses`` wrote over a file that also fits a bucket has the same row shape and is
+released with them. Running work is never interrupted: active jobs and in-flight cloud chains
+are counted and left. Either can come back as queued or held (a SAQ retry, a cloud spill), so cancel is
+safe to repeat. A job lost before the ledger carried the mark cannot be told from a first pass and is left.
 """
 
 from __future__ import annotations
@@ -71,8 +82,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
+import uuid
 
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 import structlog
 
@@ -83,6 +95,7 @@ from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
 from phaze.runtime_config import current as current_runtime_config
+from phaze.services.analysis_attempt import try_lock_analysis_attempt
 from phaze.services.analysis_enqueue import classify_process_file_collision, enqueue_process_file, process_file_job_key
 from phaze.services.backends import hold_awaiting_cloud
 from phaze.services.enqueue_router import NoActiveAgentError, resolve_queues_for_owned_files
@@ -90,14 +103,18 @@ from phaze.services.pipeline import _ACTIVE_CLOUD_STATUSES  # T-82-A1 double-dis
 from phaze.services.pipeline.common import MUSIC_VIDEO_TYPES
 from phaze.services.route_control import get_route_control
 from phaze.services.stage_status import applied_clause, live_job_clause, skipped_clause
+from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
+from phaze.tasks.release_awaiting_cloud import _STAGE_CLOUD_WINDOW_ADVISORY_LOCK_KEY
+from phaze.telemetry.pipeline import record_transition
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
     from datetime import datetime
-    import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import InstrumentedAttribute
+    from sqlalchemy.sql.elements import ColumnElement
 
     from phaze.config import ControlSettings
 
@@ -541,7 +558,7 @@ class ReanalysisPlan:
         return rows
 
 
-def _bucket_a(cutoff: datetime) -> Any:
+def _bucket_a(cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute[datetime]) -> Any:
     """Completed before ``cutoff`` and no stored embedding."""
     return and_(
         AnalysisResult.analysis_completed_at < cutoff,
@@ -549,7 +566,7 @@ def _bucket_a(cutoff: datetime) -> Any:
     )
 
 
-def _bucket_b(cutoff: datetime) -> Any:
+def _bucket_b(cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute[datetime]) -> Any:
     """Failed before ``cutoff`` with the child-died class."""
     return and_(AnalysisResult.failed_at < cutoff, AnalysisResult.error_message.ilike(CHILD_DIED_ERROR_PATTERN))
 
@@ -705,3 +722,153 @@ async def enqueue_completed_reanalysis(
     settings = cast("ControlSettings", get_settings())
     await _enqueue_local_candidates(routed_groups, skipped, settings.models_path, _record, reanalysis=True, buckets=buckets)
     return plan, outcomes
+
+
+# --- reanalyze-completed --cancel (phaze-3wvoz): abort queued and held re-analysis work -------------------
+
+_CANCEL_CHUNK = 500
+"""Files per cancel transaction: each takes one advisory xact lock, and the shared lock table is finite."""
+
+# The blob is SAQ's default JSON in BYTEA; the NUL-escape strip is the one ``services/stage_control`` needs
+# before any ``::jsonb`` cast (phaze-a0m3z). The marked-job predicate is spelled out in both statements below
+# rather than interpolated: every ``text()`` here stays a literal, so no scanner has to trust a format string.
+_MARKED_JOBS_SQL = text(
+    "SELECT key FROM saq_jobs WHERE status = :status AND key LIKE 'process_file:%' "
+    "AND (replace(convert_from(job, 'UTF8'), '\\u0000', '')::jsonb -> 'meta' ->> :mark) = 'true'"
+)
+_ACTIVE_KEYS_SQL = text("SELECT key FROM saq_jobs WHERE status = 'active' AND key LIKE 'process_file:%'")
+_LOST_OBLIGATIONS_SQL = text(
+    "SELECT l.key FROM scheduling_ledger l WHERE l.function = 'process_file' AND l.payload ->> :mark = 'true' "
+    "AND NOT EXISTS (SELECT 1 FROM saq_jobs s WHERE s.key = l.key AND s.status IN ('queued', 'active'))"
+)
+_DELETE_JOBS_SQL = text(
+    "DELETE FROM saq_jobs WHERE status = 'queued' AND key = ANY(:keys) "
+    "AND (replace(convert_from(job, 'UTF8'), '\\u0000', '')::jsonb -> 'meta' ->> :mark) = 'true' RETURNING key"
+)
+# A ledger row goes when this run removed its job, or when it is marked; never while a job holds the key.
+_DELETE_OBLIGATIONS_SQL = text(
+    "DELETE FROM scheduling_ledger l WHERE l.key = ANY(:keys) AND (l.key = ANY(:removed) OR l.payload ->> :mark = 'true') "
+    "AND NOT EXISTS (SELECT 1 FROM saq_jobs s WHERE s.key = l.key AND s.status IN ('queued', 'active')) RETURNING l.key"
+)
+
+
+@dataclass(frozen=True)
+class CancelPlan:
+    """What a cancel would remove (the first three) and what it leaves running (the rest)."""
+
+    queued_jobs: frozenset[uuid.UUID]
+    lost_obligations: frozenset[uuid.UUID]
+    holds: frozenset[uuid.UUID]
+    active_jobs: int
+    holds_under_active_job: int
+    cloud_in_flight: int
+
+    @property
+    def file_ids(self) -> list[uuid.UUID]:
+        return sorted(self.queued_jobs | self.lost_obligations | self.holds)
+
+    def lines(self) -> list[str]:
+        return [
+            f"to remove: queued_jobs={len(self.queued_jobs)} lost_obligations={len(self.lost_obligations)} cloud_holds={len(self.holds)}",
+            (
+                f"left running: active_jobs={self.active_jobs} holds_under_active_job={self.holds_under_active_job} "
+                f"cloud_in_flight={self.cloud_in_flight}"
+            ),
+        ]
+
+
+@dataclass
+class CancelResult:
+    """What an applied cancel actually removed."""
+
+    jobs_removed: int = 0
+    obligations_removed: int = 0
+    holds_released: int = 0
+    busy: int = 0
+    """Files skipped because a producer or the drain held their analysis lock. Re-run to pick them up."""
+
+    def line(self) -> str:
+        return (
+            f"removed: queued_jobs={self.jobs_removed} ledger_rows={self.obligations_removed} "
+            f"cloud_holds={self.holds_released} busy_skipped={self.busy}"
+        )
+
+
+def _key_file_id(key: str) -> uuid.UUID:
+    return uuid.UUID(key.partition(":")[2])
+
+
+def _reanalysis_cloud_rows(*statuses: str) -> Any:
+    """File ids whose ``cloud_job`` (in ``statuses``) is a re-analysis chain of bucket A or B."""
+    return (
+        select(CloudJob.file_id)
+        .join(FileRecord, FileRecord.id == CloudJob.file_id)
+        .join(AnalysisResult, AnalysisResult.file_id == CloudJob.file_id)
+        .where(CloudJob.status.in_(statuses), or_(_bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
+    )
+
+
+async def _marked_job_ids(session: AsyncSession, status: str) -> set[uuid.UUID]:
+    rows = await session.scalars(_MARKED_JOBS_SQL, {"status": status, "mark": REANALYSIS_META_KEY})
+    return {_key_file_id(key) for key in rows.all()}
+
+
+async def plan_reanalysis_cancel(session: AsyncSession) -> CancelPlan:
+    """Select what a cancel would remove. Read-only. An unreadable broker raises: never read it as empty."""
+    queued = await _marked_job_ids(session, "queued")
+    active = await _marked_job_ids(session, "active")
+    lost = {_key_file_id(key) for key in (await session.scalars(_LOST_OBLIGATIONS_SQL, {"mark": REANALYSIS_META_KEY})).all()}
+    busy_keys = {_key_file_id(key) for key in (await session.scalars(_ACTIVE_KEYS_SQL)).all()}
+    held = set((await session.scalars(_reanalysis_cloud_rows(CloudJobStatus.AWAITING.value))).all())
+    in_flight = (await session.scalars(_reanalysis_cloud_rows(*(s for s in LIVE_CLOUD_STATUSES if s != CloudJobStatus.AWAITING.value)))).all()
+    return CancelPlan(
+        queued_jobs=frozenset(queued),
+        lost_obligations=frozenset(lost - queued),
+        holds=frozenset(held - busy_keys),
+        active_jobs=len(active),
+        holds_under_active_job=len(held & busy_keys),
+        cloud_in_flight=len(in_flight),
+    )
+
+
+async def cancel_completed_reanalysis(session: AsyncSession) -> tuple[CancelPlan, CancelResult]:
+    """Remove queued re-analysis jobs, their obligations and re-analysis cloud holds. COMMITS per chunk.
+
+    Each chunk runs under the drain's advisory lock (so no tick dispatches or spills a hold mid-removal)
+    and each file under its analysis-attempt lock (so no producer is between its ledger write and its
+    broker insert). Every DELETE repeats its own predicate, so work that started after the plan was read
+    (a dequeued job, a dispatched hold) is not removed.
+    """
+    plan = await plan_reanalysis_cancel(session)
+    await session.commit()
+    result = CancelResult()
+    file_ids = plan.file_ids
+    for start in range(0, len(file_ids), _CANCEL_CHUNK):
+        await session.execute(select(func.pg_advisory_xact_lock(_STAGE_CLOUD_WINDOW_ADVISORY_LOCK_KEY)))
+        locked: list[uuid.UUID] = []
+        for file_id in file_ids[start : start + _CANCEL_CHUNK]:
+            if await try_lock_analysis_attempt(session, process_file_job_key(file_id)):
+                locked.append(file_id)
+            else:
+                result.busy += 1
+        keys = [process_file_job_key(file_id) for file_id in locked]
+        removed = list((await session.scalars(_DELETE_JOBS_SQL, {"keys": keys, "mark": REANALYSIS_META_KEY})).all())
+        obligations = (await session.scalars(_DELETE_OBLIGATIONS_SQL, {"keys": keys, "removed": removed, "mark": REANALYSIS_META_KEY})).all()
+        active = {_key_file_id(key) for key in (await session.scalars(_ACTIVE_KEYS_SQL)).all()}
+        releasable = _reanalysis_cloud_rows(CloudJobStatus.AWAITING.value).where(CloudJob.file_id.in_([f for f in locked if f not in active]))
+        released = (
+            await session.scalars(
+                delete(CloudJob)
+                .where(CloudJob.file_id.in_(releasable), CloudJob.status == CloudJobStatus.AWAITING.value)
+                .returning(CloudJob.file_id)
+                .execution_options(synchronize_session=False)
+            )
+        ).all()
+        await session.commit()
+        if obligations:
+            record_transition("process_file", "resolved", count=len(obligations))  # phaze-qyqig: bulk ledger deletes count
+        result.jobs_removed += len(removed)
+        result.obligations_removed += len(obligations)
+        result.holds_released += len(released)
+    logger.warning("cancel_completed_reanalysis: applied", **vars(result))
+    return plan, result

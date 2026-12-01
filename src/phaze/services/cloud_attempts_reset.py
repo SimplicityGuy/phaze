@@ -40,9 +40,12 @@ awaiting row and are re-stamped by the next dispatch.
 EXCLUSIONS. Four classes of in-scope row are NOT reset. Each is reported with its count and, per row,
 in the audit lines.
 
-* ``analyze_done``: ``domain_completed_clause(ANALYZE)`` holds, meaning an analysis completed, was
-  force-skipped or failed terminally. Resetting would spend a cloud burst on a file with nothing left
-  to analyze. The drain does not offer these rows anyway (``awaiting_candidate_clause``).
+* ``analyze_done``: ``hold_superseded_clause()`` holds, meaning analyze was force-skipped, or completed
+  or failed terminally AT OR AFTER the row's ``created_at``. Resetting would spend a cloud burst on a
+  file with nothing left to analyze, and the drain does not offer these rows
+  (``awaiting_candidate_clause``). The rule is the drain's own, relative to the attempt (phaze-3wvoz):
+  an analysis OLDER than the hold is what a re-analysis hold asks to replace, so such a row IS reset
+  (the ``analysis`` column then reads ``complete`` or ``failed``).
 * ``analyze_in_flight``: a ``process_file`` ledger row exists, so local owns the file right now.
   Handing it back to cloud could analyze it twice.
 * ``applied``: an executed proposal moved the file, and ``original_path`` no longer names it. This is
@@ -79,7 +82,7 @@ from phaze.models.analysis import AnalysisResult
 from phaze.models.cloud_budget import CloudBudget
 from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.file import FileRecord
-from phaze.services.stage_status import applied_clause, domain_completed_clause, inflight_clause
+from phaze.services.stage_status import applied_clause, hold_superseded_clause, inflight_clause
 from phaze.tasks.release_awaiting_cloud import _STAGE_CLOUD_WINDOW_ADVISORY_LOCK_KEY
 
 
@@ -233,10 +236,10 @@ async def select_scope(session: AsyncSession, scope: ResetScope, *, for_update: 
     """Return every in-scope row, classified, in the drain's FIFO order. Read-only.
 
     Classification reuses the canonical ``stage_status`` builders (``applied_clause``,
-    ``domain_completed_clause``, ``inflight_clause``) rather than re-spelling them, so "done" and
+    ``hold_superseded_clause``, ``inflight_clause``) rather than re-spelling them, so "done" and
     "in flight" mean here exactly what they mean to the drain.
     """
-    # Aliased so the correlated ``exists(analysis ...)`` inside ``domain_completed_clause`` keeps its own
+    # Aliased so the correlated ``exists(analysis ...)`` inside ``hold_superseded_clause`` keeps its own
     # FROM. Joining the bare entity here would auto-correlate that subquery onto this outer join.
     analysis = aliased(AnalysisResult)
     analysis_state = case(
@@ -254,7 +257,7 @@ async def select_scope(session: AsyncSession, scope: ResetScope, *, for_update: 
             CloudJob.last_failure_reason,
             analysis_state.label("analysis_state"),
             applied_clause().label("applied"),
-            domain_completed_clause(Stage.ANALYZE).label("analyze_done"),
+            hold_superseded_clause().label("analyze_done"),
             inflight_clause(Stage.ANALYZE).label("analyze_in_flight"),
             _node_loss_clause().label("node_loss"),
             CloudBudget.chains_spent,

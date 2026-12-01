@@ -468,6 +468,27 @@ def hold_superseded_clause(
     return or_(*disjuncts)
 
 
+def reanalysis_hold_clause() -> ColumnElement[bool]:
+    """Was this cloud hold written to analyze an already-finished file AGAIN? (phaze-3wvoz).
+
+    True when the file carries a terminal analysis (completed or failed) OLDER than the row's chain
+    (``cloud_job.created_at``). It needs no marker column: the only writer that starts a NEW row over a
+    terminal analysis is ``services/reanalysis_backfill.hold_for_reanalysis``. First-pass holds are taken
+    on files with no analysis, or whose failure marker the same transaction clears
+    (``routers/pipeline/backfill.py``), and a spill re-stamps the existing row, keeping ``created_at``.
+    A first pass that finishes after its hold has a NEWER terminal timestamp.
+
+    Both re-analysis producers hold through ``hold_for_reanalysis``, so this does not say which one wrote
+    the row. Callers MUST provide the ``CloudJob``-to-``FileRecord`` join.
+    """
+    return exists(
+        select(AnalysisResult.id).where(
+            AnalysisResult.file_id == FileRecord.id,
+            or_(AnalysisResult.analysis_completed_at < CloudJob.created_at, AnalysisResult.failed_at < CloudJob.created_at),
+        )
+    )
+
+
 def awaiting_candidate_clause(
     *,
     skipped_override: ColumnElement[bool] | None = None,

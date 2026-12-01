@@ -9,13 +9,13 @@ import structlog
 
 from phaze.config import get_settings
 from phaze.enums.stage import Stage
-from phaze.models.cloud_job import CloudJob
+from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.file import FileRecord
 from phaze.services.analysis_enqueue import enqueue_process_file
 from phaze.services.backends.base import IN_FLIGHT, _BaseBackend
 from phaze.services.enqueue_router import NoActiveAgentError, lane_for_task, select_active_agent
 from phaze.services.pipeline import MUSIC_VIDEO_TYPES
-from phaze.services.stage_status import inflight_clause, live_job_clause
+from phaze.services.stage_status import inflight_clause, live_job_clause, reanalysis_hold_clause
 
 
 if TYPE_CHECKING:
@@ -147,7 +147,15 @@ class LocalBackend(_BaseBackend):
         # AWAITING_CLOUD candidate set via the process_file:<id> scheduling-ledger row that
         # enqueue_process_file's before_enqueue hook writes (the derived inflight_clause source PR-A reads).
         queue = task_router.queue_for(agent.id, lane_for_task("process_file"))
-        job = await enqueue_process_file(queue, file, agent.id, cfg.models_path)
+        # phaze-3wvoz: a re-analysis held for cloud that spills here keeps its place BEHIND every first pass.
+        reanalysis = bool(
+            await session.scalar(
+                select(CloudJob.id)
+                .join(FileRecord, FileRecord.id == CloudJob.file_id)
+                .where(CloudJob.file_id == file.id, CloudJob.status == CloudJobStatus.AWAITING.value, reanalysis_hold_clause())
+            )
+        )
+        job = await enqueue_process_file(queue, file, agent.id, cfg.models_path, reanalysis=reanalysis)
         # WR-01: a deterministic-key ``process_file:<id>`` dedup returns None (the file is already being
         # analyzed locally) -> report NOT-newly-staged so the drain's staged tally is honest; a genuine
         # enqueue returns a saq.Job -> staged. Mirrors ComputeAgentBackend/KueueBackend's return contract.

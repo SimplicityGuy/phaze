@@ -582,6 +582,10 @@ The code default is 5400 seconds (90 minutes). The dry run prints the value in e
   first-pass job** on that lane. Priority is offset by 1000 (`REANALYSIS_PRIORITY_OFFSET`), so a
   first-pass file that is queued arrives first.
 
+The lower priority also holds when orphan recovery re-drives a lost re-analysis job, and when the cloud
+drain spills a held re-analysis to the local lane. `phaze backfill reset-cloud-attempts` treats a
+re-analysis hold as unfinished work: only a completion or failure at or after the hold excludes a row.
+
 ### Dry run and sample
 
 Without `--apply` the command runs in a **read-only** transaction and writes nothing. It prints the
@@ -642,7 +646,8 @@ Run the dry run again for current counts before applying.
 Re-running with the **same cutoff** is idempotent. SAQ's deterministic job key makes a repeat enqueue
 of a live job a no-op reported as `in_flight`. A held file reads `in_cloud_pipeline`. A job lost to a
 restart is re-driven by orphan recovery (`recover_orphaned_work`), which judges completion per attempt,
-so an old completion does not satisfy a newer, lost re-analysis. Bucket B keeps its `failed_at` and `error_message` until the re-run either succeeds (the analysis
+so an old completion does not satisfy a newer, lost re-analysis. The re-driven job keeps the
+lower re-analysis priority. Bucket B keeps its `failed_at` and `error_message` until the re-run either succeeds (the analysis
 write clears them) or fails again.
 
 Progress is visible in the dry run too. Once a file's re-run completes after the cutoff, it leaves
@@ -659,9 +664,62 @@ bucket A (or B), so the same dry run's counts go down.
 
 ### Cancelling
 
-**There is no cancel yet.** This command has no cancel option, and stopping it does not withdraw jobs
-already enqueued or files already held. Adding a cancel is a planned follow-up. Until it ships, do not
-treat a stopped run as cancelled: check the lane and the Awaiting-cloud card.
+`--cancel` aborts a run. It is a mode of the same command, it replaces `--cutoff`, and like the run it
+is a **dry run unless `--apply`** is given. It always covers all re-analysis work: `--limit` and
+`--file-id` are refused with it (exit `2`).
+
+```bash
+docker compose exec api uv run phaze backfill reanalyze-completed --cancel
+docker compose exec api uv run phaze backfill reanalyze-completed --cancel --apply
+```
+
+Stop any `--apply` run of the producer first, or it keeps adding work.
+
+The dry run reads in a read-only transaction and prints two lines; `--apply` prints them again, then
+what it removed:
+
+```
+to remove: queued_jobs=<n> lost_obligations=<n> cloud_holds=<n>
+left running: active_jobs=<n> holds_under_active_job=<n> cloud_in_flight=<n>
+removed: queued_jobs=<n> ledger_rows=<n> cloud_holds=<n> busy_skipped=<n>
+```
+
+**What it removes**
+
+- `queued_jobs`: queued `process_file` jobs marked as re-analysis, paused (parked) ones included, with
+  their scheduling-ledger rows.
+- `lost_obligations`: ledger rows marked as re-analysis whose job is already gone. Without this,
+  orphan recovery would re-enqueue them after the abort.
+- `cloud_holds`: `awaiting` cloud rows over an analysis that is **older than the hold** and fits
+  bucket A or bucket B. This includes a re-analysis that spilled to the local lane and is still
+  queued.
+
+`ledger_rows` counts the ledger rows of both of the first two kinds. First-pass jobs, first-pass
+ledger rows and first-pass holds are not touched. Analyses that already completed keep their results,
+and a bucket-B file keeps its failure marker.
+
+**What it leaves running**
+
+A job that is already `active` (`active_jobs`, and `holds_under_active_job` for the hold row under a
+running spilled job) and a cloud chain that is uploading, submitted or running (`cloud_in_flight`) are
+not interrupted. Their results are written as usual. A SAQ retry can queue such a job again, and a
+failed cloud attempt can spill back to a hold, so **run `--cancel` again** once the running work has
+settled, until the dry run shows zero everywhere.
+
+Exit status is `0`, or `1` when `busy_skipped` is above zero: something held those files' analysis
+lock at that moment, so run it again.
+
+**Limits**
+
+- A hold that `reenqueue-incomplete-analyses` wrote over a file that also fits bucket A or B looks the
+  same as a hold from this command and is released with it. If such a file has spilled to the local
+  lane, its job carries the re-analysis mark and is removed too.
+- A job that was **already lost** before the release with `--cancel` was deployed has no mark on its
+  ledger row, so it cannot be told from a first pass and is left for orphan recovery.
+- A compute-agent lane's post-push `process_file` job does not carry the mark, so `--cancel` does not
+  remove it. Kueue chains are covered by `cloud_in_flight`.
+
+Running the producer again with the same cutoff selects the cancelled files again.
 
 ## Local companion text and import backfill
 
