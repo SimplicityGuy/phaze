@@ -16,20 +16,70 @@ ownership-affinity enqueue funnel. Deterministic job keys make reruns idempotent
 collision-classification failures are contained per file, and ``on_outcome`` reports each result as
 it happens. All selected local files are enqueued immediately; lane concurrency caps bound the
 drain rate.
+
+REANALYZE-COMPLETED (phaze-8zf3w) -- the second producer in this module, ``phaze backfill
+reanalyze-completed``, lives in the section at the end of the file.
+
+Re-enqueue analyses that already finished, for the one archive re-analysis (phaze-8zf3w, phaze-dqwcv).
+
+Nothing else in phaze re-enqueues an analysis that COMPLETED: ``reenqueue-incomplete-analyses``
+(:mod:`phaze.services.reanalysis_backfill`) selects only incomplete coverage, the Retry buttons only
+failed files, and Run Analysis only files with no analysis. The server side was already ready: the
+analysis PUT replaces windows, sub-windows, the beat grid and embeddings as a set, and a failed re-run
+never downgrades a completed row (phaze-ts1d).
+
+SELECTION, given an explicit ``cutoff`` (the run's start). Both buckets: the file is present
+(``missing_at IS NULL``), of an analyzable type (music + video), not applied (no executed proposal, so
+``original_path`` still names it), and analyze is not force-skipped.
+
+- **Bucket A**: ``analysis_completed_at < cutoff`` and no ``analysis_embedding`` row -- analysed by a
+  build that stored no embeddings, sub-windows or beat grid.
+- **Bucket B**: ``failed_at < cutoff`` and the ``error_message`` is the child-died class ("... without
+  a result", ``services/analysis_exec.py``). The ~1,417 other failures are out of scope.
+
+The cutoff is what makes a re-run converge instead of loop: a file re-analysed after the cutoff has
+``analysis_completed_at >= cutoff`` (or, if it failed again, ``failed_at >= cutoff``) and is not picked
+again, even when it legitimately stores no embedding (a file with no coarse window stores none).
+
+ROUTING is the existing per-file threshold routing (operator decision 2026-11-30 on phaze-dqwcv,
+selected label "Split at 35 min, FIFO on vox"): the live ``cloud_route_threshold_sec`` with the
+force-local fold, exactly as ``reenqueue-incomplete-analyses`` applies it.
+
+- A file with a LIVE ``cloud_job`` (awaiting or in flight) or a LIVE ``process_file`` key
+  (``queued``/``active`` in ``saq_jobs``) is skipped and counted (``in_cloud_pipeline`` /
+  ``live_job``). A terminal (``succeeded``/``failed``) ``cloud_job`` row is not live.
+- At or above the threshold: held for the cloud drain as a new chain
+  (:func:`~phaze.services.reanalysis_backfill.hold_for_reanalysis`), which then offers it CUE band
+  first, then FIFO by ``files.created_at`` like every other held file.
+- Under the threshold, or with no duration: enqueued on the OWNING file server's analyze lane with
+  ``reanalysis=True``, which queues it below every first-pass job of that lane
+  (``tasks/_shared/stage_control.REANALYSIS_PRIORITY_OFFSET``).
+
+IDEMPOTENT and re-runnable with the same cutoff: SAQ's deterministic key collapses a re-enqueue of a
+live job to a no-op, a held file reads ``in_cloud_pipeline``, and a job lost to a restart is picked up
+both by ``recover_orphaned_work`` (attempt-relative: an old completion does not satisfy a newer, lost
+obligation) and by simply running this command again.
+
+Bucket B is not cleared before routing: its ``failed_at`` / ``error_message`` stay visible until the
+re-run succeeds (``put_analysis`` clears them) or fails again (``report_analysis_failed`` re-stamps
+them, after the cutoff). This is the implementer's decision, not the operator's; the bulk Retry button
+clears first because its files have nothing else to show.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 import structlog
 
 from phaze.config import get_settings
-from phaze.models.analysis import AnalysisResult
-from phaze.models.cloud_job import CloudJob
+from phaze.enums.stage import Stage
+from phaze.models.analysis import AnalysisEmbedding, AnalysisResult
+from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
 from phaze.runtime_config import current as current_runtime_config
@@ -37,12 +87,14 @@ from phaze.services.analysis_enqueue import classify_process_file_collision, enq
 from phaze.services.backends import hold_awaiting_cloud
 from phaze.services.enqueue_router import NoActiveAgentError, resolve_queues_for_owned_files
 from phaze.services.pipeline import _ACTIVE_CLOUD_STATUSES  # T-82-A1 double-dispatch guard, reused verbatim
+from phaze.services.pipeline.common import MUSIC_VIDEO_TYPES
 from phaze.services.route_control import get_route_control
-from phaze.services.stage_status import applied_clause
+from phaze.services.stage_status import applied_clause, live_job_clause, skipped_clause
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
+    from datetime import datetime
     import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -126,6 +178,30 @@ async def count_applied_incomplete_analyses_rows(session: AsyncSession) -> int:
     return (await session.scalar(stmt)) or 0
 
 
+_TERMINAL_CLOUD_STATUSES: tuple[str, ...] = (CloudJobStatus.SUCCEEDED.value, CloudJobStatus.FAILED.value)
+"""``cloud_job`` statuses that END a chain: nothing is running on a compute lane for the file."""
+
+
+async def hold_for_reanalysis(session: AsyncSession, file: FileRecord) -> None:
+    """Hold an already-analyzed file for the cloud drain as a NEW chain (phaze-8zf3w). NEVER commits.
+
+    Deletes a surviving terminal (``succeeded``/``failed``) ``cloud_job`` row first, then writes the hold
+    through the single writer, :func:`~phaze.services.backends.hold_awaiting_cloud`. The delete is what
+    makes the hold a fresh row whose ``created_at`` is NOW: both the drain's
+    :func:`~phaze.services.stage_status.hold_superseded_clause` and reconcile's
+    ``observe_analysis_completed`` treat a terminal analysis OLDER than ``created_at`` as the past, not
+    as this chain's result. An upsert over the old row would keep the old ``created_at`` and the file's
+    previous analysis would still read as this chain's outcome. Deleting a terminal row loses nothing the
+    hold needs: ``routers/agent_analysis``'s D-14 reaper deletes the same rows at every analyze terminal,
+    and a spent cloud budget lives in the durable ``cloud_budget`` ledger, not on the row.
+
+    The caller must already have excluded files with a LIVE cloud job (awaiting or in flight); a live row
+    is never touched here (the delete is status-scoped), and ``hold_awaiting_cloud`` would only re-stamp it.
+    """
+    await session.execute(delete(CloudJob).where(CloudJob.file_id == file.id, CloudJob.status.in_(_TERMINAL_CLOUD_STATUSES)))
+    await hold_awaiting_cloud(session, file)
+
+
 @dataclass(frozen=True)
 class ReanalysisOutcome:
     """One selected file's routing outcome, for the operator's per-file audit line."""
@@ -154,10 +230,18 @@ class ReanalysisOutcome:
     - ``"vanished"`` -- the file was concurrently deleted while this run was holding it for cloud
       routing (an ``IntegrityError`` on the hold, mirroring
       ``routers/pipeline.py::_route_discovered_by_duration``'s own guard).
+    - ``"live_job"`` -- (``reanalyze-completed`` only, phaze-8zf3w) a LIVE ``process_file`` job
+      (``queued``/``active``) already holds the file's deterministic key; skipped, never held or
+      re-enqueued.
     """
 
+    bucket: str | None = None
+    """``reanalyze-completed`` only (phaze-8zf3w): ``"A"`` (completed before the cutoff with no
+    embedding) or ``"B"`` (failed before the cutoff, child died without a result). ``None`` for
+    ``reenqueue-incomplete-analyses``."""
 
-_PRODUCTIVE_OUTCOMES: frozenset[str] = frozenset({"queued", "in_flight", "awaiting_cloud", "in_cloud_pipeline"})
+
+_PRODUCTIVE_OUTCOMES: frozenset[str] = frozenset({"queued", "in_flight", "awaiting_cloud", "in_cloud_pipeline", "live_job"})
 """Outcomes that represent genuine progress (or "already being handled") -- see :func:`compute_exit_code`."""
 
 
@@ -217,23 +301,29 @@ async def _hold_long_candidates_for_cloud(
     session: AsyncSession,
     long_candidates: list[FileRecord],
     record: Callable[[ReanalysisOutcome], None],
+    buckets: dict[uuid.UUID, str] | None = None,
 ) -> None:
-    """Hold every long candidate for the bounded cloud drain via ``hold_awaiting_cloud``, then
+    """Hold every long candidate for the bounded cloud drain via :func:`hold_for_reanalysis`, then
     commit once (module docstring, "CLOUD ROUTING" -- mirrors ``_route_discovered_by_duration``'s
     own commit placement). A concurrent delete during the hold is reported ``"vanished"``, mirroring
     that helper's own ``IntegrityError`` guard.
+
+    phaze-8zf3w: every file reaching here already HAS an analysis row, so the hold must be a new chain
+    (:func:`hold_for_reanalysis`); before that bead these holds were never drained at all, because the
+    drain's candidacy excluded any file with a terminal analysis.
     """
+    buckets = buckets or {}
     held = 0
     for f in long_candidates:
         try:
             async with session.begin_nested():
-                await hold_awaiting_cloud(session, f)
+                await hold_for_reanalysis(session, f)
         except IntegrityError:
-            logger.info("enqueue_incomplete_reanalysis: file deleted before hold could commit; skipping", file_id=str(f.id))
-            record(ReanalysisOutcome(f.id, f.original_path, "vanished"))
+            logger.info("reanalysis hold: file deleted before hold could commit; skipping", file_id=str(f.id))
+            record(ReanalysisOutcome(f.id, f.original_path, "vanished", bucket=buckets.get(f.id)))
             continue
         held += 1
-        record(ReanalysisOutcome(f.id, f.original_path, "awaiting_cloud"))
+        record(ReanalysisOutcome(f.id, f.original_path, "awaiting_cloud", bucket=buckets.get(f.id)))
     if held:
         # Commit the AWAITING_CLOUD holds BEFORE the local enqueues (mirrors
         # _route_discovered_by_duration: get_session-style callers never auto-commit).
@@ -245,28 +335,40 @@ async def _enqueue_local_candidates(
     skipped: Sequence[FileRecord],
     models_path: Any,
     record: Callable[[ReanalysisOutcome], None],
+    *,
+    reanalysis: bool = False,
+    buckets: dict[uuid.UUID, str] | None = None,
 ) -> None:
     """Enqueue every short/null-duration candidate through the standard per-agent-routed funnel
     (module docstring, "ENQUEUE"). Both the enqueue call (phaze-4ter) and the collision-
     classification probe (phaze-p2qvv) are individually contained so one file's failure cannot
     abort the rest of the run.
+
+    ``reanalysis=True`` (phaze-8zf3w, ``reanalyze-completed``) queues each job below every first-pass
+    job of the lane (:func:`~phaze.services.analysis_enqueue.enqueue_process_file`'s ``reanalysis``).
+    ``reenqueue-incomplete-analyses`` keeps its original, first-pass priority.
     """
+    buckets = buckets or {}
+
+    def _out(f: FileRecord, outcome: str) -> ReanalysisOutcome:
+        return ReanalysisOutcome(f.id, f.original_path, outcome, bucket=buckets.get(f.id))
+
     for f in skipped:
-        record(ReanalysisOutcome(f.id, f.original_path, "no_active_agent"))
+        record(_out(f, "no_active_agent"))
 
     for routed, group in routed_groups:
         agent_id = cast("str", routed.agent_id)
         for f in group:
             try:
-                job = await enqueue_process_file(routed.queue, f, agent_id, models_path)
+                job = await enqueue_process_file(routed.queue, f, agent_id, models_path, reanalysis=reanalysis)
             except Exception:
                 # phaze-4ter containment: a transient broker/pool error at file N must not abort
                 # every remaining file in this run.
                 logger.exception("enqueue_incomplete_reanalysis: failed to enqueue process_file job", file_id=str(f.id))
-                record(ReanalysisOutcome(f.id, f.original_path, "enqueue_error"))
+                record(_out(f, "enqueue_error"))
                 continue
             if job is not None:
-                record(ReanalysisOutcome(f.id, f.original_path, "queued"))
+                record(_out(f, "queued"))
                 continue
             try:
                 collision = classify_process_file_collision(await routed.queue.job(process_file_job_key(f.id)))
@@ -279,9 +381,9 @@ async def _enqueue_local_candidates(
                     file_id=str(f.id),
                     key=process_file_job_key(f.id),
                 )
-                record(ReanalysisOutcome(f.id, f.original_path, "unknown"))
+                record(_out(f, "unknown"))
                 continue
-            record(ReanalysisOutcome(f.id, f.original_path, collision))
+            record(_out(f, collision))
 
 
 async def enqueue_incomplete_reanalysis(
@@ -369,3 +471,237 @@ async def enqueue_incomplete_reanalysis(
 
     await _enqueue_local_candidates(routed_groups, skipped, settings.models_path, _record)
     return outcomes
+
+
+# --- reanalyze-completed (phaze-8zf3w): re-enqueue analyses that already FINISHED ---------------------------
+
+
+CHILD_DIED_ERROR_PATTERN = "%without a result%"
+"""The bucket-B failure class: ``analysis_exec`` reports a child that died before printing a result as
+``"analysis child exited <how> without a result"`` (or ``"... without a result line"``). Matched with
+``ILIKE``, the same predicate phaze-dqwcv's population query (236 files on 2026-11-30) used."""
+
+LIVE_CLOUD_STATUSES: tuple[str, ...] = (
+    CloudJobStatus.AWAITING.value,
+    CloudJobStatus.UPLOADING.value,
+    CloudJobStatus.UPLOADED.value,
+    CloudJobStatus.SUBMITTED.value,
+    CloudJobStatus.RUNNING.value,
+)
+"""A ``cloud_job`` in one of these is live: held for the drain, or on a compute lane. ``succeeded`` and
+``failed`` end a chain and are replaced by the hold (the spec's "overwrite a SUCCEEDED row")."""
+
+ROUTE_LOCAL = "local"
+ROUTE_CLOUD = "cloud"
+ROUTE_LIVE_CLOUD = "in_cloud_pipeline"
+ROUTE_LIVE_JOB = "live_job"
+ROUTES: tuple[str, ...] = (ROUTE_LOCAL, ROUTE_CLOUD, ROUTE_LIVE_CLOUD, ROUTE_LIVE_JOB)
+
+_ID_CHUNK = 5000
+"""Bound on one ``IN`` list: asyncpg refuses more than 32,767 bind parameters, and bucket A alone was
+24,867 files."""
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One selected file, its bucket, and the facts routing needs."""
+
+    file: FileRecord
+    duration: float | None
+    bucket: str
+    live_cloud: bool
+    live_job: bool = False
+
+
+@dataclass
+class ReanalysisPlan:
+    """The routing decision for every selected file -- what a dry run prints and a run executes."""
+
+    routed: list[tuple[Candidate, str]] = field(default_factory=list)
+    cloud_enabled: bool = False
+    threshold_sec: int = 0
+
+    def counts(self) -> dict[str, Counter[str]]:
+        """``{bucket: Counter(route -> files)}`` for buckets ``A`` and ``B``, every route present."""
+        out: dict[str, Counter[str]] = {bucket: Counter(dict.fromkeys(ROUTES, 0)) for bucket in ("A", "B")}
+        for candidate, route in self.routed:
+            out[candidate.bucket][route] += 1
+        return out
+
+    def lines(self) -> list[str]:
+        """The per-bucket, per-route breakdown, one line per bucket plus a total."""
+        counts = self.counts()
+        rows = []
+        for bucket, label in (("A", "completed before cutoff, no embedding"), ("B", "failed before cutoff, child died")):
+            c = counts[bucket]
+            rows.append(f"bucket {bucket} ({label}): {sum(c.values())} file(s) -- " + " ".join(f"{route}={c[route]}" for route in ROUTES))
+        total = counts["A"] + counts["B"]
+        rows.append(f"total: {len(self.routed)} file(s) -- " + " ".join(f"{route}={total[route]}" for route in ROUTES))
+        rows.append(f"routing: cloud_enabled={self.cloud_enabled} threshold_sec={self.threshold_sec}")
+        return rows
+
+
+def _bucket_a(cutoff: datetime) -> Any:
+    """Completed before ``cutoff`` and no stored embedding."""
+    return and_(
+        AnalysisResult.analysis_completed_at < cutoff,
+        ~exists(select(AnalysisEmbedding.file_id).where(AnalysisEmbedding.file_id == FileRecord.id)),
+    )
+
+
+def _bucket_b(cutoff: datetime) -> Any:
+    """Failed before ``cutoff`` with the child-died class."""
+    return and_(AnalysisResult.failed_at < cutoff, AnalysisResult.error_message.ilike(CHILD_DIED_ERROR_PATTERN))
+
+
+async def select_reanalysis_candidates(
+    session: AsyncSession,
+    *,
+    cutoff: datetime,
+    file_ids: Sequence[uuid.UUID] | None = None,
+    limit: int | None = None,
+) -> list[Candidate]:
+    """Return bucket A + bucket B (module docstring), ordered by file id, restricted for a sample.
+
+    ``file_ids`` (the CLI's repeatable ``--file-id``) restricts selection to those files -- a listed file
+    outside both buckets is simply not selected. ``limit`` keeps the first ``limit`` selected files by id.
+    Both apply BEFORE routing, so a sample's dry run and its run see the same files.
+    """
+    if cutoff.tzinfo is None:
+        raise ValueError("cutoff must be timezone-aware")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1")
+    a = _bucket_a(cutoff)
+    live_cloud = exists(select(CloudJob.id).where(CloudJob.file_id == FileRecord.id, CloudJob.status.in_(LIVE_CLOUD_STATUSES)))
+    stmt = (
+        select(FileRecord, FileMetadata.duration, a.label("is_a"), live_cloud.label("live_cloud"))
+        .join(AnalysisResult, AnalysisResult.file_id == FileRecord.id)
+        .outerjoin(FileMetadata, FileMetadata.file_id == FileRecord.id)
+        .where(
+            FileRecord.missing_at.is_(None),
+            FileRecord.file_type.in_(MUSIC_VIDEO_TYPES),
+            ~applied_clause(),
+            ~skipped_clause(Stage.ANALYZE),
+            or_(a, _bucket_b(cutoff)),
+        )
+        .order_by(FileRecord.id)
+    )
+    if file_ids:
+        stmt = stmt.where(FileRecord.id.in_(list(file_ids)))
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = (await session.execute(stmt)).all()
+    live_jobs = await _live_process_file_ids(session, [row[0].id for row in rows])
+    return [
+        Candidate(file=record, duration=duration, bucket="A" if is_a else "B", live_cloud=bool(cloud), live_job=record.id in live_jobs)
+        for record, duration, is_a, cloud in rows
+    ]
+
+
+async def _live_process_file_ids(session: AsyncSession, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+    """Return the ids among ``ids`` whose ``process_file`` key is LIVE in ``saq_jobs``.
+
+    Reads the broker through the shared :func:`~phaze.services.stage_status.live_job_clause` (one
+    spelling of the key and of "live"). Unlike ``get_live_job_keys`` this does NOT degrade to "nothing
+    is live" on an unreadable broker -- holding a file whose local job is running would analyse it twice
+    -- with the one exception ``tasks/awaiting_ownership.cloud_candidate_available`` also makes: a
+    MISSING ``saq_jobs`` table (SQLSTATE 42P01) proves that no broker job exists.
+    """
+    live: set[uuid.UUID] = set()
+    for start in range(0, len(ids), _ID_CHUNK):
+        chunk = list(ids[start : start + _ID_CHUNK])
+        try:
+            async with session.begin_nested():
+                live.update((await session.scalars(select(FileRecord.id).where(FileRecord.id.in_(chunk), live_job_clause(Stage.ANALYZE)))).all())
+        except ProgrammingError as exc:
+            if getattr(exc.orig, "sqlstate", None) != "42P01":
+                raise
+            return set()
+    return live
+
+
+def route_candidates(candidates: Iterable[Candidate], *, cloud_enabled: bool, threshold_sec: int) -> list[tuple[Candidate, str]]:
+    """Pure routing (module docstring): live skips first, then the duration threshold."""
+    routed: list[tuple[Candidate, str]] = []
+    for c in candidates:
+        if c.live_cloud:
+            route = ROUTE_LIVE_CLOUD
+        elif c.live_job:
+            route = ROUTE_LIVE_JOB
+        elif cloud_enabled and c.duration is not None and c.duration >= threshold_sec:
+            route = ROUTE_CLOUD
+        else:
+            route = ROUTE_LOCAL
+        routed.append((c, route))
+    return routed
+
+
+async def plan_completed_reanalysis(
+    session: AsyncSession,
+    *,
+    cutoff: datetime,
+    file_ids: Sequence[uuid.UUID] | None = None,
+    limit: int | None = None,
+) -> ReanalysisPlan:
+    """Select and route without writing anything -- the dry run, and the first half of a run."""
+    candidates = await select_reanalysis_candidates(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+    settings = cast("ControlSettings", get_settings())
+    # BEUI-02/D-08 fold, as every duration-router caller: effective cloud = registry cloud AND NOT force_local.
+    cloud_enabled = settings.cloud_enabled and not await get_route_control(session)
+    threshold = current_runtime_config().cloud_route_threshold_sec
+    return ReanalysisPlan(
+        routed=route_candidates(candidates, cloud_enabled=cloud_enabled, threshold_sec=threshold),
+        cloud_enabled=cloud_enabled,
+        threshold_sec=threshold,
+    )
+
+
+async def enqueue_completed_reanalysis(
+    session: AsyncSession,
+    app_state: Any,
+    *,
+    cutoff: datetime,
+    file_ids: Sequence[uuid.UUID] | None = None,
+    limit: int | None = None,
+    on_outcome: Callable[[ReanalysisOutcome], None] | None = None,
+) -> tuple[ReanalysisPlan, list[ReanalysisOutcome]]:
+    """Plan, then execute: skip live files, hold long files for cloud, enqueue the rest locally at low priority.
+
+    ``app_state`` needs only ``task_router`` (``process_file`` is an agent task). Holds are committed once,
+    before any local enqueue, as in ``reenqueue-incomplete-analyses``. Every per-file failure is
+    contained and reported, never raised (that module's ``"enqueue_error"`` / ``"unknown"`` /
+    ``"vanished"`` containment, reused).
+    """
+    plan = await plan_completed_reanalysis(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+    outcomes: list[ReanalysisOutcome] = []
+
+    def _record(outcome: ReanalysisOutcome) -> None:
+        outcomes.append(outcome)
+        if on_outcome is not None:
+            on_outcome(outcome)
+
+    buckets = {c.file.id: c.bucket for c, _ in plan.routed}
+    long_files: list[FileRecord] = []
+    local_files: list[FileRecord] = []
+    for c, route in plan.routed:
+        if route in (ROUTE_LIVE_CLOUD, ROUTE_LIVE_JOB):
+            _record(ReanalysisOutcome(c.file.id, c.file.original_path, route, bucket=c.bucket))
+        elif route == ROUTE_CLOUD:
+            long_files.append(c.file)
+        else:
+            local_files.append(c.file)
+
+    await _hold_long_candidates_for_cloud(session, long_files, _record, buckets)
+    if not local_files:
+        return plan, outcomes
+
+    try:
+        routed_groups, skipped = await resolve_queues_for_owned_files("process_file", app_state, session, local_files)
+    except NoActiveAgentError:
+        for f in local_files:
+            _record(ReanalysisOutcome(f.id, f.original_path, "no_active_agent", bucket=buckets[f.id]))
+        return plan, outcomes
+
+    settings = cast("ControlSettings", get_settings())
+    await _enqueue_local_candidates(routed_groups, skipped, settings.models_path, _record, reanalysis=True, buckets=buckets)
+    return plan, outcomes

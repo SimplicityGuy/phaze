@@ -540,11 +540,13 @@ async def test_get_awaiting_cloud_count_derives_from_the_drain_clause(session: A
 
     Re-anchored (Phase 83) off the retired ``FileRecord.state == AWAITING_CLOUD`` display read onto
     ``COUNT(cloud_job) WHERE status='awaiting' AND ~inflight_clause(ANALYZE) AND
-    ~domain_completed_clause(ANALYZE)`` -- the SAME clause ``get_cloud_staging_candidates`` uses, so the
+    ~hold_superseded_clause()`` (attempt-relative since phaze-8zf3w) -- the SAME clause ``get_cloud_staging_candidates`` uses, so the
     card and the drain can NEVER disagree. A LOCAL_ANALYZING long file that still carries its inert
     awaiting row (D-13 keeps the flip; D-14 reaps the row at the analyze-terminal seam) is
     analyze-in-flight, so it is excluded from BOTH the count and the drain candidate set.
     """
+    from sqlalchemy import func
+
     from phaze.models.stage_skip import StageSkip
     from phaze.services.pipeline import CLOUD_BANDS, get_awaiting_cloud_count, get_cloud_staging_candidates
 
@@ -566,8 +568,10 @@ async def test_get_awaiting_cloud_count_derives_from_the_drain_clause(session: A
     await session.commit()
     for done_file in (completed, failed, partial):
         session.add(CloudJob(id=uuid.uuid4(), file_id=done_file.id, status=CloudJobStatus.AWAITING.value))
-    session.add(AnalysisResult(id=uuid.uuid4(), file_id=completed.id, analysis_completed_at=datetime.now(UTC)))
-    session.add(AnalysisResult(id=uuid.uuid4(), file_id=failed.id, failed_at=datetime.now(UTC)))
+    session.add(
+        AnalysisResult(id=uuid.uuid4(), file_id=completed.id, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
+    session.add(AnalysisResult(id=uuid.uuid4(), file_id=failed.id, failed_at=func.now()))
     session.add(AnalysisResult(id=uuid.uuid4(), file_id=partial.id, fine_windows_analyzed=1, fine_windows_total=10))
     session.add(CloudJob(id=uuid.uuid4(), file_id=parked.id, status=CloudJobStatus.AWAITING.value))
     session.add(CloudJob(id=uuid.uuid4(), file_id=analyzing.id, status=CloudJobStatus.AWAITING.value))

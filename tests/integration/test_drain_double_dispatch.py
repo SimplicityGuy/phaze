@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 import uuid
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from phaze.models.agent import Agent
@@ -336,7 +336,7 @@ async def test_sc3_case_c_terminally_failed_analyze_never_dispatched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """(c) A file whose local analyze terminally FAILED carries its awaiting row but is excluded by
-    ``~domain_completed_clause(ANALYZE)`` and is never dispatched across two ticks.
+    ``~hold_superseded_clause()`` and is never dispatched across two ticks.
 
     ``FAILURE_IS_TERMINAL[ANALYZE]`` is True, so a failed ``analysis`` row (``failed_at`` set,
     ``analysis_completed_at`` NULL) makes the file ``domain_completed`` -- it must not be re-driven. A
@@ -355,7 +355,10 @@ async def test_sc3_case_c_terminally_failed_analyze_never_dispatched(
         await seed_active_agent(session, agent_id="nox", kind="fileserver")
         file = await _seed_awaiting_file(session)
         # Terminal analyze failure: domain_completed(ANALYZE) True (FAILED ∧ FAILURE_IS_TERMINAL[ANALYZE]).
-        session.add(AnalysisResult(id=uuid.uuid4(), file_id=file.id, failed_at=_SEEDED_AT, analysis_completed_at=None))
+        # phaze-8zf3w: the failure is stamped AFTER the hold (DB time, a later transaction), as in the case this
+        # models -- the file was dispatched locally while its awaiting row stayed (D-13) and that run then
+        # failed. A failure OLDER than the hold would make the hold a deliberate re-analysis, which drains.
+        session.add(AnalysisResult(id=uuid.uuid4(), file_id=file.id, failed_at=func.now(), analysis_completed_at=None))
         await session.commit()
 
     router = DedupFakeTaskRouter()

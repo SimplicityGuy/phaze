@@ -46,7 +46,7 @@ async def get_awaiting_cloud_count(session: AsyncSession) -> int:
     Drives the dashboard "Awaiting cloud" card. Re-anchored off the retired
     ``FileRecord.state == AWAITING_CLOUD`` display read onto the SAME clause the drain
     (:func:`get_cloud_staging_candidates`) uses -- ``COUNT(cloud_job) WHERE status='awaiting' AND
-    ~inflight_clause(ANALYZE) AND ~domain_completed_clause(ANALYZE)`` -- so the card counts exactly the
+    ~inflight_clause(ANALYZE) AND ~hold_superseded_clause()`` -- so the card counts exactly the
     rows the drain would pick and the two can NEVER disagree. A LOCAL_ANALYZING long file that still
     carries its inert awaiting row (D-13 keeps the flip; D-14 reaps the row at the analyze-terminal seam)
     is excluded from BOTH by ``~inflight_clause``, so it never inflates the card. Composes the LOCKED
@@ -69,14 +69,21 @@ async def get_awaiting_cloud_count(session: AsyncSession) -> int:
         # /s/analyze and /pipeline/stats fan-out. In membership form every subquery hashes once and
         # the join becomes a hash join: same count (2,718), 21.0 -> 10.2 ms, and the lower plan cost
         # also stops tripping JIT. ``analysis.file_id`` is NOT NULL, so membership is existence.
+        # phaze-8zf3w: the done/failed disjuncts are attempt-relative now (a terminal analysis supersedes
+        # the hold only if it is not older than ``cloud_job.created_at``), so they compare two columns and
+        # cannot stay a plain membership. ``analysis.file_id`` is UNIQUE, so a LEFT JOIN adds at most one
+        # row per cloud_job (the COUNT is unchanged) and keeps the hash-join shape phaze-y0upq measured.
+        # ``IS NOT NULL AND >=`` is NULL-safe: a missing analysis row reads false, never NULL, so the
+        # negated disjunction cannot drop a first-pass row.
         select(func.count(CloudJob.id))
         .select_from(CloudJob)
         .join(FileRecord, FileRecord.id == CloudJob.file_id)
+        .outerjoin(AnalysisResult, AnalysisResult.file_id == CloudJob.file_id)
         .where(
             awaiting_candidate_clause(
                 skipped_override=FileRecord.id.in_(select(StageSkip.file_id).where(StageSkip.stage == Stage.ANALYZE.value)),
-                done_override=FileRecord.id.in_(select(AnalysisResult.file_id).where(AnalysisResult.analysis_completed_at.isnot(None))),
-                failed_override=FileRecord.id.in_(select(AnalysisResult.file_id).where(AnalysisResult.failed_at.isnot(None))),
+                done_override=and_(AnalysisResult.analysis_completed_at.isnot(None), AnalysisResult.analysis_completed_at >= CloudJob.created_at),
+                failed_override=and_(AnalysisResult.failed_at.isnot(None), AnalysisResult.failed_at >= CloudJob.created_at),
             )
         ),
         node="awaiting_cloud",
@@ -296,12 +303,14 @@ async def get_cloud_staging_candidates(
       session -- the exact reason D-05 chose a predicate conjunct over deleting the awaiting row (a
       deleted row restored on the rollback would re-pick the file and could cloud-dispatch it, the
       double-dispatch SC#3 forbids). AND
-    * has NOT domain-completed its analyze (``~domain_completed_clause(ANALYZE)`` -- D-05 conjunct 3):
-      ``FAILURE_IS_TERMINAL[analyze]`` is True, so a terminally-failed local analyze is domain-complete
-      and never re-driven (the corresponding local-retry contract).
+    * has no terminal analyze that SUPERSEDES the hold (``~hold_superseded_clause()`` -- D-05 conjunct 3,
+      attempt-relative since phaze-8zf3w): a completion, or a terminal failure
+      (``FAILURE_IS_TERMINAL[analyze]``), at or after ``cloud_job.created_at`` disqualifies the row and
+      is never re-driven (the local-retry contract); one OLDER than the hold does not, because a hold
+      written after a result is a deliberate re-analysis.
 
-    Composes the LOCKED ``inflight_clause`` / ``domain_completed_clause`` builders VERBATIM -- re-spelling
-    either breaks the DERIV-04 equivalence test (``tests/integration/test_stage_status_equivalence.py``).
+    Composes the LOCKED ``inflight_clause`` builder and :func:`~phaze.services.stage_status.hold_superseded_clause`
+    VERBATIM through ``awaiting_candidate_clause`` -- never re-spell either here.
 
     FIFO stays on the immutable ``FileRecord.created_at`` (D-07 -- byte-identical discovery order to the
     pre-cutover query; a file discovered months ago but held today still sorts to the front). The per-row

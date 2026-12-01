@@ -378,8 +378,8 @@ async def _pod_wedge_reason(job: Any, name: str, kube: KubeConfig) -> Wedge | No
     return await observe_pod_wedge_reason(job, name, kube)
 
 
-async def _analysis_completed(session: AsyncSession, file_id: uuid.UUID) -> bool:
-    """Return whether the file's analysis result already landed (``analysis_completed_at IS NOT NULL``).
+async def _analysis_completed(session: AsyncSession, cloud_job: CloudJob) -> bool:
+    """Return whether the file's analysis result already landed for THIS chain (phaze-8zf3w: not older than ``created_at``).
 
     phaze-2o8p: the ``/api/internal/agent/analysis/{file_id}`` callback (KSUBMIT-03) stamps
     ``analysis_completed_at`` and deletes the staged S3 object, but NEVER advances ``cloud_job.status``.
@@ -388,7 +388,7 @@ async def _analysis_completed(session: AsyncSession, file_id: uuid.UUID) -> bool
     vanished-Job path would misclassify a DONE file as a no-callback terminal and re-drive it against a
     staged object the callback already deleted. This lets that path recognise the success instead.
     """
-    return await observe_analysis_completed(session, file_id)
+    return await observe_analysis_completed(session, cloud_job)
 
 
 async def _enqueue_resubmit(ctx: dict[str, Any], file_id: uuid.UUID) -> None:
@@ -841,7 +841,7 @@ async def _finalize_or_redrive(
     phaze-1xngw: the same two branches also read the pods' terminated exit status; every caller names
     the ``no_pod_marker`` recorded instead when there is no pod to read it from.
     """
-    if await _analysis_completed(row.session, row.cloud_job.file_id):
+    if await _analysis_completed(row.session, row.cloud_job):
         await _record_success(row, name)
         return
     node_loss_reason = None
@@ -965,7 +965,7 @@ async def _terminalize_if_wedged(row: _RowReconcile, job: Any, name: str) -> boo
     already landed is finalized by the normal terminal paths, never re-driven.
     """
     wedge = await _pod_wedge_reason(job, name, row.kube)
-    if wedge is None or await _analysis_completed(row.session, row.cloud_job.file_id):
+    if wedge is None or await _analysis_completed(row.session, row.cloud_job):
         return False
     logger.warning(
         "reconcile_cloud_jobs: in-flight Job's pod is provably not working -- terminalizing",

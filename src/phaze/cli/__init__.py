@@ -5,6 +5,7 @@ Command groups:
     phaze agents add --id <id> --name <name> --scan-roots /a,/b
     phaze queue status --queue <name>
     phaze backfill reenqueue-incomplete-analyses
+    phaze backfill reanalyze-completed --cutoff <ts> [--limit <n>] [--file-id <id> ...] [--apply]
     phaze backfill recover-stranded-analyses [--enqueue]
     phaze backfill set-projection
     phaze backfill reset-cloud-attempts --backend <id> --window-start <ts> --window-end <ts> --attempts-floor <n> [--apply]
@@ -84,6 +85,14 @@ whose automatic run holds the lock is reported and skipped). Idempotent: a secon
 Run it after `backfill companion-features --apply` has finished (phaze-rmhfr's deploy order).
 Rules live in `phaze.services.companion` and `phaze.services.companion_autolink`.
 
+`backfill reanalyze-completed` (phaze-8zf3w) is the producer for the one archive re-analysis
+(phaze-dqwcv): it re-enqueues analyses that already FINISHED -- bucket A, completed before `--cutoff`
+with no stored embedding, and bucket B, failed before `--cutoff` because the analysis child died
+without a result. Without `--apply` it is a dry run in a READ ONLY transaction that prints the counts
+per bucket and per route (local, cloud, skipped as live) and writes nothing. `--limit` and the
+repeatable `--file-id` restrict the selection for a sample. Logic lives in
+`phaze.services.reanalysis_backfill`.
+
 `backfill reenqueue-incomplete-analyses` is the phaze-kj8dl one-time operator command: it
 re-enqueues every file whose prior analysis did not cover the whole file (the payoff step of the
 exhaustive-analysis decision in ``docs/design/0007-windowed-analysis.md``). It lives HERE, not under
@@ -146,7 +155,9 @@ from phaze.services.reanalysis_backfill import (
     compute_exit_code,
     count_applied_incomplete_analyses_rows,
     count_null_windows_columns_rows,
+    enqueue_completed_reanalysis,
     enqueue_incomplete_reanalysis,
+    plan_completed_reanalysis,
 )
 from phaze.services.scan_deletion import moved_twin_candidates, retire_moved_twins
 from phaze.services.set_projection_backfill import run_backfill
@@ -340,6 +351,31 @@ def _build_parser() -> argparse.ArgumentParser:
             "per-outcome remediation guide."
         ),
     )
+    # phaze-8zf3w: the re-analysis producer for phaze-dqwcv (services/reanalysis_backfill.py, the reanalyze-completed section).
+    reanalyze = backfill_sub.add_parser(
+        "reanalyze-completed",
+        help="Re-enqueue analyses that already finished (bucket A: completed, no embedding; bucket B: child died), dry run unless --apply.",
+        description=(
+            "Selects present, analyzable, unapplied, not force-skipped files whose analysis completed before "
+            "--cutoff with no analysis_embedding row (bucket A) or failed before --cutoff with the child-died "
+            "class, 'without a result' (bucket B). Files with a live cloud job or a live process_file job are "
+            "skipped and counted. The rest route by the live cloud_route_threshold_sec: at or above it they "
+            "are held for the cloud drain (CUE first, then FIFO); under it, or with no duration, they are "
+            "enqueued on the owning file server's analyze lane BELOW every first-pass job. Without --apply "
+            "nothing is written (READ ONLY transaction): the counts per bucket and per route are printed. "
+            "Idempotent: re-running with the same --cutoff enqueues nothing twice and picks up anything lost."
+        ),
+    )
+    reanalyze.add_argument(
+        "--cutoff",
+        dest="cutoff",
+        type=_aware_datetime,
+        required=True,
+        help="Timezone-aware ISO-8601 timestamp, normally the run's start (e.g. 2026-12-01T00:00:00+00:00).",
+    )
+    reanalyze.add_argument("--limit", dest="limit", type=_positive_int, default=None, help="Keep only the first N selected files (by file id).")
+    reanalyze.add_argument("--file-id", dest="file_ids", type=uuid.UUID, action="append", default=None, help="Restrict to this file id. Repeatable.")
+    reanalyze.add_argument("--apply", action="store_true", help="Hold and enqueue. Without it this is a dry run.")
     # phaze-x1qr3.3: the set-projection backfill. Reads only already-stored analysis_window rows
     # (musical_key/bpm/features JSONB) -- NEVER re-analyzes -- and writes the per-window
     # energy/camelot/mood_scores plus the per-file set_profile row for every file whose profile is
@@ -564,6 +600,8 @@ def _main_backfill(args: argparse.Namespace) -> int:
         )
     if args.backfill_command == "reenqueue-incomplete-analyses":
         return asyncio.run(_run_reenqueue_incomplete_analyses())
+    if args.backfill_command == "reanalyze-completed":
+        return asyncio.run(_run_reanalyze_completed(cutoff=args.cutoff, file_ids=args.file_ids, limit=args.limit, apply=args.apply))
     if args.backfill_command == "set-projection":
         return asyncio.run(_run_backfill_set_projection())
     if args.backfill_command == "recover-stranded-analyses":
@@ -997,6 +1035,59 @@ async def _run_reenqueue_incomplete_analyses() -> int:
             print("summary: " + " ".join(f"{key}={tally.get(key, 0)}" for key in sorted(tally)))
     finally:
         await task_router.close()
+    return compute_exit_code(outcomes)
+
+
+def _positive_int(value: str) -> int:
+    """argparse type: an integer >= 1."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1: {value!r}")
+    return parsed
+
+
+async def _run_reanalyze_completed(*, cutoff: datetime, file_ids: list[uuid.UUID] | None, limit: int | None, apply: bool) -> int:
+    """Run ``phaze backfill reanalyze-completed`` (phaze-8zf3w). Returns a process exit code.
+
+    The dry run opens its transaction ``READ ONLY`` (Postgres itself refuses a write), prints the plan
+    and rolls back. ``--apply`` prints the same plan, then one audit line per file as it is routed, and
+    a summary; the exit code is :func:`~phaze.services.reanalysis_backfill.compute_exit_code`'s.
+    """
+    print(f"cutoff: {cutoff.isoformat()}" + (f"  limit: {limit}" if limit else "") + (f"  file ids: {len(file_ids)}" if file_ids else ""))
+    if not apply:
+        async with async_session() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            plan = await plan_completed_reanalysis(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+            await session.rollback()
+        for line in plan.lines():
+            print(line)
+        print("DRY RUN: nothing written. Re-run with --apply to hold and enqueue.")
+        return 0
+
+    settings = get_settings()
+    task_router = AgentTaskRouter(queue_url=settings.queue_url, cache_redis_url=settings.redis_url, ledger_sessionmaker=async_session)
+
+    def _print_outcome(outcome: ReanalysisOutcome) -> None:
+        # Printed as each outcome happens, so an interrupted run still leaves a readable audit trail.
+        print(f"  {outcome.file_id}  {outcome.bucket}  {outcome.outcome:<18}  {outcome.original_path}", flush=True)
+
+    try:
+        async with async_session() as session:
+            plan, outcomes = await enqueue_completed_reanalysis(
+                session, SimpleNamespace(task_router=task_router), cutoff=cutoff, file_ids=file_ids, limit=limit, on_outcome=_print_outcome
+            )
+    finally:
+        await task_router.close()
+    for line in plan.lines():
+        print(line)
+    tally = Counter((outcome.bucket, outcome.outcome) for outcome in outcomes)
+    print(
+        "summary: "
+        + " ".join(f"{bucket}:{name}={count}" for (bucket, name), count in sorted(tally.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])))
+    )
     return compute_exit_code(outcomes)
 
 

@@ -117,6 +117,19 @@ STAGE_TO_FUNCTION: dict[str, str] = {
 # resolve job.function back to its stage (non-stage jobs map to None and are untouched).
 _FUNCTION_TO_STAGE: dict[str, str] = {v: k for k, v in STAGE_TO_FUNCTION.items()}
 
+# phaze-8zf3w: a re-analysis of an already-analyzed file must never delay a first pass on the same
+# lane. SAQ dequeues ``ORDER BY priority, scheduled``, and :func:`apply_stage_control` overwrites
+# ``job.priority`` with the stage's control value on every enqueue, so a producer cannot simply pass
+# ``priority=``. Instead it marks the job with SAQ's own ``Job.meta`` (serialized into the broker's job
+# blob, never into ``job.kwargs``, so it never reaches ``ProcessFilePayload`` or the agent) and the hook
+# adds this fixed offset. Stage priorities are CHECK-bounded to 0..100 (``pipeline_stage_control``), so
+# every re-analysis job sorts after every first-pass job whatever the operator sets, and stays inside
+# SAQ's ``priority BETWEEN 0 AND 32767`` dequeue window (100 + 1000 is far below the ceiling).
+# ``services.stage_control.set_stage_priority`` recognises the band (``priority >= offset``) and keeps
+# the offset when the operator moves the stage up or down.
+REANALYSIS_META_KEY = "phaze_reanalysis"
+REANALYSIS_PRIORITY_OFFSET = 1000
+
 # Pause "park" value: a far-future epoch-seconds timestamp (2286-11-20). A queued job
 # with scheduled = SENTINEL fails the dequeue's `now >= scheduled` gate, so it parks.
 # Resume un-parks ONLY rows whose scheduled == SENTINEL, structurally protecting genuine
@@ -201,7 +214,8 @@ async def apply_stage_control(job: Job) -> None:
     Registered in :func:`phaze.tasks._shared.queue_factory.build_pipeline_queue` AFTER
     ``apply_deterministic_key`` (so ``job.function`` is final). For a job whose function maps
     to one of the three agent stages, reads the stage's ``(paused, priority)`` from the
-    TTL-cached control table and sets ``job.priority``; if the stage is paused, ALSO parks the
+    TTL-cached control table and sets ``job.priority`` (plus :data:`REANALYSIS_PRIORITY_OFFSET` for a
+    job whose ``meta`` carries :data:`REANALYSIS_META_KEY`); if the stage is paused, ALSO parks the
     job by setting ``job.scheduled = SENTINEL`` so it fails the dequeue's ``now >= scheduled``
     gate (REQ-37-1). Non-stage jobs are left completely untouched.
 
@@ -217,7 +231,7 @@ async def apply_stage_control(job: Job) -> None:
     except Exception:
         logger.warning("stage-control read failed; enqueuing unpaused/default", function=job.function, exc_info=True)
         return
-    job.priority = priority
+    job.priority = priority + (REANALYSIS_PRIORITY_OFFSET if (job.meta or {}).get(REANALYSIS_META_KEY) else 0)
     if paused:
         job.scheduled = SENTINEL
 

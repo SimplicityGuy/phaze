@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import uuid
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from phaze.models.analysis import AnalysisResult
@@ -481,7 +481,9 @@ async def test_vanished_job_with_completed_analysis_is_success_not_redrive(sessi
     _patch_cap(monkeypatch, cap=3)
     fid, name = await _seed(session, attempts=0)
     # The success callback already landed the result (analysis_completed_at IS NOT NULL).
-    session.add(AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=datetime.now(UTC)))
+    session.add(
+        AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
     await session.commit()
 
     queue = DedupFakeQueue("controller")
@@ -511,7 +513,9 @@ async def test_failed_job_with_completed_analysis_is_success_not_redrive(session
 
     _patch_cap(monkeypatch, cap=3)
     fid, name = await _seed(session, attempts=0)
-    session.add(AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=datetime.now(UTC)))
+    session.add(
+        AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
     await session.commit()
 
     queue = DedupFakeQueue("controller")
@@ -541,7 +545,9 @@ async def test_evicted_workload_with_completed_analysis_is_success_not_redrive(s
 
     _patch_cap(monkeypatch, cap=3)
     fid, name = await _seed(session, attempts=0)
-    session.add(AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=datetime.now(UTC)))
+    session.add(
+        AnalysisResult(id=uuid.uuid4(), file_id=fid, analysis_completed_at=func.now())
+    )  # DB time, as put_analysis stamps it: host time can trail the DB clock and read as older than the hold (phaze-8zf3w)
     await session.commit()
 
     queue = DedupFakeQueue("controller")
