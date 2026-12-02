@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import TYPE_CHECKING
+import uuid
 
 import pytest
 
+from phaze.models.analysis import AnalysisResult
 from phaze.services.pipeline import CLOUD_BANDS, get_cloud_staging_candidates
 from phaze.tasks import release_awaiting_cloud
 from phaze.tasks.release_awaiting_cloud import stage_cloud_window
@@ -34,9 +36,9 @@ from tests.shared.services.pipeline.test_cue_first_ordering import _link
 
 
 if TYPE_CHECKING:
-    import uuid
-
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from phaze.models.file import FileRecord
 
 
 @pytest.fixture(autouse=True)
@@ -193,3 +195,48 @@ async def test_a_fileserver_vanishing_in_the_rest_band_ends_the_tick_and_keeps_t
 
     assert cloud.dispatched == [cue.id], "the CUE band's dispatch is kept"
     assert result == {"staged": 1, "skipped": len(plain)}, "every rest-band row not dispatched is held"
+
+
+async def _mark_reanalysis(session: AsyncSession, files: list[FileRecord]) -> None:
+    """Give each file a completed analysis OLDER than its hold, which is exactly ``reanalysis_hold_clause``."""
+    for f in files:
+        session.add(AnalysisResult(id=uuid.uuid4(), file_id=f.id, analysis_completed_at=_BASE_TIME - timedelta(days=30)))
+    await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_cue_linked_reanalysis_hold_is_staged_after_cue_first_passes_in_rest_band_order(session: AsyncSession) -> None:
+    """phaze-5y7fg: CUE-first is for first passes; a CUE-linked re-analysis takes its (created_at, id) place in the rest band."""
+    cue_first_pass = [_make_file(_BASE_TIME + timedelta(hours=9, seconds=i)) for i in range(2)]
+    reanalysis_cue = [_make_file(_BASE_TIME + timedelta(hours=3, seconds=i)) for i in range(2)]
+    plain_old = _make_file(_BASE_TIME + timedelta(hours=1))
+    plain_late = _make_file(_BASE_TIME + timedelta(hours=5))
+    await _seed(session, [*cue_first_pass, *reanalysis_cue, plain_old, plain_late], attempts=0)
+    for f in [*cue_first_pass, *reanalysis_cue]:
+        await _link(session, f, "cue")
+    await _mark_reanalysis(session, reanalysis_cue)
+
+    walked: dict[str, list[uuid.UUID]] = {}
+    for band in CLOUD_BANDS:
+        walked[band] = [f.id for f, _ in await get_cloud_staging_candidates(session, 50, band=band)]
+
+    assert walked["cue"] == [f.id for f in cue_first_pass], "only CUE-linked first passes are in the CUE band"
+    assert walked["rest"] == [plain_old.id, *(f.id for f in reanalysis_cue), plain_late.id], "re-analyses sit in (created_at, id) order"
+
+
+@pytest.mark.asyncio
+async def test_the_drain_stages_cue_first_passes_before_a_cue_linked_reanalysis(session: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    cloud = _CloudStub()
+    _patch_backends(monkeypatch, [cloud, _FullLocalBackend(id="local", rank=99, cap=1)])
+    await seed_active_agent(session, agent_id="nox", kind="fileserver")
+    reanalysis_cue = [_make_file(_BASE_TIME + timedelta(seconds=i)) for i in range(_FREE_CLOUD_SLOTS)]
+    first_pass_cue = [_make_file(_BASE_TIME + timedelta(hours=5, seconds=i)) for i in range(_FREE_CLOUD_SLOTS)]
+    await _seed(session, [*reanalysis_cue, *first_pass_cue], attempts=0)
+    for f in [*reanalysis_cue, *first_pass_cue]:
+        await _link(session, f, "cue")
+    await _mark_reanalysis(session, reanalysis_cue)
+
+    result = await stage_cloud_window(_make_ctx(DedupFakeTaskRouter()))
+
+    assert result["staged"] == _FREE_CLOUD_SLOTS
+    assert cloud.dispatched == [f.id for f in first_pass_cue], "the window fills with CUE first passes, not the older re-analyses"

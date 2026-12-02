@@ -49,8 +49,8 @@ force-local fold, exactly as ``reenqueue-incomplete-analyses`` applies it.
   (``queued``/``active`` in ``saq_jobs``) is skipped and counted (``in_cloud_pipeline`` /
   ``live_job``). A terminal (``succeeded``/``failed``) ``cloud_job`` row is not live.
 - At or above the threshold: held for the cloud drain as a new chain
-  (:func:`~phaze.services.reanalysis_backfill.hold_for_reanalysis`), which then offers it CUE band
-  first, then FIFO by ``files.created_at`` like every other held file.
+  (:func:`~phaze.services.reanalysis_backfill.hold_for_reanalysis`), which then offers it in the rest
+  band, FIFO by ``files.created_at`` -- never CUE-first, since it already has analysis windows (phaze-5y7fg).
 - Under the threshold, or with no duration: enqueued on the OWNING file server's analyze lane with
   ``reanalysis=True``, which queues it below every first-pass job of that lane
   (``tasks/_shared/stage_control.REANALYSIS_PRIORITY_OFFSET``).
