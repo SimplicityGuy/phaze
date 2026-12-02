@@ -23,6 +23,7 @@ from phaze.services.pipeline.common import _ACTIVE_CLOUD_STATUSES, _safe_count, 
 from phaze.services.stage_status import (
     awaiting_candidate_clause,
     failed_clause,
+    reanalysis_hold_clause,
 )
 
 
@@ -278,8 +279,10 @@ async def get_pushed_count(session: AsyncSession) -> int:
 CloudBand = Literal["cue", "rest"]
 """The two bands of the awaiting set the drain walks, in this order (phaze-tdton, phaze-2al7q.3).
 
-``cue`` -- CUE-linked media (:func:`~phaze.services.pipeline.common.cue_linked_media_clause`); ``rest`` -- every
-other awaiting file. Together they are exactly the awaiting set, and no file is in both."""
+``cue`` -- CUE-linked media (:func:`~phaze.services.pipeline.common.cue_linked_media_clause`) held for a FIRST
+analysis; ``rest`` -- every other awaiting file, which includes a CUE-linked RE-ANALYSIS hold
+(:func:`~phaze.services.stage_status.reanalysis_hold_clause`, phaze-5y7fg): CUE-first exists because a CUE's track
+offsets need analysis windows, and a re-analysis already has them. Together they are exactly the awaiting set, and no file is in both."""
 
 CLOUD_BANDS: tuple[CloudBand, ...] = ("cue", "rest")
 
@@ -351,7 +354,10 @@ async def get_cloud_staging_candidates(
     # order, which ``ix_files_created_at_id`` (migration 097) serves as an index scan that stops after ``limit``
     # rows, and each band has its own keyset cursor in the drain, so a file linked to a CUE after the walk left
     # the CUE band is seen on the next tick rather than after a lap of the whole queue.
-    linked = cue_linked_media_clause()
+    # phaze-5y7fg: the CUE band is CUE-linked FIRST passes only. A CUE-linked re-analysis already has windows, so it
+    # takes its (created_at, id) place in the rest band instead of running ahead of first passes that need them.
+    # The two predicates are exact complements, so the bands stay disjoint and together are the awaiting set.
+    linked = cue_linked_media_clause() & ~reanalysis_hold_clause()
     stmt = (
         select(FileRecord, CloudJob.updated_at)
         .join(CloudJob, CloudJob.file_id == FileRecord.id)
