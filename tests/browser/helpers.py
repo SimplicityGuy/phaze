@@ -68,16 +68,21 @@ _SELF_POLL_PATHS = ("/pipeline/stats", "/admin/agents/_table", "/pipeline/lanes/
 _SWAP_COUNTER = """paths => {
     if (!window.__phazeSwapCounterArmed) {
         window.__phazeSwapCounterArmed = true;
-        window.__phazeSwaps = 0;
+        window.__phazeIssued = 0;
+        window.__phazeSettled = 0;
         window.__phazeSelfPollPaths = paths;
+        document.body.addEventListener('htmx:beforeRequest', event => {
+            event.detail.xhr.__phazeSeq = ++window.__phazeIssued;
+        });
         document.body.addEventListener('htmx:afterSettle', event => {
             const path = (event.detail && event.detail.requestConfig && event.detail.requestConfig.path) || '';
+            const seq = (event.detail && event.detail.xhr && event.detail.xhr.__phazeSeq) || 0;
             if (!window.__phazeSelfPollPaths.some(prefix => path.startsWith(prefix))) {
-                window.__phazeSwaps++;
+                window.__phazeSettled = Math.max(window.__phazeSettled, seq);
             }
         });
     }
-    return window.__phazeSwaps;
+    return window.__phazeIssued;
 }"""
 
 
@@ -101,13 +106,16 @@ async def swap_settles(page: Any) -> AsyncGenerator[None]:
     of a settle-phase race in the TEST, not a product defect: driven at operator speed, or with any
     pause at all, the tabs work correctly every time. With this barrier the same file ran 8 for 8.
 
-    ``htmx:afterSettle`` is the event that says the phase is over, so counting it is the barrier the
-    mechanism actually provides. A retry around the click would have hidden the same race behind a
+    ``htmx:afterSettle`` is the event that says the phase is over, so it is the barrier the
+    mechanism actually provides. Only the settle of a request ISSUED after arming counts
+    (phaze-0ix2l): a row is visible at swap, a settle delay before ``afterSettle``, so a test that
+    waited on that row and then armed could be released by the PREVIOUS swap's settle and read the
+    page before its own request had answered. A retry around the click would have hidden the same race behind a
     green run.
     """
     before = await page.evaluate(_SWAP_COUNTER, list(_SELF_POLL_PATHS))
     yield
-    await page.wait_for_function("n => window.__phazeSwaps > n", arg=before)
+    await page.wait_for_function("n => window.__phazeSettled > n", arg=before)
 
 
 async def click_swap(page: Any, selector: str) -> None:
