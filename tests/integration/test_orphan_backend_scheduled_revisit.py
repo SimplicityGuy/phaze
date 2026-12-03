@@ -28,11 +28,15 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.integration
 
-# G0 containment bounds (phaze-47gba): every non-cleanup async transition settles within five
-# seconds, and the whole finally settlement block shares ONE ten-second aggregate budget rather
-# than a fresh ten seconds per resource. A bound that trips is a containment failure, never a
-# semantic verdict on the revisit itself.
+# G0 containment bounds (phaze-47gba, phaze-ih8uh). The five-second bound applies ONLY to the
+# behaviour under test: the boot reconcile and the scheduled tick that revisit the orphans. Connection
+# setup, seeding, observation reads and the live submit are setup, not the cleanup, so they get a
+# generous bound: a slow machine (asyncpg still connecting under load) must not fail the test, but a
+# real hang in setup still fails it instead of blocking forever. The finally settlement block shares
+# ONE ten-second aggregate budget rather than a fresh ten seconds per resource. A bound that trips is
+# a containment failure, never a semantic verdict on the revisit itself.
 _TRANSITION_SEC = 5
+_SETUP_SEC = 60
 _CLEANUP_SEC = 10
 
 
@@ -48,7 +52,8 @@ class _PreviousMinute(datetime):
 
 
 async def _snapshot(factory: async_sessionmaker[AsyncSession]) -> dict[uuid.UUID, tuple[str, int]]:
-    async with asyncio.timeout(_TRANSITION_SEC), factory() as session:
+    # Observation read, not the cleanup under test: setup-class bound.
+    async with asyncio.timeout(_SETUP_SEC), factory() as session:
         return {
             fid: (status, attempts)
             for fid, status, attempts in (await session.execute(select(CloudJob.file_id, CloudJob.status, CloudJob.attempts))).all()
@@ -99,7 +104,7 @@ async def test_scheduled_cleanup_recovers_only_eligible_orphans(
     dsn, _ = integration_dsns()
     queue = PostgresQueue.from_url(dsn, name=f"orphan-revisit-{uuid.uuid4().hex}")
     submit_queue = PostgresQueue.from_url(dsn, name=f"orphan-submit-{uuid.uuid4().hex}")
-    async with asyncio.timeout(_TRANSITION_SEC):
+    async with asyncio.timeout(_SETUP_SEC):
         await queue.connect()
         await submit_queue.connect()
     worker: Worker[Any] = Worker(
@@ -115,7 +120,7 @@ async def test_scheduled_cleanup_recovers_only_eligible_orphans(
     _PreviousMinute.tick = 0
     monkeypatch.setattr("saq.worker.datetime", _PreviousMinute)
     try:
-        async with asyncio.timeout(_TRANSITION_SEC), factory() as session:
+        async with asyncio.timeout(_SETUP_SEC), factory() as session:
             session.add(Agent(id="test-fileserver", name="test-fileserver", kind="fileserver", scan_roots=[]))
             await session.commit()
             target = await _seed_staging_cloud_job(
@@ -127,7 +132,7 @@ async def test_scheduled_cleanup_recovers_only_eligible_orphans(
             running = await _seed_staging_cloud_job(session, backend_id="retired-cloud", status=CloudJobStatus.RUNNING, age_sec=90_000)
         live_job = None
         if protected_by == "live-submit":
-            async with asyncio.timeout(_TRANSITION_SEC):
+            async with asyncio.timeout(_SETUP_SEC):
                 live_job = await submit_queue.enqueue("submit_cloud_job", file_id=str(target), key=f"submit_cloud_job:{target}", retries=0)
             assert live_job is not None
         before = await _snapshot(factory)
@@ -141,13 +146,13 @@ async def test_scheduled_cleanup_recovers_only_eligible_orphans(
         assert await _snapshot(factory) == before
         if live_job is not None:
             # Real delivery fails resolution of the retired backend BEFORE any remote call.
-            async with asyncio.timeout(_TRANSITION_SEC):
+            async with asyncio.timeout(_SETUP_SEC):
                 assert await submit_worker.process()
                 failed = await submit_queue.job(live_job.key)
             assert failed is not None and failed.status == Status.FAILED
             assert "no kueue backend resolves" in (failed.error or "")
         else:
-            async with asyncio.timeout(_TRANSITION_SEC), factory() as session:
+            async with asyncio.timeout(_SETUP_SEC), factory() as session:
                 await session.execute(text("UPDATE cloud_job SET updated_at = now() - interval '901 seconds' WHERE file_id = :fid"), {"fid": target})
                 await session.commit()
         if protected_by == "transient-broker":
@@ -168,7 +173,7 @@ async def test_scheduled_cleanup_recovers_only_eligible_orphans(
         assert await _snapshot(factory) == expected
         assert await _scheduled_tick(worker, queue) == {"requeued": 0, "surfaced": 2}
         assert await _snapshot(factory) == expected  # no second attempt consumed
-        async with asyncio.timeout(_TRANSITION_SEC), factory() as session:
+        async with asyncio.timeout(_SETUP_SEC), factory() as session:
             candidates = [row for band in CLOUD_BANDS for row in await get_cloud_staging_candidates(session, limit=10, band=band)]
             assert {file.id for file, _ in candidates} == {target}
         assert expected[young] == (CloudJobStatus.UPLOADED.value, 0)
