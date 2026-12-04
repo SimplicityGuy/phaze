@@ -212,6 +212,21 @@ async def test_analyze_files_view_sync_favors_the_latest_of_two_real_form_trigge
             await route.continue_()
 
     await page.route("**/pipeline/analyze-files*", hold_the_clear_filter_request)
+    # Keep a handle on Clear filter's own XHR: ``loadend`` fires whether it was aborted or answered,
+    # and after htmx's own onload has swapped, so it is the point where "could it overwrite?" is decided.
+    # Match that request only: the shell's /pipeline/stats poll can be issued first, and its loadend
+    # would release the wait before the held response landed. The promise exists from the start, so a
+    # listener that never matches times out below instead of passing.
+    await page.evaluate(
+        """() => {
+            window.__clearFilterDone = new Promise(resolve => document.body.addEventListener('htmx:beforeRequest', event => {
+                const config = event.detail.requestConfig;
+                if (config.path === '/pipeline/analyze-files' && config.parameters.status === undefined) {
+                    event.detail.xhr.addEventListener('loadend', resolve);
+                }
+            }));
+        }"""
+    )
     await page.click('button:has-text("Clear filter")')
     await asyncio.wait_for(held["event"].wait(), timeout=10)
 
@@ -227,11 +242,30 @@ async def test_analyze_files_view_sync_favors_the_latest_of_two_real_form_trigge
     # NOW release Clear filter's held response -- landing well after the filter change already
     # settled. Without coordination this is exactly what would revert the view.
     await held["route"].continue_()
-    await page.wait_for_timeout(1000)
+    await asyncio.wait_for(page.evaluate("() => window.__clearFilterDone"), timeout=15)
 
     assert await page.evaluate("document.getElementById('analyze-filter-status').value") == "failed", (
         "the earlier Clear filter request's delayed response overwrote the later filter change"
     )
+
+
+async def test_swap_settles_waits_for_its_own_request_not_a_still_settling_earlier_swap(page: Any, seed: Any) -> None:
+    """phaze-0ix2l: the barrier must not be released by the swap BEFORE the interaction.
+
+    The rows of the load-trigger fetch are visible at swap, one settle delay before its
+    ``htmx:afterSettle``. A barrier armed in that window and counting any settle returned before the
+    filter's own response had landed. Widening the settle delay forces the window every time.
+    """
+    target = await seed.file(filename="<set-01>.mp3")
+    await seed.analysis(target)
+    await page.add_init_script("document.addEventListener('DOMContentLoaded', () => { window.htmx.config.defaultSettleDelay = 1500; })")
+
+    await open_shell(page, "/s/analyze")
+    await page.wait_for_selector(f'#analyze-files-view tr[hx-get="/record/{target.id}"]')
+
+    async with swap_settles(page):
+        await page.select_option("#analyze-filter-status", "completed")
+    assert await page.locator('button:has-text("Clear filter")').count() == 1, "the barrier returned before the filtered view rendered"
 
 
 async def test_tracklist_rows_distinguish_matched_files_from_candidates_after_paging(page: Any, seed: Any) -> None:
