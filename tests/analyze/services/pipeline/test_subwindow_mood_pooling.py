@@ -37,6 +37,7 @@ from phaze.services.analysis_subwindows import (
     combine_variants,
     n_slices_for,
     patch_centres,
+    patch_matrix,
     pool_positive_class,
     positive_class_index,
     with_patches,
@@ -333,3 +334,76 @@ def test_the_positive_class_rule_has_one_definition() -> None:
     spelled = sorted(str(p.relative_to(root)) for p in root.rglob("*.py") if '"non_"' in p.read_text(encoding="utf-8"))
     assert spelled == ["services/analysis_derive.py"]
     assert analysis_subwindows.positive_class_index is analysis_derive.positive_class_index
+
+
+# --- a buffer shorter than one patch (phaze-9aife) ------------------------------------------------------
+#
+# MEASURED against the real graphs (phaze-9aife): TensorflowPredictMusiCNN returns an EMPTY LIST for a buffer under
+# 2.99 s and TensorflowPredictVGGish for one under 0.96 s. The coarse tier has no length floor, so a file's short
+# trailing coarse window hits it. np.atleast_2d turned that into a [1, 0] matrix and pool_positive_class raised
+# "IndexError: index 0 is out of bounds for axis 1 with size 0", dropping the window's whole grid. The real-graph
+# counterpart is test_a_trailing_window_shorter_than_one_patch_keeps_its_grid_on_real_graphs.
+
+_NO_PATCHES: list[Any] = [[], np.array([], dtype=np.float64), np.empty((1, 0), dtype=np.float32)]
+
+
+@pytest.mark.parametrize("output", _NO_PATCHES, ids=["essentia-empty-list", "empty-1d", "legacy-1x0"])
+def test_an_empty_classifier_output_is_a_matrix_with_no_patches(output: Any) -> None:
+    assert patch_matrix(output).shape == (0, 0)
+
+
+@pytest.mark.parametrize("output", _NO_PATCHES, ids=["essentia-empty-list", "empty-1d", "legacy-1x0"])
+@pytest.mark.parametrize("labels", [["happy", "non_happy"], ["non_relaxed", "relaxed"]])
+def test_an_empty_classifier_output_pools_to_no_patch_in_any_slice(output: Any, labels: list[str]) -> None:
+    # The positive-class lookup itself is still correct for these labels; it is just never applied to a matrix with no columns.
+    assert positive_class_index(labels) == labels.index(next(label for label in labels if not label.startswith("non_")))
+    sums, counts = pool_positive_class(output, labels, "musicnn", n_slices=1)
+    assert (sums, counts) == ([0.0], [0])
+
+
+def test_a_window_where_every_model_measured_nothing_has_gap_slices_not_a_dropped_grid() -> None:
+    pooled = {name: [pool_positive_class([], ["p", "q"], "musicnn", 1)] for name in MOOD_ORDER}
+    assert combine_variants(pooled, 1) == (None,)
+
+
+def test_a_variant_with_no_patch_leaves_the_slice_to_the_variants_that_measured_it() -> None:
+    # 2 s window: musicnn (2.99 s patch) yields nothing, vggish (0.96 s patch) yields two patches. The slice is the
+    # vggish value -- the same variant set derive_mood averages, since the musicnn prediction list is empty.
+    vggish = np.array([[0.8, 0.2], [0.6, 0.4]], dtype=np.float32)
+    pooled = {name: [pool_positive_class([], ["p", "q"], "musicnn", 1), pool_positive_class(vggish, ["p", "q"], "vggish", 1)] for name in MOOD_ORDER}
+    (vector,) = combine_variants(pooled, 1)
+    assert vector == tuple(pytest.approx(0.7) for _ in MOOD_ORDER)
+
+
+def test_predict_single_on_an_empty_output_returns_the_empty_mean_it_always_did() -> None:
+    model = ModelConfig(name="mood_happy", variant="musicnn_msd", filename="m", classifier_type="musicnn")
+    with patch.object(analysis_mod, "_get_classifier", return_value=_FakeClassifier([])):
+        result = analysis_mod._predict_single(np.zeros(16, dtype=np.float32), model, "/m")
+    legacy = np.mean(np.atleast_2d([]), axis=0)  # the pre-change expression, verbatim
+    assert result.dtype == legacy.dtype
+    assert result.tobytes() == legacy.tobytes() == b""
+    assert result.patches.shape == (0, 0)
+
+
+def test_a_window_with_no_patches_keeps_its_grid_through_the_sweep() -> None:
+    def short_predict(_audio: Any, model: ModelConfig, _models_dir: str) -> Any:
+        if model.classifier_type in PATCH_GEOMETRY:
+            matrix = patch_matrix([])
+            return with_patches(np.empty(0), matrix)
+        return _stub_predict(_audio, model, _models_dir)
+
+    audio = np.full(16000, 0.1, dtype=np.float32)
+    pooled: dict[int, dict[str, list[tuple[list[float], list[int]]]]] = {}
+    with (
+        patch.object(analysis_mod, "_predict_single", short_predict),
+        patch.object(analysis_mod, "_get_labels", _stub_labels),
+        patch.object(analysis_mod, "_release_classifier_timed"),
+        patch.object(analysis_mod, "record_grid_drop") as dropped,
+    ):
+        features, failed = analysis_mod._run_model_sets_over_windows([(0, audio)], "/m", lambda _i: None, slices_by_window={0: 1}, pooled_out=pooled)
+    dropped.assert_not_called()
+    assert failed == set()
+    assert set(pooled[0]) == set(MOOD_ORDER)
+    assert all(counts == [0] for per_variant in pooled[0].values() for _sums, counts in per_variant)
+    assert features[0]["mood_happy"] == {"musicnn_msd": []}
+    assert combine_variants(pooled[0], 1) == (None,)

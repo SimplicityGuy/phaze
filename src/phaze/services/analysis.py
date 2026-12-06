@@ -85,7 +85,7 @@ from phaze.services.analysis_probe import (
     _probe_duration_sec,
 )
 from phaze.services.analysis_sizing import apply_thread_env
-from phaze.services.analysis_subwindows import PATCH_GEOMETRY, combine_variants, n_slices_for, pool_positive_class, with_patches
+from phaze.services.analysis_subwindows import PATCH_GEOMETRY, combine_variants, n_slices_for, patch_matrix, pool_positive_class, with_patches
 from phaze.services.analysis_windows import (
     CoarseWindow,
     FineWindow,
@@ -391,10 +391,13 @@ def _predict_single(audio_16k: Any, model: ModelConfig, models_dir: str) -> Any:
     # whose longest file has 241 coarse windows.
     with otel.timed_metric("phaze.analysis.model.inference.duration", **_model_labels(model)):
         activations = classifier(audio_16k)
-    matrix = np.atleast_2d(activations)
+    matrix = patch_matrix(activations)
     # The mean is computed from the SAME matrix as ever, so it is byte-identical; the matrix rides
     # along on it (phaze-x3gak) for the sub-window pooling in _run_model_sets_over_windows.
-    return with_patches(np.mean(matrix, axis=0), matrix)
+    # No patches (a buffer shorter than one patch, phaze-9aife) has no mean: the empty vector it has always
+    # produced, so the variant's prediction list stays empty and derive_mood skips it.
+    mean = np.mean(matrix, axis=0) if len(matrix) else np.empty(0)
+    return with_patches(mean, matrix)
 
 
 def _release_classifier(model_key: str) -> None:
