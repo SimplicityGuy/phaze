@@ -304,12 +304,9 @@ def test_a_window_the_pre_rolled_decode_skips_is_reported_with_its_own_span(
         windows, total = analysis_mod._analyze_fine_windows("unused.wav", 90.0, 30, 15)
     assert (windows, total) == ([], 3)
     assert seen[1] == (1, 30.0 - BEAT_PREROLL_SEC, 60.0)  # the decode really is pre-rolled
-    messages = [r.getMessage() for r in caplog.records if "failed; skipping" in r.getMessage()]
-    assert messages == [
-        "fine window 0 [0.0, 30.0) failed; skipping",
-        "fine window 1 [30.0, 60.0) failed; skipping",
-        "fine window 2 [60.0, 90.0) failed; skipping",
-    ]
+    # phaze-9aife: windows with no decoded audio are reported in one line, with the reason, on their OWN spans.
+    messages = [r.getMessage() for r in caplog.records if "skipping" in r.getMessage()]
+    assert messages == ["the decode produced no audio for 3 window(s) of unused.wav; skipping them: fine windows 0-2 [0.0, 90.0)"]
 
 
 # phaze-7hcgn.4 finding 2 (dispatcher decision, option A): bpm stays byte-identical, so a window that wants ticks still

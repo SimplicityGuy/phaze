@@ -20,6 +20,7 @@ one import site for dependents and tests -- see the note on the import block.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import gc
@@ -44,6 +45,7 @@ import numpy as np
 # what the 20+ tests patching `_probe_duration_sec` rely on. Import from here, not from the
 # split files. None of the four imports essentia, and none carries D-07/D-08/D-09 logic.
 from phaze.services import analysis_decoder
+from phaze.services.analysis_decoder import NoAudioRuns, live_exception_reason
 from phaze.services.analysis_derive import (
     _positive_class_prediction,  # re-export only; see the note above  # noqa: F401
     derive_danceability,
@@ -1286,6 +1288,7 @@ def _analyze_fine_windows(
     signals: AnalysisSignals = NO_SIGNALS,
     coarse_total: int = 0,
     beats: bool = True,
+    no_audio: NoAudioRuns | None = None,
 ) -> tuple[list[FineWindow], int]:
     """FINE pass: BPM + key for EVERY ``win_sec`` window, in bounded 44.1 kHz chunks.
 
@@ -1348,8 +1351,18 @@ def _analyze_fine_windows(
     total = len(natural)
     signals.progress(0, total, 0, coarse_total)  # START: fine_analyzed=0, fine_total=natural, coarse not yet begun
 
+    # The windows the decode delivered no audio for (phaze-9aife): reported by ``analyze_file`` once per file when it
+    # passes its own collector, or by this tier when it ends.
+    owned = no_audio is None
+    runs = NoAudioRuns(file_path, log) if no_audio is None else no_audio
+
     def _skip(idx: int, start: float, end: float, exc_info: bool = True) -> None:
-        log.warning("fine window %d [%.1f, %.1f) failed; skipping", idx, start, end, exc_info=exc_info)
+        # exc_info True: reported in-handler, so the line carries the live exception's reason (phaze-9aife). False: the
+        # decode delivered no audio for the window -- held in ``runs`` and reported once (see above).
+        if exc_info:
+            log.warning("fine window %d [%.1f, %.1f) failed (%s); skipping", idx, start, end, live_exception_reason(), exc_info=True)
+        else:
+            runs.add("fine", idx, start, end)
         # Counted HERE rather than at the call sites because this one function is what
         # both failure paths -- a window the decode produced no audio for, and a
         # measurement that raised -- already funnel through.
@@ -1360,11 +1373,15 @@ def _analyze_fine_windows(
     preroll_sec = BEAT_PREROLL_SEC if beats else 0.0
     fine_windows: list[FineWindow] = []
     chunks = _chunked(natural, _FINE_CHUNK_WINDOWS)
-    with otel.timed(
-        "phaze.analysis.tier.duration",
-        "analysis.tier",
-        attributes={"phaze.analysis.tier": "fine", "phaze.analysis.window_total": total, "phaze.analysis.chunk_total": len(chunks)},
-        tier="fine",
+    # ``runs`` first, so a tier that owns it reports when the tier ends -- after the last chunk, or on a raise.
+    with (
+        runs if owned else contextlib.nullcontext(),
+        otel.timed(
+            "phaze.analysis.tier.duration",
+            "analysis.tier",
+            attributes={"phaze.analysis.tier": "fine", "phaze.analysis.window_total": total, "phaze.analysis.chunk_total": len(chunks)},
+            tier="fine",
+        ),
     ):
         for position, chunk in enumerate(chunks):
             with otel.span(
@@ -1493,6 +1510,7 @@ def _analyze_coarse_windows(
     fine_analyzed: int = 0,
     fine_total: int = 0,
     include_embeddings: bool = False,
+    no_audio: NoAudioRuns | None = None,
 ) -> tuple[list[CoarseWindow], int]:
     """COARSE pass: mood/style/danceability for EVERY ``win_sec`` window (no length floor).
 
@@ -1537,8 +1555,18 @@ def _analyze_coarse_windows(
     natural = _iter_windows(total_sec, win_sec, 0, drop_short_trailing=False)
     total = len(natural)
 
+    # The windows the decode delivered no audio for (phaze-9aife): reported by ``analyze_file`` once per file when it
+    # passes its own collector, or by this tier when it ends.
+    owned = no_audio is None
+    runs = NoAudioRuns(file_path, log) if no_audio is None else no_audio
+
     def _skip(idx: int, start: float, end: float, exc_info: bool = True) -> None:
-        log.warning("coarse window %d [%.1f, %.1f) failed; skipping", idx, start, end, exc_info=exc_info)
+        # As in the fine tier (phaze-9aife): a raise is reported in-handler with its reason; no decoded audio is held
+        # in ``runs`` and reported once.
+        if exc_info:
+            log.warning("coarse window %d [%.1f, %.1f) failed (%s); skipping", idx, start, end, live_exception_reason(), exc_info=True)
+        else:
+            runs.add("coarse", idx, start, end)
         # As in the fine tier: the one funnel every coarse failure path already reaches --
         # a decode that produced no audio, a model that killed the window, a derivation
         # that raised. The window index is a log field, never a metric label.
@@ -1566,11 +1594,14 @@ def _analyze_coarse_windows(
     # point of the exercise is to see how the tier SPLITS -- an aggregate would restore the
     # blind spot at a finer granularity.
     signals.progress(fine_analyzed, fine_total, 0, total)  # START: coarse not yet begun
-    with otel.timed(
-        "phaze.analysis.tier.duration",
-        "analysis.tier",
-        attributes={"phaze.analysis.tier": "coarse", "phaze.analysis.window_total": total, "phaze.analysis.chunk_total": len(chunks)},
-        tier="coarse",
+    with (
+        runs if owned else contextlib.nullcontext(),
+        otel.timed(
+            "phaze.analysis.tier.duration",
+            "analysis.tier",
+            attributes={"phaze.analysis.tier": "coarse", "phaze.analysis.window_total": total, "phaze.analysis.chunk_total": len(chunks)},
+            tier="coarse",
+        ),
     ):
         for position, chunk in enumerate(chunks):
             with otel.span(
@@ -1822,19 +1853,31 @@ def _analyze_file_traced(
         # tier's very first progress call already carries the coarse denominator instead of
         # reporting it only once the coarse tier begins.
         coarse_total_natural = len(_iter_windows(total_sec, coarse_window_sec, 0, drop_short_trailing=False))
-        fine_windows, fine_total = _analyze_fine_windows(
-            file_path, total_sec, fine_window_sec, fine_min_sec, signals=signals, coarse_total=coarse_total_natural, beats=include_grids
-        )
-        coarse_windows, coarse_total = _analyze_coarse_windows(
-            file_path,
-            total_sec,
-            coarse_window_sec,
-            models_dir,
-            signals=signals,
-            fine_analyzed=len(fine_windows),
-            fine_total=fine_total,
-            include_embeddings=include_embeddings,
-        )
+        # phaze-9aife: ONE report for every window of the file the decode delivered no audio for, both tiers together,
+        # logged when this block exits -- so before AnalysisDecodeError when nothing decoded at all. The production case
+        # is an mp3 whose stream turns undecodable minutes in while ffprobe estimates the full length from the size.
+        with NoAudioRuns(file_path, log) as no_audio:
+            fine_windows, fine_total = _analyze_fine_windows(
+                file_path,
+                total_sec,
+                fine_window_sec,
+                fine_min_sec,
+                signals=signals,
+                coarse_total=coarse_total_natural,
+                beats=include_grids,
+                no_audio=no_audio,
+            )
+            coarse_windows, coarse_total = _analyze_coarse_windows(
+                file_path,
+                total_sec,
+                coarse_window_sec,
+                models_dir,
+                signals=signals,
+                fine_analyzed=len(fine_windows),
+                fine_total=fine_total,
+                include_embeddings=include_embeddings,
+                no_audio=no_audio,
+            )
         result = _assemble_analysis_result(
             file_path, fine_windows, fine_total, coarse_windows, coarse_total, include_grids=include_grids, include_embeddings=include_embeddings
         )
