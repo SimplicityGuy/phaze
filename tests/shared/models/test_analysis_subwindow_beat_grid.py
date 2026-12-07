@@ -22,6 +22,7 @@ _ANALYSIS_COLUMNS_BEFORE = {
     "id", "file_id", "bpm", "musical_key", "mood", "style", "dominant_style", "features", "fine_windows_analyzed",
     "fine_windows_total", "coarse_windows_analyzed", "coarse_windows_total", "coarse_work_percent", "coarse_work_done",
     "coarse_work_total", "analysis_completed_at", "failed_at", "error_message", "created_at", "updated_at",
+    "decodable_duration_sec",  # phaze-sx6xf, migration 101
 }  # fmt: skip
 _WINDOW_COLUMNS_BEFORE = {
     "id", "file_id", "tier", "window_index", "start_sec", "end_sec", "bpm", "musical_key", "mood", "style", "danceability",
