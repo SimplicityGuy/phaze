@@ -53,10 +53,10 @@ _SECONDS = 90
 _COARSE = 60
 
 
-def _write_wav(path: Path) -> None:
+def _write_wav(path: Path, seconds: float = _SECONDS) -> None:
     period = round(_RATE * 60.0 / 124)
     frames = bytearray()
-    for index in range(_SECONDS * _RATE):
+    for index in range(round(seconds * _RATE)):
         elapsed = index / _RATE
         value = 0.25 * math.sin(2.0 * math.pi * 196.0 * elapsed) + 0.1 * math.sin(2.0 * math.pi * 392.0 * elapsed)
         phase = index % period
@@ -190,3 +190,38 @@ async def test_sub_windows_and_beat_grid_survive_the_real_child_process_boundary
     in_process = _run(audio)
     assert crossed["subwindows"] == in_process["subwindows"]
     assert crossed["beat_grid"] == in_process["beat_grid"]
+
+
+@pytest.fixture(scope="module")
+def audio_with_a_short_tail(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """61.5 s: one full 60 s coarse window and a 1.5 s trailing one -- shorter than one musicnn patch (2.99 s)."""
+    path = tmp_path_factory.mktemp("subwindow_real_short_tail") / "tone_click_short_tail.wav"
+    _write_wav(path, seconds=61.5)
+    return path
+
+
+@requires_real_models
+@pytest.mark.integration
+def test_a_trailing_window_shorter_than_one_patch_keeps_its_grid_on_real_graphs(
+    audio_with_a_short_tail: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """phaze-9aife: the real graphs return an EMPTY output for the 1.5 s tail, which used to raise
+    ``IndexError: index 0 is out of bounds for axis 1 with size 0`` in the pooling and drop the window's grid.
+
+    The correct grid: the full window pooled exactly as before (it still reproduces the coarse mood), and the
+    tail one slice that NO model measured -- ``None``, the ADR's gap, never a dropped grid and never a vector.
+    """
+    with caplog.at_level("WARNING"):
+        result = _run(audio_with_a_short_tail)
+    assert "grid dropped" not in caplog.text
+    coarse = {w["window_index"]: w for w in result["windows"] if w["tier"] == "coarse"}
+    assert sorted(coarse) == [0, 1]
+    assert coarse[1]["end_sec"] - coarse[1]["start_sec"] == pytest.approx(1.5)
+    assert all(predictions == [] for name in MOOD_ORDER for predictions in coarse[1]["features"][name].values())
+
+    tail = [r for r in result["subwindows"] if r["window_index"] == 1]
+    assert [(r["sub_index"], r["start_sec"], r["end_sec"], r["mood_scores"]) for r in tail] == [(0, 60.0, pytest.approx(61.5), None)]
+    full = [r for r in result["subwindows"] if r["window_index"] == 0]
+    assert len(full) == 4
+    assert all(r["mood_scores"] is not None for r in full)
+    assert _worst_recovery_error({**result, "windows": [coarse[0]], "subwindows": full}) < _TOL

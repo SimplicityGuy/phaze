@@ -64,6 +64,26 @@ def with_patches(mean: Any, patches: Any) -> PatchMean:
     return out
 
 
+def patch_matrix(activations: Any) -> np.ndarray:
+    """A classifier's output as a ``[patches, classes]`` matrix, whatever shape essentia returned it in.
+
+    essentia squeezes the patch axis in both directions on a short buffer, so ``np.atleast_2d`` alone is not enough:
+
+    - ONE patch comes back as a bare ``[classes]`` vector (phaze-ouz0y); ``atleast_2d`` makes it ``[1, classes]``.
+    - ZERO patches -- a buffer shorter than one patch (2.99 s musicnn, 0.96 s VGGish; measured against the real
+      graphs, phaze-9aife) -- come back as an EMPTY list. ``atleast_2d`` would make that ``[1, 0]``: one patch with no
+      classes, which is false, and indexing its positive class is the IndexError phaze-9aife saw in production on a
+      file's short trailing coarse window. It is ``[0, 0]`` here: no patches, so nothing to pool.
+
+    ``np.asanyarray``, never ``np.asarray``: like ``np.atleast_2d`` it keeps an ndarray subclass, and the fused genre
+    classifier's :class:`~phaze.services.analysis_embeddings.EffnetActivations` carries the window's embedding on it.
+    """
+    array: np.ndarray = np.asanyarray(activations)
+    if array.size == 0:
+        return array.reshape(0, 0)
+    return np.atleast_2d(array)
+
+
 def patch_centres(n_patches: int, classifier_type: str) -> list[float]:
     """Centre of each patch, in seconds from the start of the buffer it was computed on."""
     length, hop = PATCH_GEOMETRY[classifier_type]
@@ -80,11 +100,17 @@ def pool_positive_class(
     """``(sums, counts)`` of the positive-class patch values, per sub-window slice.
 
     A patch goes to ``floor(centre / sub_sec)``, clipped to the last slice so a centre on the buffer's
-    final sample cannot index past it. ``np.atleast_2d`` normalizes the single-patch case exactly as
+    final sample cannot index past it. :func:`patch_matrix` normalizes the output exactly as
     ``_predict_single`` does.
+
+    A model that produced no patch (a buffer shorter than one patch) contributes to no slice: every count is
+    0, so :func:`combine_variants` takes the slice from the variants that did measure it, or leaves it ``None``
+    -- the same rule as a slice holding no patch centre, and the same answer as the coarse mean, whose
+    prediction list for that variant is empty and is skipped by ``derive_mood``.
     """
-    matrix = np.atleast_2d(np.asarray(patches))
-    column = matrix[:, positive_class_index(labels)].astype(np.float64)
+    matrix = patch_matrix(patches)
+    # The positive class is looked up only when there is a patch row to take it from: an empty matrix has no columns.
+    column = matrix[:, positive_class_index(labels)].astype(np.float64) if len(matrix) else np.empty(0)
     sums = [0.0] * n_slices
     counts = [0] * n_slices
     for centre, value in zip(patch_centres(len(column), classifier_type), column, strict=True):

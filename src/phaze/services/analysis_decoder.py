@@ -66,13 +66,15 @@ from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass, field
 import platform
+import sys
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     import logging
+    from types import TracebackType
 
 
 Window = tuple[int, float, float]
@@ -582,3 +584,86 @@ def _decode_windows(
         _report_missing_windows(decoded, target.windows, signals.on_skip)
     runtime.release_decode_network()
     return decoded
+
+
+# --- why a window was skipped (phaze-9aife) ----------------------------------------------------------------------
+#
+# Why an analysis window was skipped, said on the line that reports it (phaze-9aife).
+#
+# The fine and coarse tiers used to log ``"<tier> window N [a, b) failed; skipping"`` and nothing else. A failure with a live
+# exception rendered a traceback BELOW that line, but a window the decode simply delivered no audio for had none at all,
+# so a file whose decoder produced nothing logged one bare line per window -- 365 in 7 bursts in a day of production logs,
+# with no way to tell decode from silence from a crash.
+#
+# Two kinds of skip, two treatments:
+#
+# - **A raise** (a per-window decode, a model sweep, a measurement, a derivation): one line per window, now carrying the
+#   exception's type and message, plus the traceback as before. :func:`live_exception_reason` reads the exception while
+#   the reporter is still inside its ``except`` block -- every such reporter is called in-handler -- and keeps only a
+#   string, so no traceback (and no ``_predict_single`` frame pinning a classifier, D-09) outlives the report.
+# - **No decoded audio** (the decode ran and delivered no samples for the window): no exception exists, so nothing is
+#   lost by holding the report. :class:`NoAudioRuns` collects these across both tiers and logs them as ONE line per
+#   file, as runs of consecutive windows. Measured on the production examples (read-only probe, phaze-9aife): mp3s whose
+#   stream turns undecodable 1-5 minutes in -- ffmpeg stops at the same point, so the tail is unusable, not misread --
+#   while ffprobe estimates the full length from the file size. A file that decodes to nothing at all still ends in
+#   ``AnalysisDecodeError`` (phaze-zibn) after that one line.
+
+NO_DECODED_AUDIO = "the decode produced no audio"
+
+
+def live_exception_reason() -> str:
+    """``"<ExceptionType>: <message>"`` for the exception being handled. Call it from inside the ``except`` block."""
+    exc = sys.exception()
+    if exc is None:
+        return "no exception was active when the skip was reported"
+    return f"{type(exc).__name__}: {exc}"
+
+
+class NoAudioRuns:
+    """The windows the decode produced no audio for, across one file's tiers, logged as ONE line when it closes.
+
+    ``analyze_file`` opens one per file and hands it to both tiers, so a file whose audio stops part-way -- the
+    production bursts (phaze-9aife): mp3s whose stream turns undecodable minutes in while ffprobe still estimates the
+    full length from the file size -- is reported once, with the runs of windows that had no audio, instead of once per
+    window. A tier called on its own opens its own and reports when the tier ends.
+    """
+
+    def __init__(self, subject: str, logger: logging.Logger) -> None:
+        self.subject = subject
+        self.logger = logger
+        self.spans: list[tuple[str, int, float, float]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        # On a raise too: the windows collected so far were skipped, and saying so is still true.
+        self.flush()
+
+    def add(self, tier: str, idx: int, start: float, end: float) -> None:
+        self.spans.append((tier, idx, start, end))
+
+    def flush(self) -> None:
+        """Log the collected windows as one line of per-tier runs of consecutive indices, then forget them."""
+        if not self.spans:
+            return
+        tiers = list(dict.fromkeys(tier for tier, *_ in self.spans))  # first-seen order: fine, then coarse
+        described = []
+        for tier in tiers:
+            for run in _runs(sorted((idx, start, end) for t, idx, start, end in self.spans if t == tier)):
+                first, start, _ = run[0]
+                last, _, end = run[-1]
+                which = f"window {first}" if len(run) == 1 else f"windows {first}-{last}"
+                described.append(f"{tier} {which} [{start:.1f}, {end:.1f})")
+        self.logger.warning("%s for %d window(s) of %s; skipping them: %s", NO_DECODED_AUDIO, len(self.spans), self.subject, "; ".join(described))
+        self.spans.clear()
+
+
+def _runs(spans: list[tuple[int, float, float]]) -> list[list[tuple[int, float, float]]]:
+    runs: list[list[tuple[int, float, float]]] = []
+    for span in spans:
+        if runs and span[0] == runs[-1][-1][0] + 1:
+            runs[-1].append(span)
+        else:
+            runs.append([span])
+    return runs
