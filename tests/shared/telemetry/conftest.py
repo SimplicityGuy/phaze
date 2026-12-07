@@ -83,7 +83,8 @@ EXPORTER_THREAD_PREFIXES = ("OtelBatch", "OtelPeriodicExportingMetricReader", "p
 #: How long a test's teardown waits for the exporter threads it started to exit. A ceiling on
 #: threads whose own work is already deadlined, not a performance claim. Against a black hole an
 #: abandoned ``BatchSpanProcessor`` keeps draining its queue one batch at a time, each export
-#: deadlined at phaze's ``OTEL_EXPORTER_OTLP_TIMEOUT`` = 5 s, until ``TracerProvider.shutdown``'s
+#: deadlined at phaze's base ``OTEL_EXPORTER_OTLP_TIMEOUT`` = 5 s (the analysis role's 300 s is pinned
+#: back to 5 s by the in-process black-hole tests, phaze-epatb), until ``TracerProvider.shutdown``'s
 #: 30 s join gives up and stops it: at most ~35 s. Measured 2026-10-12 after the black-hole
 #: analysis test, at load average 23 on 10 cores: 24.3 s.
 EXPORTER_THREAD_EXIT_SEC = 60.0

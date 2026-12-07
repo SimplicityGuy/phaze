@@ -60,6 +60,28 @@ _DEFAULTS: dict[str, str] = {
     "OTEL_METRIC_EXPORT_TIMEOUT": "5000",  # milliseconds
 }
 
+# Per-role overrides of ``_DEFAULTS``, applied on top of them, and still ``setdefault``: an operator
+# who has set a knob keeps it, for every role.
+#
+# **The analysis child gets a 300 s per-export deadline, and the reason is the GIL (phaze-epatb).**
+# essentia's C++ algorithms hold the GIL for the whole call -- measured: a 15 s
+# ``RhythmExtractor2013`` call froze a 5 ms ticker thread for 14.9 s, and a real ``analyze_file`` over
+# a 20-minute file spent 260 of its 292 s inside holds longer than 1 s, the longest 24.6 s. The SDK's
+# export thread therefore runs in slivers, and its deadline is WALL time: a body still being sent when
+# essentia takes the GIL ran the 5 s deadline out while frozen, and the SDK dropped it as
+# ``Failed to export ... batch due to timeout, max retries or shutdown.`` -- ~100 a day on the host
+# lane, against a collector that was up. No other role runs essentia, so no other role saw it.
+#
+# The longer deadline bounds only that background export thread. It is NOT a bound on the analysis
+# (nothing is) and it does not lengthen exit: ``shutdown_telemetry`` enforces its own budget with a
+# joined daemon thread, whatever an export's deadline is. A dead collector costs the child a stuck
+# export THREAD for up to 300 s, during which further batches queue (bounded) or drop -- never the work.
+# **Operator decision 2026-12-06** (option "B: 300 s child timeout (Recommended)"); the question and
+# answer are recorded as a comment on bead phaze-epatb.
+_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
+    "analysis": {"OTEL_EXPORTER_OTLP_TIMEOUT": "300"},  # SECONDS, like the base default
+}
+
 # How long ``shutdown_telemetry`` may spend flushing before it gives up and lets
 # the process exit anyway. This is the number phaze-m1drf.2 §2 quantifies the
 # loss against: whatever has not left the queue when this expires is lost.
@@ -104,13 +126,19 @@ def endpoint_configured(environ: dict[str, str] | None = None) -> bool:
     return any(env.get(name, "").strip() for name in (ENDPOINT_ENV, TRACES_ENDPOINT_ENV, METRICS_ENDPOINT_ENV))
 
 
-def apply_export_defaults(environ: dict[str, str] | None = None) -> None:
+def export_defaults(role: str | None = None) -> dict[str, str]:
+    """phaze's export defaults for ``role``: the base set with that role's overrides on top."""
+    return {**_DEFAULTS, **_ROLE_DEFAULTS.get(role or "", {})}
+
+
+def apply_export_defaults(environ: dict[str, str] | None = None, *, role: str | None = None) -> None:
     """Install phaze's bounded export defaults for any knob the operator left unset.
 
-    ``setdefault``, never assignment: an operator who has tuned a value keeps it.
+    ``setdefault``, never assignment: an operator who has tuned a value keeps it. ``role`` selects
+    that role's overrides (``_ROLE_DEFAULTS``); ``None`` applies the base set alone.
     """
     env = os.environ if environ is None else environ
-    for name, value in _DEFAULTS.items():
+    for name, value in export_defaults(role).items():
         if not env.get(name, "").strip():
             env[name] = value
 

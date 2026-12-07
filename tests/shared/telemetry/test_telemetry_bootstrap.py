@@ -110,6 +110,12 @@ def test_shutdown_against_a_black_hole_returns_inside_its_budget(monkeypatch: py
     latency -- what is being refuted is 'it blocks for the SDK's 30 s default', not a
     millisecond-level claim.
     """
+    # phaze-epatb: the analysis role's shipped deadline is 300 s, which here would bound only how long the
+    # ABANDONED exporter thread keeps connecting to the black hole -- past `no_exporter_thread_survives`'s
+    # 60 s on a Linux SYN-retry schedule. What this test asserts does not depend on that deadline, so it is
+    # pinned to the base 5 s; the shipped 300 s against a black hole is exercised in a real child, where
+    # the thread dies with the process: test_child_export_survives_gil_holds.py.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "5")
     monkeypatch.setenv(_env.ENDPOINT_ENV, BLACK_HOLE)
     assert bootstrap.configure_telemetry("analysis") is True
 
