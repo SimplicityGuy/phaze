@@ -114,6 +114,8 @@ _ANALYSIS_COLUMN_FIELDS: frozenset[str] = frozenset(
         "fine_windows_total",
         "coarse_windows_analyzed",
         "coarse_windows_total",
+        # phaze-sx6xf, migration 101: the decodable length of a file whose audio ends before its probed duration.
+        "decodable_duration_sec",
     }
 )
 
@@ -453,6 +455,13 @@ async def put_analysis(
         dominant = _dominant_from_windows(body.windows)
         if dominant is not None:
             dumped["dominant_style"] = dominant
+
+    # phaze-sx6xf: the decodable length describes the run that produced the windows, like the grids. A windows-replacing
+    # PUT that does not carry it decoded to the end (or came from an agent that predates the field and so never measured
+    # it), so a value a previous run stored is cleared rather than left beside counts it no longer describes. Only on a
+    # non-empty body, so a windows-only PUT stays exactly the non-completing write it was.
+    if dumped and body.windows is not None:
+        dumped.setdefault("decodable_duration_sec", None)
 
     _fold_wire_fields(dumped)
 

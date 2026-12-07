@@ -41,6 +41,7 @@ from phaze.schemas.agent_analysis import (
     AnalysisWindowPayload,
     AnalysisWritePayload,
     StyleScore,
+    decodable_duration_payload_fields,
     embedding_payload_fields,
     grid_payload_fields,
 )
@@ -619,6 +620,7 @@ def _build_analysis_write_payload(analysis: object) -> AnalysisWritePayload:
         windows=windows,
         **grid_payload_fields(result),
         **embedding_payload_fields(result),
+        **decodable_duration_payload_fields(result),
     )
 
 

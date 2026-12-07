@@ -395,6 +395,7 @@ def test_baseline_is_the_only_migration() -> None:
         "098_subwindow_mood_and_beat_grid.py",
         "099_analysis_embedding.py",
         "100_provider_observations_cue_index.py",
+        "101_analysis_decodable_duration.py",
     ], f"unexpected chain files resurrected: {chain_files}"
 
 
@@ -423,10 +424,10 @@ def test_baseline_seed_inserts_render_bound_params_in_offline_sql_mode() -> None
 
 @pytest.mark.asyncio
 async def test_alembic_version_is_head(migrated_engine: AsyncEngine) -> None:
-    """A bare ``upgrade head`` lands at the current head (099: per-window embeddings)."""
+    """A bare ``upgrade head`` lands at the current head (101: the decodable duration)."""
     async with migrated_engine.connect() as conn:
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert version == "100"
+    assert version == "101"
 
 
 @pytest.mark.asyncio
@@ -860,7 +861,7 @@ async def test_upgrade_downgrade_roundtrip() -> None:
         await asyncio.to_thread(upgrade_to, cfg, "head")
         async with engine.connect() as conn:
             version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert version == "100"
+        assert version == "101"
     finally:
         if engine is not None:
             await engine.dispose()

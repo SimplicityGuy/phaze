@@ -250,10 +250,10 @@ just show-db-history         # Show migration history (alembic history)
 `src/phaze/models/__init__.py` so Alembic can discover them. New migrations now build on top
 of the `039` baseline rather than the retired `001`-`039` chain.
 
-### Post-baseline chain (040-100)
+### Post-baseline chain (040-101)
 
-`alembic/versions/` holds **62** files: the `039` baseline plus a linear chain to the current
-head, **`100`**.
+`alembic/versions/` holds **63** files: the `039` baseline plus a linear chain to the current
+head, **`101`**.
 
 | Rev | Change |
 |-----|--------|
@@ -317,7 +317,8 @@ head, **`100`**.
 | `097` | Add `ix_files_created_at_id` on `files (created_at, id)`, built `CONCURRENTLY`: the cloud staging walk's FIFO keyset order, so a page is an index scan that stops after its `LIMIT` instead of a sort of every awaiting row |
 | `098` | Create `analysis_subwindow` (mood per 15 s sub-window of each coarse window) and `analysis_beat_grid` (one stitched float32 beat grid per file); both start empty, existing tables untouched |
 | `099` | Create `analysis_embedding` (one float16 `bytea` EffNet embedding per coarse window, key `(file_id, model, window_index)`, `ON DELETE CASCADE`); starts empty, existing tables untouched |
-| `100` | Add `ix_provider_observations_cue`, a partial index on `provider_source_observations (id) WHERE payload ->> 'source_format' = 'cue'`, built `CONCURRENTLY`: the CUE test the cloud staging walk applies per candidate is answered from the index instead of detoasting every observation's `payload` — **head** |
+| `100` | Add `ix_provider_observations_cue`, a partial index on `provider_source_observations (id) WHERE payload ->> 'source_format' = 'cue'`, built `CONCURRENTLY`: the CUE test the cloud staging walk applies per candidate is answered from the index instead of detoasting every observation's `payload` |
+| `101` | Add nullable `analysis.decodable_duration_sec`: the seconds of audio that decode, set only when an mp3's stream turns undecodable before its header-estimated duration (the window totals are then counted over it); `NULL` for every file that decodes to its end and for every existing row. `metadata.duration` keeps the estimate — **head** |
 
 **Five migrations in this chain (`048`, `050`, `058`, `081`, `097`) build an index `CREATE INDEX
 CONCURRENTLY` on an autocommit connection rather than an ordinary `op.create_index`; each shares

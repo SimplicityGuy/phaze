@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import gc
 import json
 import logging
@@ -1279,6 +1279,55 @@ def _own_span_reporter(
     return _report
 
 
+@dataclass
+class _DecodedExtent:
+    """How far the fine tier's decode actually delivered audio (phaze-sx6xf).
+
+    The window grid is built over the PROBED duration, and for an mp3 without an exact length header the probe is an
+    estimate from bitrate x size (ffprobe: "Estimating duration from bitrate"). When the stream turns undecodable
+    part-way -- the production files phaze-9aife examined -- every window past that point gets no audio. The fine tier
+    decodes every window anyway, so it measures where the audio ends for free: ``audio_end_sec`` is the furthest decoded
+    sample, ``no_audio`` the windows the decode delivered nothing for (not the ones that raised).
+    """
+
+    audio_end_sec: float = 0.0
+    no_audio: set[int] = field(default_factory=set)
+
+    def note_decoded(self, decoded: dict[int, Any], spans: Sequence[tuple[int, float, float]], sample_rate: int) -> None:
+        """Advance ``audio_end_sec`` past every buffer in a decoded chunk; ``spans`` are the spans that were decoded."""
+        starts = {idx: start for idx, start, _end in spans}
+        for idx, buf in decoded.items():
+            if idx in starts and len(buf):
+                self.audio_end_sec = max(self.audio_end_sec, starts[idx] + len(buf) / sample_rate)
+
+    def decodable_sec(self, probed_sec: float, fine_total: int) -> float | None:
+        """The decodable length when the audio ends before the probed duration, else ``None`` (unchanged analysis).
+
+        Ends early means: the LAST window of the probed grid got no audio, and some earlier window did. A file whose
+        last window decoded -- every intact file, whether its duration was exact or estimated -- returns ``None``, as
+        does a file that decoded nothing at all (that one still fails with ``AnalysisDecodeError``). A gap in the
+        middle followed by audio is not an early end either.
+        """
+        if fine_total == 0 or (fine_total - 1) not in self.no_audio:
+            return None
+        if not 0.0 < self.audio_end_sec < probed_sec:
+            return None
+        return self.audio_end_sec
+
+
+def _clip_fine_to_decodable(fine_windows: list[FineWindow], decodable_sec: float, win_sec: int, min_sec: int) -> tuple[list[FineWindow], int]:
+    """The fine result as if the file were ``decodable_sec`` long: its own grid, the windows on it, clipped ends (phaze-sx6xf).
+
+    Both grids start at 0 with the same width, so a window keeps its index. The window the audio ends inside is clipped
+    to the decodable end; if what decoded of it is shorter than ``min_sec`` it is dropped, exactly as
+    :func:`_iter_windows` drops a short trailing window of any file. The count returned is the grid's, so no window
+    past the decodable end is counted as failed.
+    """
+    grid = {idx: end for idx, _start, end in _iter_windows(decodable_sec, win_sec, min_sec, drop_short_trailing=True)}
+    kept = [w if w.end_sec <= grid[w.window_index] else replace(w, end_sec=grid[w.window_index]) for w in fine_windows if w.window_index in grid]
+    return kept, len(grid)
+
+
 def _analyze_fine_windows(
     file_path: str,
     total_sec: float,
@@ -1289,6 +1338,7 @@ def _analyze_fine_windows(
     coarse_total: int = 0,
     beats: bool = True,
     no_audio: NoAudioRuns | None = None,
+    extent: _DecodedExtent | None = None,
 ) -> tuple[list[FineWindow], int]:
     """FINE pass: BPM + key for EVERY ``win_sec`` window, in bounded 44.1 kHz chunks.
 
@@ -1346,6 +1396,9 @@ def _analyze_fine_windows(
     structure above it is deliberately whole and stays here: the chunk list, the per-chunk
     decode with its ``stop_at_sec`` gate, the window loop, and the ``clear`` + ``_malloc_trim``
     that close each chunk. Nothing about the chunk bound moved with the extraction.
+
+    ``extent`` (phaze-sx6xf), when given, is told how far each chunk's decode delivered audio and which windows it
+    delivered none for; ``analyze_file`` reads the file's decodable length out of it. Nothing here changes because of it.
     """
     natural = _iter_windows(total_sec, win_sec, min_sec, drop_short_trailing=True)
     total = len(natural)
@@ -1363,6 +1416,8 @@ def _analyze_fine_windows(
             log.warning("fine window %d [%.1f, %.1f) failed (%s); skipping", idx, start, end, live_exception_reason(), exc_info=True)
         else:
             runs.add("fine", idx, start, end)
+            if extent is not None:
+                extent.no_audio.add(idx)
         # Counted HERE rather than at the call sites because this one function is what
         # both failure paths -- a window the decode produced no audio for, and a
         # measurement that raised -- already funnel through.
@@ -1389,6 +1444,9 @@ def _analyze_fine_windows(
                 {"phaze.analysis.tier": "fine", "phaze.analysis.chunk_index": position, "phaze.analysis.chunk_windows": len(chunk)},
             ):
                 signals.beat("fine_decode", len(fine_windows), total)
+                # With beats, each window is decoded from BEAT_PREROLL_SEC early (never before 0): a few seconds
+                # of overlap per window, so the chunk's PCM bound (D-07) is unchanged for practical purposes.
+                spans = [(idx, max(0.0, start - preroll_sec), end) for idx, start, end in chunk]
                 with otel.timed(
                     "phaze.analysis.chunk.decode.duration",
                     "analysis.chunk.decode",
@@ -1398,9 +1456,7 @@ def _analyze_fine_windows(
                     decoded = _decode_windows(
                         file_path,
                         _FINE_SAMPLE_RATE,
-                        # With beats, each window is decoded from BEAT_PREROLL_SEC early (never before 0): a few seconds
-                        # of overlap per window, so the chunk's PCM bound (D-07) is unchanged for practical purposes.
-                        [(idx, max(0.0, start - preroll_sec), end) for idx, start, end in chunk],
+                        spans,
                         # The decode reports a skip with the span it was handed, which starts at the pre-roll;
                         # the report names the window's OWN span (phaze-7hcgn.4).
                         _own_span_reporter(chunk, _skip),
@@ -1409,6 +1465,8 @@ def _analyze_fine_windows(
                         # _decode_windows' docstring for why an unbeaten fallback is always killed.
                         on_beat=lambda: signals.beat("fine_decode", len(fine_windows), total),
                     )
+                if extent is not None:
+                    extent.note_decoded(decoded, spans, _FINE_SAMPLE_RATE)
                 for idx, start, end in chunk:
                     # The fine tier's counterpart to a coarse model sweep: this is the tier's
                     # "inference proper", so it gets the same per-unit histogram treatment
@@ -1776,6 +1834,14 @@ def analyze_file(
     without a wall-clock-weighted guess at the split (see ``job_runner._make_progress_cb``'s
     combined percentage).
 
+    **The one exception to "constant from the first call" (phaze-sx6xf).** An mp3 whose audio stops
+    decoding part-way is probed at the length its file size implies, and the fine tier finds where the
+    audio really ends. Its totals are then recounted over the decodable length, so the coarse tier's
+    START call carries SMALLER totals than the fine tier reported, once, and they stay constant from
+    there to the completion PUT. Such a result also carries ``decodable_duration_sec`` (where the
+    audio ends) and ``probed_duration_sec`` (the estimate); every other file's result has neither key
+    and is exactly what it was.
+
     phaze-w55w1 adds ``heartbeat_cb(stage, done, total)``: the same shape, but the LIVENESS
     channel rather than the UI one. Both tiers beat on it, and so do the stages between
     window completions (chunk decode, each coarse model sweep), because the supervising layer
@@ -1856,6 +1922,7 @@ def _analyze_file_traced(
         # phaze-9aife: ONE report for every window of the file the decode delivered no audio for, both tiers together,
         # logged when this block exits -- so before AnalysisDecodeError when nothing decoded at all. The production case
         # is an mp3 whose stream turns undecodable minutes in while ffprobe estimates the full length from the size.
+        extent = _DecodedExtent()
         with NoAudioRuns(file_path, log) as no_audio:
             fine_windows, fine_total = _analyze_fine_windows(
                 file_path,
@@ -1866,10 +1933,25 @@ def _analyze_file_traced(
                 coarse_total=coarse_total_natural,
                 beats=include_grids,
                 no_audio=no_audio,
+                extent=extent,
             )
+            # phaze-sx6xf: an mp3 whose audio stops part-way is probed at the length its size implies. Once the fine tier
+            # has found where the audio really ends, the file is counted -- and the coarse tier run -- over THAT length,
+            # so it reads as complete over its real audio instead of as mostly failed, and the dead tail is not decoded
+            # a second time. The coarse tier's START progress then carries the corrected totals of both tiers.
+            decodable_sec = extent.decodable_sec(total_sec, fine_total)
+            if decodable_sec is not None:
+                log.warning(
+                    "audio of %s ends at %.1f s of a probed %.1f s; counting its windows over the audio that decodes",
+                    file_path,
+                    decodable_sec,
+                    total_sec,
+                )
+                file_span.set_attribute("phaze.analysis.decodable_duration_sec", decodable_sec)
+                fine_windows, fine_total = _clip_fine_to_decodable(fine_windows, decodable_sec, fine_window_sec, fine_min_sec)
             coarse_windows, coarse_total = _analyze_coarse_windows(
                 file_path,
-                total_sec,
+                total_sec if decodable_sec is None else decodable_sec,
                 coarse_window_sec,
                 models_dir,
                 signals=signals,
@@ -1881,6 +1963,11 @@ def _analyze_file_traced(
         result = _assemble_analysis_result(
             file_path, fine_windows, fine_total, coarse_windows, coarse_total, include_grids=include_grids, include_embeddings=include_embeddings
         )
+        if decodable_sec is not None:
+            # Both figures, so neither is silently replaced: the stored metadata.duration keeps the estimate, and the
+            # completion PUT carries the decodable length to analysis.decodable_duration_sec (migration 101).
+            result["decodable_duration_sec"] = decodable_sec
+            result["probed_duration_sec"] = total_sec
         outcome = "ok"
     finally:
         telemetry.record("phaze.analysis.run.duration", time.perf_counter() - started, outcome=outcome)

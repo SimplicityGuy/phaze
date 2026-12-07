@@ -141,10 +141,14 @@ def test_a_file_whose_audio_stops_part_way_is_reported_once_and_keeps_what_decod
     # The first production example's shape: decodable audio ends at 262 s of a 5336.9 s ffprobe estimate.
     with caplog.at_level("WARNING", logger=analysis_mod.log.name):
         result = _analyze_with_audio_until(monkeypatch, 262.0, 5336.9)
-    assert (result["fine_windows_analyzed"], result["fine_windows_total"]) == (9, 178)
-    assert (result["coarse_windows_analyzed"], result["coarse_windows_total"]) == (2, 30)
+    # phaze-sx6xf: the windows are counted over the 262 s that decode, not the estimate (this read 9/178 and 2/30 before),
+    # and the coarse tier is run over them too, so only the fine tier's dead tail is reported.
+    assert result["decodable_duration_sec"] == pytest.approx(262.0)
+    assert result["probed_duration_sec"] == pytest.approx(5336.9)
+    assert (result["fine_windows_analyzed"], result["fine_windows_total"]) == (9, 9)
+    assert (result["coarse_windows_analyzed"], result["coarse_windows_total"]) == (2, 2)
     assert [r.getMessage() for r in _skip_lines(caplog)] == [
-        f"{NO_DECODED_AUDIO} for 197 window(s) of <track-01>.mp3; skipping them: fine windows 9-177 [270.0, 5336.9); coarse windows 2-29 [360.0, 5336.9)"
+        f"{NO_DECODED_AUDIO} for 169 window(s) of <track-01>.mp3; skipping them: fine windows 9-177 [270.0, 5336.9)"
     ]
 
 

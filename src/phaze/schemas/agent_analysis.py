@@ -7,6 +7,7 @@ for rolling-upgrade agents.
 """
 
 from collections.abc import Iterable, Mapping
+import logging
 import math
 from typing import Annotated, Any, Literal
 import uuid
@@ -22,6 +23,9 @@ from phaze.services.beat_grid import stored_beat_grid
 from phaze.services.grid_drops import record_grid_drop
 from phaze.services.pg_text import find_pg_unsafe_json_reason
 from phaze.services.set_projection import MOOD_ORDER
+
+
+log = logging.getLogger(__name__)
 
 
 def _reject_pg_unsafe_json(v: object, info: ValidationInfo) -> object:
@@ -246,6 +250,25 @@ def grid_payload_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
+def decodable_duration_payload_fields(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The optional ``decodable_duration_sec`` field of an :class:`AnalysisWritePayload`, from an ``analyze_file`` result.
+
+    ``analyze_file`` sets the key only for a file whose audio stopped decoding before its probed duration (phaze-sx6xf).
+    Like the grids, the field is sent ONLY when present, so every other run sends exactly the body it always did (a
+    ``null`` key would be an unknown field to a server that predates it). A value the wire would refuse is dropped and
+    logged, never fatal: this runs after a finished analysis, and a 422 on the completion PUT is terminal.
+    """
+    raw = result.get("decodable_duration_sec")
+    if raw is None:
+        return {}
+    try:
+        value = AnalysisWritePayload.model_validate({"decodable_duration_sec": raw}).decodable_duration_sec
+    except ValidationError as exc:
+        log.warning("decodable_duration_sec %.50r dropped: %d wire validation error(s); the analysis is unaffected", raw, exc.error_count())
+        return {}
+    return {"decodable_duration_sec": value}
+
+
 def embedding_payload_fields(result: Mapping[str, Any]) -> dict[str, Any]:
     """The optional ``embeddings`` field of an :class:`AnalysisWritePayload`, from an ``analyze_file`` result (phaze-qijoh).
 
@@ -353,6 +376,10 @@ class AnalysisWritePayload(BaseModel):
     fine_windows_total: int | None = Field(default=None, ge=0, le=50000)
     coarse_windows_analyzed: int | None = Field(default=None, ge=0, le=50000)
     coarse_windows_total: int | None = Field(default=None, ge=0, le=50000)
+    # phaze-sx6xf: seconds of audio that decode, sent ONLY when the decode stopped before the probed (header-estimated)
+    # duration; the counts above are then over this length. Bounded by the same windows domain: 50000 fine windows of
+    # 30 s (wire_bounds rule 3). Absent on a windows-replacing PUT means "this run decoded to the end": the router clears it.
+    decodable_duration_sec: float | None = Field(default=None, gt=0.0, le=1_500_000.0, allow_inf_nan=False)
 
     # Compatibility shim; remove only after every pre-window-cap-removal analysis has drained.
     @model_validator(mode="before")
