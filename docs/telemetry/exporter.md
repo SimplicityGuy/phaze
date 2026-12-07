@@ -207,7 +207,7 @@ file's own duration, a job lost that way is hours of burst-node time.
 | no endpoint configured | no SDK provider is installed; instrumentation is a no-op |
 | endpoint malformed | logged once at WARNING, telemetry stays off, the process runs |
 | collector unreachable | exports fail on a background thread and are dropped; the queue is bounded (2,048 spans) and drops when full |
-| collector slow | each export attempt is deadlined at **5 s** (`OTEL_EXPORTER_OTLP_TIMEOUT`, in **seconds**), retries included |
+| collector slow | each export attempt is deadlined at **5 s** (`OTEL_EXPORTER_OTLP_TIMEOUT`, in **seconds**), retries included — **300 s in the analysis child**, whose export thread essentia's GIL holds freeze for tens of seconds at a time (`src/phaze/telemetry/_env.py`); exit stays bounded by the row below |
 | collector down at process exit | teardown is abandoned after **3,000 ms** (`PHAZE_TELEMETRY_FLUSH_TIMEOUT_MS`) and the process exits |
 
 > **The bound is enforced by phaze, not by the SDK's own timeouts, and it had to be.**

@@ -140,6 +140,12 @@ def test_a_black_holed_collector_does_not_change_the_analysis(audio: str, tmp_pa
     models = str(tmp_path / "no-models")
     baseline = _analyze(audio, models)
 
+    # phaze-epatb: the analysis role's shipped deadline is 300 s, which here would bound only how long the
+    # ABANDONED exporter thread keeps connecting to the black hole -- past `no_exporter_thread_survives`'s
+    # 60 s on a Linux SYN-retry schedule. What this test asserts does not depend on that deadline, so it is
+    # pinned to the base 5 s; the shipped 300 s against a black hole is exercised in a real child, where
+    # the thread dies with the process: test_child_export_survives_gil_holds.py.
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "5")
     monkeypatch.setenv(_env.ENDPOINT_ENV, BLACK_HOLE)
     assert bootstrap.configure_telemetry("analysis") is True
 

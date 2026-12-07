@@ -218,7 +218,7 @@ def configure_telemetry(role: str, *, service_name: str | None = None) -> bool:
             log.info("telemetry_off_sdk_disabled role=%s (%s=true)", role, _env.SDK_DISABLED_ENV)
             return False
         try:
-            _env.apply_export_defaults()
+            _env.apply_export_defaults(role=role)
             # No per-role lookup table: every role's service.name is exactly this fallback
             # shape, so a SERVICE_NAMES dict here would be a static echo of the format string
             # -- inert by construction, not merely today's coincidence (verified: role in

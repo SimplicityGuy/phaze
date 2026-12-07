@@ -81,3 +81,34 @@ def test_the_bsp_and_metric_knobs_really_are_milliseconds() -> None:
     assert _env._DEFAULTS["OTEL_METRIC_EXPORT_TIMEOUT"] == "5000"
     # And the OTLP one is deliberately NOT of that shape.
     assert _env._DEFAULTS["OTEL_EXPORTER_OTLP_TIMEOUT"] == "5"
+
+
+@pytest.mark.parametrize(("role", "expected"), [("analysis", 300), ("api", 5), ("agent", 5), (None, 5)])
+def test_only_the_analysis_child_gets_the_gil_tolerant_deadline(role: str | None, expected: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """phaze-epatb: the analysis role -- the essentia child, the only process that runs essentia -- exports
+    under a 300 s deadline, because essentia holds the GIL for tens of seconds at a time and the SDK's
+    deadline is wall time. Every other role keeps the base 5 s. Read back from the REAL exporter, in
+    seconds, for the same reason as the test above."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://192.0.2.1:4318")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TIMEOUT", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", raising=False)
+    _env.apply_export_defaults(role=role)
+
+    response = Response()
+    response.status_code = 200
+    request = Mock(return_value=response)
+    session = Session()
+    monkeypatch.setattr(session, "request", request)
+    exporter = OTLPSpanExporter(session=session)
+    try:
+        assert exporter.export([]) is SpanExportResult.SUCCESS
+    finally:
+        exporter.shutdown()
+    assert request.call_args.kwargs["timeout"] == pytest.approx(expected, abs=0.1)
+
+
+def test_an_operator_value_beats_the_analysis_role_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 300 s is a default like every other: an operator who set the knob keeps it, on the child too."""
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "42")
+    _env.apply_export_defaults(role="analysis")
+    assert os.environ["OTEL_EXPORTER_OTLP_TIMEOUT"] == "42"
