@@ -74,6 +74,10 @@ def strict_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv(_env.STRICT_ENV, "1")
     monkeypatch.delenv(_env.SDK_DISABLED_ENV, raising=False)
+    # phaze-joow0: the record of which export defaults phaze wrote into os.environ is process-global, and
+    # monkeypatch restores os.environ after each test. A record outliving the environment it describes would
+    # make a later test's operator value equal to a recorded default vanish from child_environment().
+    monkeypatch.setattr(_env, "_applied_to_process", {})
 
 
 #: The SDK's export worker threads (``OtelBatchSpanRecordProcessor``,

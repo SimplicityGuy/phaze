@@ -39,6 +39,8 @@ from typing import TYPE_CHECKING
 from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from phaze.telemetry import _env
+
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
@@ -84,8 +86,14 @@ def child_environment(base: dict[str, str] | None = None) -> dict[str, str]:
     Returns a COPY. Mutating ``os.environ`` to pass a traceparent would leak the
     parent's span context into every other subprocess this process ever spawns, and into
     any library that reads the environment.
+
+    **Minus the export defaults phaze applied to THIS process** (phaze-joow0). The parent's own
+    ``configure_telemetry`` wrote its role's defaults into ``os.environ``; copied through, the child read
+    them as operator settings and never applied its own role's -- the analysis child exported under its
+    agent parent's 5 s deadline instead of its own 300 s. Operator-set values pass through untouched. See
+    :func:`phaze.telemetry._env.withhold_applied_defaults`.
     """
-    return inject_into(dict(os.environ if base is None else base))
+    return inject_into(_env.withhold_applied_defaults(dict(os.environ if base is None else base)))
 
 
 def extract_from(environ: dict[str, str] | None = None) -> Context | None:
