@@ -17,11 +17,15 @@ from sqlalchemy import select
 from phaze.job_runner import _build_payload
 from phaze.models.analysis import AnalysisResult
 from phaze.schemas.agent_analysis import AnalysisWritePayload, decodable_duration_payload_fields
+from phaze.services.analysis import analyze_file
 from phaze.tasks.functions import _build_analysis_write_payload
+from tests._mpeg_junk_fixtures import requires_libmp3lame
 from tests.agents.routers.test_agent_analysis import _make_client, _seed_file, _window
+from tests.analyze.services.pipeline.test_truncated_audio_duration import _encode
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
     import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -105,3 +109,32 @@ async def test_a_file_that_decodes_to_its_end_stores_null(seed_test_agent: tuple
         r = await ac.put(f"/api/internal/agent/analysis/{file_id}", json=_build_payload(_result()).model_dump(mode="json", exclude_unset=True))
     assert r.status_code == 200, r.text
     assert await _stored(session, file_id) is None
+
+
+@requires_libmp3lame
+@pytest.mark.asyncio
+async def test_a_truncated_mp3_stores_its_decodable_length_and_counts_end_to_end(
+    seed_test_agent: tuple[Agent, str], session: AsyncSession, tmp_path: Path
+) -> None:
+    """Real ``analyze_file`` on the synthetic truncated mp3 -> the real payload builder -> the real router -> the row."""
+    intact = tmp_path / "intact.mp3"
+    _encode(intact)
+    data = intact.read_bytes()
+    truncated = tmp_path / "truncated.mp3"
+    truncated.write_bytes(data[: len(data) // 4] + bytes(len(data) - len(data) // 4))
+    result = analyze_file(str(truncated), str(tmp_path / "no-models"), fine_window_sec=2, coarse_window_sec=4, fine_min_sec=1)
+    body = _build_payload(result).model_dump(mode="json", exclude_unset=True)
+
+    agent, raw_token = seed_test_agent
+    file_id = await _seed_file(session, agent.id)
+    async with _make_client(session, raw_token) as ac:
+        r = await ac.put(f"/api/internal/agent/analysis/{file_id}", json=body)
+    assert r.status_code == 200, r.text
+
+    session.expire_all()
+    row = (await session.execute(select(AnalysisResult).where(AnalysisResult.file_id == file_id))).scalar_one()
+    assert row.decodable_duration_sec == pytest.approx(result["decodable_duration_sec"])
+    assert row.decodable_duration_sec < result["probed_duration_sec"] / 2
+    assert row.fine_windows_analyzed == row.fine_windows_total == result["fine_windows_total"]
+    assert row.coarse_windows_total == result["coarse_windows_total"]
+    assert row.coarse_windows_total * 4 < result["probed_duration_sec"], "no coarse window past the decodable end is counted"

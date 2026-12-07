@@ -161,3 +161,73 @@ def test_a_file_that_decodes_to_its_end_is_analyzed_exactly_as_before(intact_mp3
     assert result["fine_windows_total"] == len(_iter_windows(probed, _FINE_SEC, _FINE_MIN_SEC, drop_short_trailing=True))
     assert result["fine_windows_analyzed"] == result["fine_windows_total"]
     assert result["coarse_windows_total"] == len(_iter_windows(probed, _COARSE_SEC, 0, drop_short_trailing=False))
+
+
+def test_with_beat_grids_the_pre_rolled_decode_measures_the_same_end(truncated_mp3: Path, tmp_path: Path) -> None:
+    """``include_grids`` decodes each fine window from a pre-roll before its start; the end is still the audio's."""
+    decoded = _decoded_sec(truncated_mp3)
+    result = analyze_file(
+        str(truncated_mp3),
+        str(tmp_path / "no-models"),
+        fine_window_sec=_FINE_SEC,
+        coarse_window_sec=_COARSE_SEC,
+        fine_min_sec=_FINE_MIN_SEC,
+        include_grids=True,
+    )
+    assert result["decodable_duration_sec"] == pytest.approx(decoded, abs=_TOLERANCE_SEC)
+    assert result["fine_windows_analyzed"] == result["fine_windows_total"]
+
+
+def _extent(audio_end: float, no_audio: set[int]) -> analysis_mod._DecodedExtent:
+    extent = analysis_mod._DecodedExtent()
+    extent.audio_end_sec = audio_end
+    extent.no_audio = no_audio
+    return extent
+
+
+@pytest.mark.parametrize(
+    ("audio_end", "no_audio", "expected"),
+    [
+        pytest.param(5.0, {3, 4, 5, 6, 7, 8, 9}, 5.0, id="audio-ends-early"),
+        pytest.param(20.0, set(), None, id="decodes-to-its-end"),
+        pytest.param(20.0, {3, 4}, None, id="a-gap-in-the-middle-is-not-an-early-end"),
+        pytest.param(0.0, set(range(10)), None, id="nothing-decoded-stays-a-decode-failure"),
+        pytest.param(20.0, {9}, None, id="the-last-window-empty-but-audio-reaches-the-probed-end"),
+    ],
+)
+def test_the_early_end_is_the_last_window_without_audio_after_some_audio(audio_end: float, no_audio: set[int], expected: float | None) -> None:
+    assert _extent(audio_end, no_audio).decodable_sec(20.0, 10) == expected
+
+
+def test_a_file_with_no_windows_has_no_early_end() -> None:
+    assert _extent(1.0, {0}).decodable_sec(20.0, 0) is None
+
+
+def _fine(idx: int, start: float, end: float) -> analysis_mod.FineWindow:
+    return analysis_mod.FineWindow(window_index=idx, start_sec=start, end_sec=end, bpm=120.0, musical_key="A minor")
+
+
+def test_the_window_the_audio_ends_inside_is_clipped_to_the_end() -> None:
+    windows = [_fine(i, 30.0 * i, 30.0 * i + 30.0) for i in range(9)]
+    kept, total = analysis_mod._clip_fine_to_decodable(windows, 262.0, 30, 15)
+    assert total == 9
+    assert [w.window_index for w in kept] == list(range(9))
+    assert kept[-1].end_sec == 262.0
+    assert kept[:-1] == windows[:-1], "the windows before the end are untouched"
+
+
+def test_a_tail_shorter_than_the_minimum_is_dropped_like_any_short_trailing_window() -> None:
+    windows = [_fine(i, 30.0 * i, 30.0 * i + 30.0) for i in range(9)]
+    kept, total = analysis_mod._clip_fine_to_decodable(windows, 250.0, 30, 15)  # window 8 holds 10 s < 15 s
+    assert total == 8
+    assert [w.window_index for w in kept] == list(range(8))
+
+
+def test_an_empty_buffer_or_a_window_outside_the_chunk_does_not_move_the_end() -> None:
+    """The per-window fallback decoder can hand back an empty buffer: that window delivered no audio, so no end."""
+    import numpy as np
+
+    extent = analysis_mod._DecodedExtent()
+    spans = [(0, 0.0, 2.0), (1, 2.0, 4.0)]
+    extent.note_decoded({0: np.ones(44100, dtype=np.float32), 1: np.empty(0, dtype=np.float32), 7: np.ones(10, dtype=np.float32)}, spans, 44100)
+    assert extent.audio_end_sec == pytest.approx(1.0)
