@@ -78,6 +78,12 @@ _DEFAULTS: dict[str, str] = {
 # export THREAD for up to 300 s, during which further batches queue (bounded) or drop -- never the work.
 # **Operator decision 2026-12-06** (option "B: 300 s child timeout (Recommended)"); the question and
 # answer are recorded as a comment on bead phaze-epatb.
+#
+# **A role default reaches a spawned child only because the parent withholds its OWN applied defaults**
+# (phaze-joow0): the child starts from a copy of its parent's environment, which already carries the
+# parent role's values -- see ``_applied_to_process`` below. phaze-epatb's 300 s shipped without that and
+# never applied in production; ``tests/shared/telemetry/test_child_export_defaults_not_inherited.py`` spawns
+# the real child from a real agent-role parent to hold it.
 _ROLE_DEFAULTS: dict[str, dict[str, str]] = {
     "analysis": {"OTEL_EXPORTER_OTLP_TIMEOUT": "300"},  # SECONDS, like the base default
 }
@@ -131,16 +137,51 @@ def export_defaults(role: str | None = None) -> dict[str, str]:
     return {**_DEFAULTS, **_ROLE_DEFAULTS.get(role or "", {})}
 
 
+#: Every knob :func:`apply_export_defaults` wrote into THIS process's ``os.environ``, with the value it wrote.
+#:
+#: **Why phaze has to remember this (phaze-joow0).** "Set only if unset" reads an already-set knob as the
+#: operator's. Once phaze has written its own default into ``os.environ``, that reading is wrong for every
+#: process that starts from a copy of it: the agent worker's ``configure_telemetry("agent")`` wrote the base
+#: 5 s ``OTEL_EXPORTER_OTLP_TIMEOUT``, the analysis child was spawned from a copy of the worker's environment,
+#: saw 5 already set, and kept it -- so phaze-epatb's 300 s analysis-role default never applied in production.
+#: :func:`withhold_applied_defaults` uses this record to hand a child only what the OPERATOR set, so the child
+#: resolves its own role's defaults.
+_applied_to_process: dict[str, str] = {}
+
+
 def apply_export_defaults(environ: dict[str, str] | None = None, *, role: str | None = None) -> None:
     """Install phaze's bounded export defaults for any knob the operator left unset.
 
     ``setdefault``, never assignment: an operator who has tuned a value keeps it. ``role`` selects
     that role's overrides (``_ROLE_DEFAULTS``); ``None`` applies the base set alone.
+
+    **A default written into ``os.environ`` is indistinguishable from an operator setting in any process
+    that inherits that environment** -- the general form of phaze-joow0, and true of every phaze-applied
+    value, not only these knobs. So a write into this process's environment is recorded in
+    ``_applied_to_process``, and a child environment must pass through :func:`withhold_applied_defaults`
+    (``telemetry.child_environment`` does). A mapping the caller passed in is the caller's and is not recorded.
     """
     env = os.environ if environ is None else environ
     for name, value in export_defaults(role).items():
         if not env.get(name, "").strip():
             env[name] = value
+            if env is os.environ:
+                _applied_to_process[name] = value
+
+
+def withhold_applied_defaults(environ: dict[str, str]) -> dict[str, str]:
+    """Remove from ``environ`` (a child's copy of this process's environment) every value phaze applied here.
+
+    The child then sees exactly what the operator set and applies ITS OWN role's defaults on top -- the
+    analysis child gets 300 s rather than inheriting its agent parent's 5 s. A knob is withheld only while
+    it still holds the value phaze wrote: anything that set it to something else since is not phaze's
+    default any more and passes through. An operator value is never recorded, so it always passes through
+    -- including one equal to phaze's own default. Mutates and returns ``environ``.
+    """
+    for name, value in _applied_to_process.items():
+        if environ.get(name) == value:
+            del environ[name]
+    return environ
 
 
 def flush_timeout_ms(environ: dict[str, str] | None = None) -> int:
