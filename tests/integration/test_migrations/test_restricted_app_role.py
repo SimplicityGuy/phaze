@@ -201,6 +201,9 @@ async def test_094_to_head_as_the_app_role_over_tables_owned_by_both_roles(app_d
     view_owners = await _scalar(app_db.superuser, "SELECT array_agg(DISTINCT viewowner) FROM pg_views WHERE viewname LIKE 'analytics\\_%'")
     assert view_owners == [app_db.role], "the app role creates the views, so it may grant on them without CREATEROLE"
     assert await _scalar(app_db.superuser, "SELECT count(*) FROM pg_indexes WHERE indexname = 'ix_files_created_at_id'") == 1, "097 as the app role"
+    assert await _scalar(app_db.superuser, "SELECT count(*) FROM pg_indexes WHERE indexname = 'ix_provider_observations_cue'") == 1, (
+        "100 as the app role"
+    )
 
     await asyncio.to_thread(downgrade_to, cfg, "094")
     await _assert_analytics_interface(app_db, present=False)
