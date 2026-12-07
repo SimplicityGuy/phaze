@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 import uuid
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -56,6 +56,10 @@ class ProviderSourceObservation(Base):
     __table_args__ = (
         Index("ix_provider_observations_object", "object_id"),
         Index("ix_provider_observations_content", "object_id", "content_digest"),
+        # phaze-lkkk3 (migration 100): the CUE observations, answered without detoasting ``payload``. The predicate is
+        # services.pipeline.common.cue_linked_media_clause's test, so the cloud staging walk's per-row CUE probe and
+        # its CUE set are index-only instead of reading every observation's TOASTed payload.
+        Index("ix_provider_observations_cue", "id", postgresql_where=text("(payload ->> 'source_format') = 'cue'")),
         CheckConstraint("decoded_text IS NULL OR octet_length(decoded_text) <= 1048576", name="provider_text_bound"),
         CheckConstraint("revision IS NULL OR octet_length(revision) <= 8192", name="provider_revision_bound"),
         CheckConstraint("revision_scope IN ('full', 'bounded', 'unknown')", name="provider_revision_scope"),

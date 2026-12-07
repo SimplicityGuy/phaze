@@ -331,7 +331,7 @@ def test_baseline_is_the_only_migration() -> None:
     per-file beat grid the analysis used to discard.
     Any other resurrected 0xx chain file is a regression.
     """
-    chain_files = sorted(p.name for p in _BASELINE_PATH.parent.glob("0*.py"))
+    chain_files = sorted(p.name for p in _BASELINE_PATH.parent.glob("[0-9]*.py"))
     assert chain_files == [
         "039_baseline_schema.py",
         "040_tag_write_log_timestamptz.py",
@@ -394,6 +394,7 @@ def test_baseline_is_the_only_migration() -> None:
         "097_files_created_at_index.py",
         "098_subwindow_mood_and_beat_grid.py",
         "099_analysis_embedding.py",
+        "100_provider_observations_cue_index.py",
     ], f"unexpected chain files resurrected: {chain_files}"
 
 
@@ -425,7 +426,7 @@ async def test_alembic_version_is_head(migrated_engine: AsyncEngine) -> None:
     """A bare ``upgrade head`` lands at the current head (099: per-window embeddings)."""
     async with migrated_engine.connect() as conn:
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert version == "099"
+    assert version == "100"
 
 
 @pytest.mark.asyncio
@@ -859,7 +860,7 @@ async def test_upgrade_downgrade_roundtrip() -> None:
         await asyncio.to_thread(upgrade_to, cfg, "head")
         async with engine.connect() as conn:
             version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert version == "099"
+        assert version == "100"
     finally:
         if engine is not None:
             await engine.dispose()
