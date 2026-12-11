@@ -18,6 +18,7 @@ from phaze.constants import EXTENSION_MAP, FileCategory
 from phaze.models.analysis import AnalysisResult
 from phaze.models.cloud_job import CloudJobStatus
 from phaze.models.file import FileRecord
+from phaze.models.metadata import FileMetadata
 from phaze.models.provider_source import ProviderRecordingCandidate, ProviderSourceObservation
 from phaze.tasks._shared.stage_control import STAGE_TO_FUNCTION
 
@@ -68,6 +69,14 @@ async def measure_read[T](read_failures: dict[str, tuple[str, ...]], source: str
     for node in local:
         mark_read_degraded(node)
     return result
+
+
+DECODABLE_OR_ESTIMATED_DURATION = func.coalesce(AnalysisResult.decodable_duration_sec, FileMetadata.duration)
+"""A file's length once a decode has measured it (phaze-d164i): the decodable seconds, else the header estimate.
+
+``analysis.decodable_duration_sec`` is set only for audio that stops decoding before its estimated end, where
+``metadata.duration`` can be too long, too short or NULL. The selecting statement must join both tables.
+Only a COMPLETED analysis carries it, so first-pass routing reads ``metadata.duration`` alone."""
 
 
 # Music + video file types -- the shared denominator for the per-file parallel

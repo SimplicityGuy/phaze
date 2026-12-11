@@ -586,3 +586,35 @@ async def test_an_offline_owner_is_reported_no_active_agent_through_on_outcome(
     assert [(o.file_id, o.bucket, o.outcome) for o in outcomes] == [(f.id, "A", "no_active_agent")]
     assert seen == outcomes
     assert await _saq_count(session, f) == 0
+
+
+# --- phaze-d164i: a file whose audio ends early routes by what decodes -------------------------------------
+
+
+async def test_a_truncated_file_routes_by_its_decodable_length_and_an_intact_one_by_the_estimate(
+    session: AsyncSession, make_file: Any, cloud_on: int
+) -> None:
+    short, long_ = cloud_on - 1.0, cloud_on + 1.0
+    # (metadata.duration, decodable_duration_sec, route); "no row" = no metadata row at all.
+    cases: list[tuple[float | str | None, float | None, str]] = [
+        (long_, short, "local"),  # over-estimate
+        (short, long_, "cloud"),  # under-estimate
+        (None, long_, "cloud"),  # metadata row without a duration
+        ("no row", long_, "cloud"),
+        (long_, None, "cloud"),  # intact files: unchanged
+        (short, None, "local"),
+        (None, None, "local"),
+    ]
+    expected: dict[uuid.UUID, tuple[float | None, str]] = {}
+    for estimate, decodable, route in cases:
+        file = await make_file()
+        session.add(AnalysisResult(file_id=file.id, analysis_completed_at=_day_ago(), decodable_duration_sec=decodable))
+        stored = None if estimate == "no row" else cast("float | None", estimate)
+        if estimate != "no row":
+            session.add(FileMetadata(file_id=file.id, duration=stored))
+        expected[file.id] = (decodable if decodable is not None else stored, route)
+    await session.commit()
+
+    plan = await plan_completed_reanalysis(session, cutoff=datetime.now(UTC))
+
+    assert {c.file.id: (c.duration, route) for c, route in plan.routed} == expected

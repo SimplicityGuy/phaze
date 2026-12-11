@@ -589,3 +589,38 @@ def test_compute_exit_code_mixed_productive_and_stuck_is_success() -> None:
     """One productive outcome among several stuck ones is still success -- SOME progress was made."""
     outcomes = [ReanalysisOutcome(uuid.uuid4(), "a.mp3", "no_active_agent"), ReanalysisOutcome(uuid.uuid4(), "b.mp3", "queued")]
     assert compute_exit_code(outcomes) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("estimate_offset", "decodable_offset", "outcome"),
+    [
+        (1, -1, "queued"),  # over-estimate: the audio that decodes is short
+        (-1, 1, "awaiting_cloud"),  # under-estimate
+        (None, 1, "awaiting_cloud"),  # no estimate at all
+        (1, None, "awaiting_cloud"),  # intact: the estimate, as before
+    ],
+)
+async def test_enqueue_incomplete_reanalysis_routes_by_the_decodable_length(
+    session: AsyncSession,
+    make_file: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    estimate_offset: int | None,
+    decodable_offset: int | None,
+    outcome: str,
+) -> None:
+    """phaze-d164i: where the audio ends early, the threshold is compared with what decodes."""
+    threshold = _set_backends(monkeypatch, [_COMPUTE_BACKEND]).cloud_route_threshold_sec
+    await make_agent_live(session)
+    file = await make_file()
+    row = await _seed_analysis(session, file, fine_analyzed=1, fine_total=2, coarse_analyzed=1, coarse_total=1)
+    if decodable_offset is not None:
+        row.decodable_duration_sec = threshold + decodable_offset
+        await session.commit()
+    if estimate_offset is not None:
+        await _seed_duration(session, file, threshold + estimate_offset)
+    app_state = SimpleNamespace(task_router=DedupFakeTaskRouter())
+
+    outcomes = await enqueue_incomplete_reanalysis(session, app_state)
+
+    assert outcomes == [ReanalysisOutcome(file.id, file.original_path, outcome)]

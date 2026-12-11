@@ -72,6 +72,9 @@ async def get_discovered_files_with_duration(session: AsyncSession) -> list[tupl
     general backlog. This changes ORDER only -- the membership is untouched -- and adds no time bound of any kind.
 
     The duration is the joined ``FileMetadata.duration`` (or ``None`` when no metadata row exists yet).
+    First-pass routing is on that header ESTIMATE, deliberately (phaze-d164i): nothing has decoded the file yet,
+    so there is no ``analysis.decodable_duration_sec``. Re-analysis and remote lookup prefer the measured length
+    (:data:`~phaze.services.pipeline.common.DECODABLE_OR_ESTIMATED_DURATION`).
     The LEFT OUTER JOIN is PRESERVED (the per-file cloud duration-router reads ``FileMetadata.duration``);
     it is captured into the in-memory list here because ``FileRecord.file_metadata`` is ``lazy="noload"``
     -- a later access in a background task would NOT lazy-load it.

@@ -22,13 +22,14 @@ import uuid
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr, ValidationError
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from phaze.config_remote_providers import RemoteProviderSettings
 from phaze.database import get_session
 from phaze.main import create_app
 from phaze.models.agent import Agent
+from phaze.models.analysis import AnalysisResult
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
 from phaze.models.provider_source import (
@@ -68,8 +69,10 @@ from phaze.tracklist_providers.domain import (
     ProviderTrack,
     RecordingContext,
     Snapshot,
+    SourceIdentity,
 )
 from phaze.tracklist_providers.host_profile import CredentialSlot, RemoteFetchRoute, RemoteHostProfile, RemoteSearchRoute
+from phaze.tracklist_providers.matching import AssessedSubject, assess_recording_match
 from phaze.tracklist_providers.port import AuthorizedEffects
 
 
@@ -868,6 +871,41 @@ def test_context_uses_only_bounded_tag_facts_and_never_guesses_an_event() -> Non
     assert context_from_metadata(media_id, FileMetadata(file_id=media_id, artist="   ", year=0)).artist == Fact()
     failed = FileMetadata(file_id=media_id, artist="Example Artist", failed_at=START)
     assert context_from_metadata(media_id, failed).artist == Fact()
+
+
+@pytest.mark.parametrize(
+    ("estimate", "decodable", "expected"),
+    [
+        (3600.0, 1200.0, 1200.0),  # truncated, over-estimated
+        (900.0, 1200.0, 1200.0),  # truncated, under-estimated
+        (None, 1200.0, 1200.0),  # truncated, no estimate
+        (3600.0, None, 3600.0),  # intact: unchanged
+        (None, None, None),
+    ],
+)
+async def test_the_recording_is_matched_by_its_decodable_length(
+    committed_db: Any, estimate: float | None, decodable: float | None, expected: float | None
+) -> None:
+    """phaze-d164i: read from the database the way a lookup reads it, then handed to the real matcher."""
+    _, sessions = committed_db
+    media = await seed(sessions)
+    async with sessions() as session, session.begin():
+        await session.execute(update(FileMetadata).where(FileMetadata.file_id == media.id).values(duration=estimate))
+        session.add(AnalysisResult(file_id=media.id, decodable_duration_sec=decodable))
+    async with sessions() as session:
+        context = await remote_lookup_module._recording_context(session, media.id)
+    snapshot = Snapshot(
+        identity=SourceIdentity(provider_id=EXAMPLE, native_id="set-01"),
+        retrieved_at=START,
+        source_format="fake",
+        parser_version="1",
+        completeness=Completeness(state="complete", reason="fixture", evidence=("empty",)),
+    )
+
+    evidence = assess_recording_match(context, AssessedSubject(source=snapshot, duration_seconds=1200.0)).duration
+
+    assert evidence.recording_seconds == expected
+    assert evidence.difference_seconds == (None if expected is None else abs(expected - 1200.0))
 
 
 async def test_the_composition_root_builds_once_and_closes_cleanly() -> None:

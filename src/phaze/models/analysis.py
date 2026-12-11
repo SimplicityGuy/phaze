@@ -38,6 +38,7 @@ class AnalysisResult(TimestampMixin, Base):
     # phaze-sx6xf, migration 101: seconds of audio that actually decode, set ONLY when the decode stopped before the
     # probed (header-estimated) duration -- an mp3 whose stream turns undecodable part-way. The window totals above are
     # then counted over THIS length. NULL for every file that decodes to its end. metadata.duration keeps the estimate.
+    # Re-analysis routing and remote lookup read this first (phaze-d164i).
     decodable_duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
     # In-flight model-sweep/assembly progress, separate from successfully analyzed windows.
     coarse_work_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
