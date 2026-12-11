@@ -481,6 +481,47 @@ update_precommit_hooks() {
   else
     print_warning "Failed to update pre-commit hooks"
   fi
+
+  sync_hadolint_pins
+}
+
+# The hadolint pre-commit hook is a `system` hook: its frozen rev pins only the hook
+# definition, while CI installs the binary from its own pins. `just update-hooks` moves the
+# rev alone, so after it runs, carry the frozen version to every other pin site
+# (tests/shared/test_hadolint_version_pin.py fails when they disagree -- phaze-b67d).
+sync_hadolint_pins() {
+  local version
+  version=$(grep -A1 'repo: https://github.com/hadolint/hadolint' .pre-commit-config.yaml |
+    sed -n 's/.*# frozen: \(v[0-9][0-9.]*\).*/\1/p')
+  if [[ -z "$version" ]]; then
+    print_warning "Could not read the hadolint frozen version from .pre-commit-config.yaml; pins left as-is"
+    return
+  fi
+
+  local site changed=false
+  for site in .github/workflows/code-quality.yml .github/workflows/docker-validate.yml; do
+    [[ -f "$site" ]] || continue
+    if grep -Eq "^[[:space:]]*hadolint: v[0-9.]+" "$site" && ! grep -Eq "^[[:space:]]*hadolint: ${version}([[:space:]]|$)" "$site"; then
+      backup_file "$site"
+      sed_inplace "s/^\([[:space:]]*hadolint: \)v[0-9][0-9.]*/\1${version}/" "$site"
+      changed=true
+      FILE_CHANGES+=("${site}: hadolint pin -> ${version}")
+    fi
+  done
+  site=scripts/validate-containers.sh
+  if [[ -f "$site" ]] && ! grep -q "^hadolint_version=\"${version}\"" "$site"; then
+    backup_file "$site"
+    sed_inplace "s/^hadolint_version=\"v[0-9][0-9.]*\"/hadolint_version=\"${version}\"/" "$site"
+    changed=true
+    FILE_CHANGES+=("${site}: hadolint pin -> ${version}")
+  fi
+
+  if [[ "$changed" == true ]]; then
+    print_success "hadolint pins synced to ${version} (CI installs + runtime guard)"
+    CHANGES_MADE=true
+  else
+    print_success "hadolint pins already match the pre-commit hook (${version})"
+  fi
 }
 
 # === Supply-Chain Cooldown Window ===

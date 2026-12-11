@@ -4,7 +4,7 @@ set -euo pipefail
 
 docker_bin="${DOCKER_BIN:-docker}"
 hadolint_bin="${HADOLINT_BIN:-hadolint}"
-hadolint_version="v2.15.1"
+hadolint_version="v2.16.1"
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
 
 die() {
