@@ -58,7 +58,7 @@ jobs:
       - name: 🔧 Install hadolint
         uses: alexellis/arkade-get@5594ddff52ec7b8a71efd73acaa9e52936e35e16  # master (Node 24)
         with:
-          hadolint: v2.15.1  # arkade uses this verbatim as the release tag -- the `v` is required
+          hadolint: v2.16.1  # arkade uses this verbatim as the release tag -- the `v` is required
 
       # phaze-q78v2: a dependabot PR that bumps only pyproject.toml's version
       # constraints is not lock-synced by construction -- `uv lock` never runs as
