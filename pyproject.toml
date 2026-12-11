@@ -17,9 +17,9 @@ dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
     "beautifulsoup4>=4.15.0",
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.1",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -75,12 +75,12 @@ dependencies = [
     # heavy binary wheel that must build for every platform in the essentia/TF matrix)
     # and its channel keeps its own retry state across a shutdown, which is exactly the
     # blocking-at-exit shape phaze-m1drf.2 §2 has to bound for a k8s analyze Job.
-    "opentelemetry-api>=1.45.2",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+    "opentelemetry-api>=1.45.3",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.3",
     "opentelemetry-sdk>=1.45.2",
 
     "psycopg[binary]>=3.3.9",
-    "pydantic-settings>=2.16.3",
+    "pydantic-settings>=2.16.4",
 
     # Direct dep since v4.0.1: config.py reads the configured `.env` for `<VAR>_FILE`
     # secret resolution. Already installed transitively via pydantic-settings' env_file
@@ -93,7 +93,7 @@ dependencies = [
     # explicitly (hygiene) so a future kr8s dropping PyYAML cannot silently break the kubeconfig
     # parse. Floor at the currently-resolved 6.0.4.
     "PyYAML>=6.0.4",
-    "rapidfuzz>=3.14.6",
+    "rapidfuzz>=3.14.7",
     # Direct dep since Phase 36: dropping `saq[redis]` removes the transitive `redis`,
     # but `redis.asyncio` is imported directly across the codebase (cache_redis handle,
     # pipeline counters). Declared explicitly so the import is not a transitive accident.
@@ -416,7 +416,7 @@ constraint-dependencies = [
 
 [dependency-groups]
 browser = [
-    "playwright==1.65.2",
+    "playwright==1.65.3",
 ]
 dev = [
     "bandit>=1.9.4",
