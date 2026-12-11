@@ -39,6 +39,7 @@ from sqlalchemy.pool import NullPool
 import structlog
 
 from phaze.config_remote_providers import RemoteProviderSettings, disabled_provider_ids, load_remote_provider_settings
+from phaze.models.analysis import AnalysisResult
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
 from phaze.models.provider_source import (
@@ -258,7 +259,12 @@ def _merged_date(tag_year: Fact, hinted: Fact) -> Fact:
 
 
 def context_from_metadata(
-    media_id: uuid.UUID, metadata: FileMetadata | None, *, file_name: str | None = None, path: str | None = None
+    media_id: uuid.UUID,
+    metadata: FileMetadata | None,
+    *,
+    file_name: str | None = None,
+    path: str | None = None,
+    decodable_duration_sec: float | None = None,
 ) -> RecordingContext:
     """The bounded facts a remote search may use: tag artist, tag year, duration, and date/event hints from the name.
 
@@ -267,6 +273,9 @@ def context_from_metadata(
     directory path via ``tracklist_providers.recording_hints`` (ambiguous dates keep both alternatives at reduced
     precision; events are ``inferred`` with the source token as evidence). An album tag is not an event (operator
     record 3, 2026-10-11, epic phaze-oprdu, allows only artist, event, date and duration), and the album is never read.
+
+    The duration is ``decodable_duration_sec`` (``analysis``, set when the audio stops decoding early) when present,
+    else the tag row's ``duration`` (phaze-d164i).
     """
     artist, date, duration = Fact(), Fact(), None
     if metadata is not None and metadata.failed_at is None:
@@ -274,8 +283,11 @@ def context_from_metadata(
             artist = Fact(value=metadata.artist.strip()[:4096], certainty="known", evidence=("tag:artist",))
         if metadata.year is not None and 1 <= metadata.year <= 9999:
             date = Fact(value=f"{metadata.year:04d}", certainty="inferred", evidence=("tag:year",))
-        if metadata.duration is not None and math.isfinite(metadata.duration) and metadata.duration >= 0:
-            duration = metadata.duration
+        duration = metadata.duration
+    if decodable_duration_sec is not None:
+        duration = decodable_duration_sec
+    if duration is not None and not (math.isfinite(duration) and duration >= 0):
+        duration = None
     hints = hints_from_name(file_name, path)
     return RecordingContext(
         recording_id=str(media_id), artist=artist, event=hints.event, date=_merged_date(date, hints.date), duration_seconds=duration
@@ -294,7 +306,14 @@ async def _recording_context(session: AsyncSession, media_id: uuid.UUID) -> Reco
     if media is None or media.missing_at is not None or media.file_type not in MEDIA_FILE_TYPES:
         raise ValueError("Recording is unavailable")
     metadata = await session.scalar(select(FileMetadata).where(FileMetadata.file_id == media_id))
-    return context_from_metadata(media_id, metadata, file_name=media.original_filename_repaired or media.original_filename, path=media.original_path)
+    decodable = await session.scalar(select(AnalysisResult.decodable_duration_sec).where(AnalysisResult.file_id == media_id))
+    return context_from_metadata(
+        media_id,
+        metadata,
+        file_name=media.original_filename_repaired or media.original_filename,
+        path=media.original_path,
+        decodable_duration_sec=decodable,
+    )
 
 
 async def _rejections(session: AsyncSession, media_id: uuid.UUID, provider_id: str) -> dict[str, datetime | None]:

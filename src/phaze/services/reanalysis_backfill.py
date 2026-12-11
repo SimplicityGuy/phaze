@@ -10,7 +10,8 @@ columns NULL, while a partially populated row remains eligible when its populate
 incomplete. Applied/moved files are also excluded and counted because ``original_path`` is no
 longer analyzable after apply.
 
-Routing retains the live duration threshold and force-local control. Active cloud jobs are skipped,
+Routing retains the live duration threshold and force-local control. Both producers here compare the
+decodable length where a decode has measured one, else ``metadata.duration`` (phaze-d164i). Active cloud jobs are skipped,
 long files use the shared awaiting-cloud writer, and local files pass through the standard
 ownership-affinity enqueue funnel. Deterministic job keys make reruns idempotent; enqueue and
 collision-classification failures are contained per file, and ``on_outcome`` reports each result as
@@ -100,7 +101,7 @@ from phaze.services.analysis_enqueue import classify_process_file_collision, enq
 from phaze.services.backends import hold_awaiting_cloud
 from phaze.services.enqueue_router import NoActiveAgentError, resolve_queues_for_owned_files
 from phaze.services.pipeline import _ACTIVE_CLOUD_STATUSES  # T-82-A1 double-dispatch guard, reused verbatim
-from phaze.services.pipeline.common import MUSIC_VIDEO_TYPES
+from phaze.services.pipeline.common import DECODABLE_OR_ESTIMATED_DURATION, MUSIC_VIDEO_TYPES
 from phaze.services.route_control import get_route_control
 from phaze.services.stage_status import applied_clause, live_job_clause, skipped_clause
 from phaze.tasks._shared.stage_control import REANALYSIS_META_KEY
@@ -143,13 +144,14 @@ async def select_incomplete_analyses(session: AsyncSession) -> list[tuple[FileRe
     docstring for why ``sampled`` is never read and why NULL-columns rows are correctly excluded
     without an explicit NULL check -- AND ``~applied_clause()``, excluding every file whose rename
     has already been executed (the already-executed/moved decision, module docstring). Duration is
-    the LEFT OUTER JOINed ``FileMetadata.duration`` (``None`` when no metadata row exists yet),
+    :data:`~phaze.services.pipeline.common.DECODABLE_OR_ESTIMATED_DURATION` over the LEFT OUTER JOINed
+    metadata (``None`` when neither length is known),
     captured here (not read later) for the same reason ``get_discovered_files_with_duration`` does:
     ``FileRecord.file_metadata`` is ``lazy="noload"``. Ordered by file id for a deterministic,
     auditable run.
     """
     stmt = (
-        select(FileRecord, FileMetadata.duration)
+        select(FileRecord, DECODABLE_OR_ESTIMATED_DURATION)
         .join(AnalysisResult, AnalysisResult.file_id == FileRecord.id)
         .outerjoin(FileMetadata, FileMetadata.file_id == FileRecord.id)
         .where(_INCOMPLETE_COVERAGE_CLAUSE, ~applied_clause())
@@ -591,7 +593,7 @@ async def select_reanalysis_candidates(
     a = _bucket_a(cutoff)
     live_cloud = exists(select(CloudJob.id).where(CloudJob.file_id == FileRecord.id, CloudJob.status.in_(LIVE_CLOUD_STATUSES)))
     stmt = (
-        select(FileRecord, FileMetadata.duration, a.label("is_a"), live_cloud.label("live_cloud"))
+        select(FileRecord, DECODABLE_OR_ESTIMATED_DURATION, a.label("is_a"), live_cloud.label("live_cloud"))
         .join(AnalysisResult, AnalysisResult.file_id == FileRecord.id)
         .outerjoin(FileMetadata, FileMetadata.file_id == FileRecord.id)
         .where(
