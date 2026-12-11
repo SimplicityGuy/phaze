@@ -61,7 +61,7 @@ repos:
         exclude: ^(\.planning/|graphify-out/|tests/vendor/|tests/analyze/fixtures/real_analyze_file_result\.json$)
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4  # frozen: v0.17.7
     hooks:
       - id: ruff
         args: [--fix]
@@ -78,7 +78,7 @@ repos:
   # tool and MUST name the same version; the two drifting apart is phaze-b67d, which reddened every
   # PR for ten hours. Bump both together or not at all.
   - repo: https://github.com/hadolint/hadolint
-    rev: 2eece55955ced00200be9729e9728cb7dacca505  # frozen: v2.15.1
+    rev: 362774a60f0f9bec4aabb7c6c367a7c40630ee00  # frozen: v2.16.1
     hooks:
       - id: hadolint
 
@@ -105,7 +105,7 @@ repos:
         args: [--shell=bash, --severity=warning]
 
   - repo: https://github.com/scop/pre-commit-shfmt
-    rev: 479be5958357ba5ab65ce47172117348516860e9  # frozen: v3.14.1-1
+    rev: f610ff2b04f2e83e576ee003a985cff981e338fe  # frozen: v3.15.0-1
     hooks:
       - id: shfmt
         args: [--indent=2, --case-indent, --language-dialect=bash, --write]

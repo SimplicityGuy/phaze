@@ -19,7 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.165.1",
+    "fastapi>=0.167.0",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -75,11 +75,11 @@ dependencies = [
     # heavy binary wheel that must build for every platform in the essentia/TF matrix)
     # and its channel keeps its own retry state across a shutdown, which is exactly the
     # blocking-at-exit shape phaze-m1drf.2 §2 has to bound for a k8s analyze Job.
-    "opentelemetry-api>=1.45.3",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.3",
-    "opentelemetry-sdk>=1.45.2",
+    "opentelemetry-api>=1.46.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
 
-    "psycopg[binary]>=3.3.9",
+    "psycopg[binary]>=3.3.10",
     "pydantic-settings>=2.16.4",
 
     # Direct dep since v4.0.1: config.py reads the configured `.env` for `<VAR>_FILE`
@@ -108,11 +108,11 @@ dependencies = [
     # phaze-dixnj: the [asyncio] extra is what installs `greenlet` at runtime. SQLAlchemy's asyncio
     # bridge raises ImportError without it; patchright used to pull it in transitively and its removal
     # (phaze-7muoo) left the api image without it, because the dev-group pin never reaches the image.
-    "sqlalchemy[asyncio]>=2.1.9",
+    "sqlalchemy[asyncio]>=2.1.10",
     "sse-starlette>=3.7.1",
     "structlog>=26.1.0",
     "tenacity>=9.2.1",
-    "uvicorn>=0.55.0",
+    "uvicorn>=0.56.0",
     "watchdog>=7.1.1",
 ]
 
@@ -458,7 +458,7 @@ dev = [
     # ThreadedMotoServer -- required because aiobotocore's async response parsing
     # is incompatible with moto's in-process `mock_aws`, so the SDK must talk real HTTP to a
     # wire-compatible moto server (this is what makes presigned-URL round-trips testable).
-    "moto[server]>=5.2.6",
+    "moto[server]>=5.2.7",
     "mypy>=2.4.1",
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
@@ -467,7 +467,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "respx>=0.23.1",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "types-defusedxml>=0.7.0.20260504",
     "vulture>=2.16",
 ]
