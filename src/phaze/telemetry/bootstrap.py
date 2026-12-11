@@ -37,7 +37,7 @@ import functools
 import logging
 import os
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Never
 
 from opentelemetry import metrics, trace
 
@@ -316,9 +316,13 @@ def _resolved_once_tracer_provider() -> type[TracerProvider]:
             instrumenting_library_version: str | None = None,
             schema_url: str | None = None,
             attributes: types.Attributes = None,
+            **_kwargs: Never,
         ) -> trace.Tracer:
-            if attributes is not None:
-                return super().get_tracer(instrumenting_module_name, instrumenting_library_version, schema_url, attributes)
+            # ``**_kwargs`` mirrors the SDK signature (opentelemetry-sdk >= 1.46 reserves it for
+            # future keyword arguments). Anything passed there goes to the SDK uncached, like
+            # ``attributes``, since it is not part of the cache key.
+            if attributes is not None or _kwargs:
+                return super().get_tracer(instrumenting_module_name, instrumenting_library_version, schema_url, attributes, **_kwargs)
             key = (instrumenting_module_name, instrumenting_library_version, schema_url)
             tracer = self._resolved.get(key)
             if tracer is None:
