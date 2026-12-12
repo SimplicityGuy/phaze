@@ -205,6 +205,109 @@ GAP_FACTOR = 1.5
 _LOCAL_INTERVALS = 16
 
 
+# Tempo octaves (phaze-fe20e). RhythmExtractor2013 chooses its metrical level per call, so one file's windows -- and the two
+# calls of one window -- can land an octave apart (83 vs 166 BPM). Two tempos are in the same OCTAVE CLASS when they are
+# nearer each other than to any power-of-two multiple of the other: |log2(a / b)| < 0.5, i.e. a ratio inside
+# [1/sqrt2, sqrt2). That boundary is the definition of the class (the midpoint between b and 2b on a log scale), not a
+# tuned tolerance. The tracker's own legal tempo range bounds a class from outside (essentia: minTempo in [40, 180],
+# maxTempo in [60, 250]).
+_TRACKER_MIN_TEMPO = (40, 180)
+_TRACKER_MAX_TEMPO = (60, 250)
+
+
+def octave_offset(tempo: float, reference: float) -> int:
+    """How many octaves ``tempo`` sits from ``reference``: 0 in the same class, +1 double time, -1 half time."""
+    return round(math.log2(tempo / reference))
+
+
+#: The beat tracker's frame hop: ``RhythmExtractor2013`` (multifeature, 44.1 kHz) places ticks on a grid of 512-sample
+#: frames, so a tick interval is a whole number of frames and a tempo read from ticks -- and often the bpm itself -- is
+#: ``60 / (n x _TRACKER_FRAME_SEC)``: 161.5, 166.7, 172.3, 178.2 and 184.6 BPM are n = 32 ... 28, the values the real samples
+#: read again and again (phaze-fe20e).
+_TRACKER_FRAME_SEC = 512 / 44100
+
+#: The nearest metrical ratios that are NOT octaves are 4:3 and 3:2 (a triplet level: Juke at 160 BPM is also read at 107).
+#: A re-track aimed at one tempo is confined to the band halfway, in octaves, from that tempo to its 4:3 neighbours.
+_RETRACK_BAND_OCTAVES = math.log2(4 / 3) / 2
+
+
+def tempo_resolution_octaves(tempo: float) -> float:
+    """How finely the tracker can tell ``tempo`` apart, in octaves: half of one frame step at that tempo's interval."""
+    frames = 60.0 / (tempo * _TRACKER_FRAME_SEC)
+    return math.log2((frames + 0.5) / max(frames - 0.5, 0.5)) / 2
+
+
+def exact_octave_offset(tempo: float, reference: float) -> int:
+    """``tempo``'s octave offset from ``reference`` if it is a power-of-two multiple of it (other than 1), else 0.
+
+    "Exact" means within what the tracker can resolve: the two tempos' frame rounding added together
+    (:func:`tempo_resolution_octaves`), the only error a pure octave error carries. On 44 synthetic runs (120-198 BPM, the
+    same audio tracked at two levels) the worst octave error used 62 % of that bound, while a real 150 -> 70 BPM change is
+    0.0995 octaves off 2:1 against a bound of 0.031. Derived from the tracker's frame, not tuned to the samples.
+    """
+    offset = octave_offset(tempo, reference)
+    if offset == 0:
+        return 0
+    slack = tempo_resolution_octaves(tempo) + tempo_resolution_octaves(reference)
+    return offset if abs(math.log2(tempo / reference) - offset) <= slack else 0
+
+
+#: essentia's ``TempoTapDegara`` refuses a ``maxTempo`` less than ``minTempo + 20`` ("maxTempo should be larger than
+#: minTempo + 20"). Measured on the installed build: (52, 72) and (40, 60) are accepted, (59, 77) and (41, 60) are refused.
+_TRACKER_MIN_SPAN = 20
+
+
+def retrack_band(tempo: float) -> tuple[int, int]:
+    """The integer ``(minTempo, maxTempo)`` that confines ``RhythmExtractor2013`` to ``tempo`` and away from its 4:3 and 3:2
+    neighbours (:data:`_RETRACK_BAND_OCTAVES`), always a configuration the tracker accepts.
+
+    Below about 69 BPM that band is narrower than the tracker's minimum span (:data:`_TRACKER_MIN_SPAN`), so it is widened
+    evenly to it; below about 45 BPM the legal floor of 40 then lets the band reach the 4:3 level, which nothing narrower
+    can avoid. Clamped to the tracker's legal ranges.
+    """
+    low = math.ceil(tempo * 2.0**-_RETRACK_BAND_OCTAVES)
+    high = math.floor(tempo * 2.0**_RETRACK_BAND_OCTAVES)
+    short = _TRACKER_MIN_SPAN - (high - low)
+    if short > 0:
+        low, high = low - short // 2, high + short - short // 2
+    low = min(max(low, _TRACKER_MIN_TEMPO[0]), _TRACKER_MIN_TEMPO[1])
+    high = min(max(high, _TRACKER_MAX_TEMPO[0], low + _TRACKER_MIN_SPAN), _TRACKER_MAX_TEMPO[1])
+    return min(low, high - _TRACKER_MIN_SPAN), high
+
+
+def within_band(tempo: float, band: tuple[int, int]) -> bool:
+    """Whether ``tempo`` lies in ``band`` (a :func:`retrack_band`), allowing the tracker's own frame rounding at each edge.
+
+    A re-track is only trusted when both its readings pass: the band excludes the 2:3, 3:4, 4:3 and 3:2 levels of the
+    tempo it was aimed at (for every aim the fine pass can produce), so a reading outside it landed at another level.
+    """
+    slack = math.pow(2.0, tempo_resolution_octaves(tempo))
+    return band[0] / slack <= tempo <= band[1] * slack
+
+
+def octave_reference(tempos: Sequence[float]) -> float | None:
+    """The file's reference tempo: the median of ``tempos`` after folding each into the octave class of their median.
+
+    The plain median of a file whose windows split between two octaves can land BETWEEN the modes (83 and 166 BPM
+    windows, two each: 124.5), a tempo no window has. Folding every tempo into that median's class first (x 2**-k)
+    collapses the octave errors onto one mode, and the median of the folded values is that mode. Which octave wins is
+    still the plain median's class -- the track BPM's own rule -- so this decides no octave the median did not.
+
+    It only LABELS: a window outside this tempo's class is logged as an octave inconsistency, and none is moved toward
+    it. The median's octave was the one a listener did not hear on 2 of 3 judged samples (phaze-rozgt).
+    """
+    if not tempos:
+        return None
+    pivot = median(tempos)
+    return float(median(tempo / 2.0 ** octave_offset(tempo, pivot) for tempo in tempos))
+
+
+def tick_tempo(beats: Sequence[float]) -> float | None:
+    """The tempo one window's ticks are drawn at (60 / their median interval), or ``None`` under two ticks."""
+    interval = _median_interval(beats)
+    return 60.0 / interval if interval else None
+
+
 @dataclass(frozen=True)
 class StitchedBeatGrid:
     """The stitched grid: strictly ascending file-relative ``beats``, and the ``gaps`` left unfilled."""

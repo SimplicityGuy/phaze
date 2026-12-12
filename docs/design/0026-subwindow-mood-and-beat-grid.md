@@ -510,3 +510,165 @@ call, and flat peak RSS across repeated multi-chunk runs with the option on.
 **The general form** is §10's, with one addition. When turning secondary output on changes the code that produces
 primary output, the fallback for a secondary failure must be the primary path as it was without the option, not a
 skipped window.
+
+## 12. One tempo octave per window: reconciling the tracker's two calls (phaze-fe20e)
+
+Written by the implementing seat of phaze-fe20e; open to review except where an operator decision (2026-12-11 or
+2026-12-12, recorded on phaze-fe20e) is cited below.
+
+**The defect.** The fine pass calls `RhythmExtractor2013` twice per 30 s window: once on the window's own samples (its
+`bpm`) and once on a buffer pre-rolled by `BEAT_PREROLL_SEC` (its ticks). The tracker picks its metrical level per call,
+so the two calls over the same audio can read an exact octave apart. The window then stores a `bpm` at one octave and
+draws its ticks at the other. Measured on 11 samples: 39 of 1,786 windows, in 6 files.
+
+**What changed** (`services/analysis.py` `_retrack_off_octave_windows`, `services/beat_grid.py`):
+
+- A window is a target only when its two calls are an EXACT octave apart. `exact_octave_offset` accepts a power-of-two
+  ratio only within the two tempos' frame rounding (`tempo_resolution_octaves`, half a 512-sample frame step at
+  44.1 kHz). On the 44 synthetic runs, the worst true octave used 62 % of that bound. The pinned 150 to 70 BPM seam
+  (0.0995 octave off 2:1, bound 0.031) is correctly not an octave. A 3:2 split is never a target.
+- The kept reading is the FASTER of the two, and it uses nothing from any other window.
+- The target is re-measured, by the same `_measure_fine_window`, with a tracker confined to `retrack_band(aim)`. The band
+  is about ±log2(4/3)/2 octave around the kept reading, so the tracker cannot land on the 2:3, 3:4, 4:3 or 3:2 level.
+  The tracker places the ticks from the audio; nothing is doubled or halved arithmetically. Every aim the fine pass can
+  produce gets a band that excludes all four levels. Those aims are the faster of two readings within the native
+  tracker's 40 to 208 BPM, so roughly 80 to 216 BPM. Only the clamped bands, below 45 or above 240 BPM, cannot exclude
+  them, and no aim reaches those bands. Below about 69 BPM the band is widened evenly to 20 BPM, the narrowest the
+  installed essentia accepts (`TempoTapDegara` refuses `maxTempo < minTempo + 20`). A-long-4 found this limit: a
+  refused configuration that would have failed the whole file.
+- A re-measurement is used only when it can be trusted. The window keeps its first measurement, and a log line records
+  why, when any of these happens:
+  - the confined tracker cannot be built;
+  - the window cannot be decoded or measured;
+  - either re-tracked reading lands outside its band (`within_band`, which allows one frame of rounding at each edge);
+  - the first measurement was an **anchor** of §8's window selection (phaze-0xijg) and the re-track is not, so a
+    measured grid would otherwise be traded for a gap. One A-long-3 window did exactly that under an earlier, wider
+    version of the rule.
+- A low-confidence window is re-tracked like any other. Its `bpm` is stored either way. Its re-tracked ticks,
+  confidence and audibility go to `select_window_beats`, which decides, as it would for a first measurement, whether
+  they enter the grid.
+- Nothing else moves. A window whose two calls agree, at whatever octave, is kept as measured. A window outside the
+  file's octave class is logged as an octave inconsistency. That class comes from `octave_reference`, the folded median,
+  and it is used only for this label. No window is folded toward the file or its neighbours.
+
+**Operator decisions.** All were put on 2026-12-11 and 2026-12-12 by dispatcher t73 through AskUserQuestion. The durable record is the
+operator-decision comments on bead phaze-fe20e, and, for the listening result, on phaze-rozgt as well. Each entry
+below gives the question as put and the selected label.
+
+- 2026-12-11, listening test on click excerpts rendered at both candidate tempos. Selected: A-short-3 "~166 both, same
+  pulse"; A-short-4 "~180 both, same pulse"; B-opus "~160 both, same pulse". The file's majority (median) octave is
+  therefore the wrong one on 2 of the 3 judged samples.
+- 2026-12-11. Q: "Your listening answers: A-short-3 at ~166 (its majority, so correct), but A-short-4 at ~180 (its
+  majority reads 92) and B-opus at ~160 (its majority reads 80). On 2 of 3 files the majority octave is the WRONG one.
+  The earlier decision, 'Majority now, follow-up', would therefore actively fold A-short-4's correct 178 intro down to
+  90, and B-opus's correct 161 windows down to 80: consistent, but at the octave you don't hear. (The stored track BPM,
+  the median, is already at that wrong octave on both today.) What should phaze-fe20e do?" Selected: "Fix exact errors
+  only, no fold". This supersedes the earlier "Majority now, follow-up (Recommended)".
+- 2026-12-11. Q (excerpt): "... The proposed rule B' judges 'exact octave' by the tracker's frame resolution ... It
+  counts the two calls as disagreeing only when they are an exact octave apart, and it confines the re-track to a
+  narrow band so it can't land on a triplet level. The pinned 150->70 test still passes. Approve B' for whichever
+  octave choice you picked above?" Selected: "Approve B' (Recommended)".
+- 2026-12-11. Q: "phaze-fe20e: in 12 windows, the tracker's two passes over the same audio disagree by an exact octave.
+  Which reading should be kept? In the 5 of those windows that are in files you listened to, the FASTER reading matched
+  what you heard 5 of 5 times, the window's own bpm 3 of 5, and the other pass's beats 2 of 5. Choosing the faster
+  reading also moves the stored bpm up an octave in 6 windows, and the file's track BPM can shift slightly." Selected:
+  "Faster octave wins (Recommended)". The question counted 12 windows, from the samples measured by then. The final
+  count over 11 samples is 39.
+- 2026-12-12, criterion 4 narrowed. Q: "phaze-fe20e's criterion 4 asks for before/after tempo numbers on all 12
+  samples. 11 are done. B-webm can't be measured on this Mac: the UNCHANGED production decode (before any fe20e code
+  runs) aborted twice inside essentia's streaming decoder, after about 70 min, at 4.28 GiB peak memory. The same file
+  completed fine on [host-prod] in the phaze-dqwcv sample, so this looks like a Mac/essentia-build problem, not fe20e's.
+  Narrow criterion 4 to 11 samples?" Selected: "Accept 11 samples (Recommended)". The abort is phaze-tdz9k.
+- 2026-12-12, criterion 4 amended. Q: "fe20e's 11-sample results: every one of the 38 windows where the tracker's two
+  passes disagree by an exact octave was fixed; none failed or left its allowed range. Criterion 4 says the remaining
+  differences must be explained 'by gaps or real tempo changes only'. Two other kinds remain: whole sections at another
+  octave (for example A-short-4's 178 intro and B-opus's 161 windows, which you heard as right) and windows whose two
+  passes are split by a 3:2 ratio. Both are left as they are and labelled, as your 'Fix exact errors only, no fold' and
+  the approved rule B' require. Is that decision enough to cover them under criterion 4?" Selected: "Yes, covered".
+  The question was put on the measurement made before phaze-0xijg landed. It counted 38 windows; on the landed base
+  the count is 39, and every one was fixed.
+- Choosing the octave a listener hears for a whole file is phaze-rozgt, not this bead.
+
+**Measured before and after** on the 11 samples, with B-webm excluded as decided above. The measurement is local, on
+real essentia, on the tree that lands (phaze-0xijg included). "Before" is the production fine pass with the re-track
+patched out. "After" is the production `_retrack_off_octave_windows` applied to those same windows. Contiguous mean
+excludes gap intervals.
+
+| sample | track BPM | span-average | contiguous mean | gaps (count, s) | exact splits re-tracked |
+| --- | --- | --- | --- | --- | --- |
+| A-short-1 | 121.0 → 121.0 | 120.99 → 120.99 | 120.99 → 120.99 | 0 → 0 | 0 |
+| A-short-2 | 105.8 → 105.8 | no grid | no grid | (0 of 26 windows drawn) | 0 |
+| A-short-3 | 165.6 → 165.6 | 138.67 → 140.67 | 145.75 → 147.88 | 31 (72.5 s) → 31 (72.5 s) | 1 of 1 |
+| A-short-4 | 92.1 → 92.1 | 101.09 → 102.70 | 101.22 → 102.84 | 5 (5.1 s) → 5 (5.1 s) | 1 of 1 |
+| A-long-1 | 126.0 → 126.0 | 122.52 → 122.52 | 124.77 → 124.77 | 10 (68.6 s) → 10 (68.6 s) | 0 |
+| A-long-2 | 130.9 → 130.9 | 130.28 → 130.28 | 130.44 → 130.44 | 11 (10.9 s) → 11 (10.9 s) | 0 |
+| A-long-3 | 136.9 → 136.9 | 133.20 → 133.77 | 133.77 → 134.34 | 29 (58.0 s) → 29 (58.0 s) | 5 of 5 |
+| A-long-4 | 135.9 → 135.9 | 128.74 → 130.02 | 129.90 → 131.19 | 70 (278.2 s) → 74 (281.1 s) | 26 of 26 |
+| B-mkv | 141.1 → 143.4 | 122.89 → 126.14 | 129.72 → 133.18 | 14 (51.2 s) → 14 (51.2 s) | 3 of 3 |
+| B-mp4 | 108.2 → 108.2 | no grid | no grid | (0 of 23 windows drawn) | 0 |
+| B-opus | 80.1 → 80.1 | 98.13 → 100.13 | 101.07 → 103.14 | 8 (39.6 s) → 8 (39.6 s) | 3 of 3 |
+
+Every remaining difference between span-average and track BPM has a named cause:
+
+1. **Gaps.** Span-average counts gap time. A-short-2 and B-mp4 draw no window at all: no anchor, so §8's selection keeps
+   nothing. A-long-4 gained four seam gaps of 0.64 to 0.80 s next to re-tracked windows (phaze-dxk8k's one-beat seam
+   cause).
+2. **Real tempo changes.** In-class tick tempos span 97.5 to 178.2 BPM on A-long-3, 97.5 to 161.5 on A-long-4 and
+   136.0 to 184.6 on B-mkv.
+3. **Octave inconsistencies kept by decision** ("Fix exact errors only, no fold"; criterion 4 amended, "Yes,
+   covered"). These are windows whose two calls agree, at a level outside the file's class, kept and labelled. Drawn
+   ones:
+   - A-long-4: 76 (48 at 1:2, 28 at 2:3);
+   - A-long-3: 14 (9 at 2:3, 5 at 1:2);
+   - B-opus: 10 (all at 2:1: the 161 BPM windows the operator heard as right);
+   - B-mkv: 9 (1:2);
+   - A-short-3: 8 (7 at 1:2, 1 at 2:3);
+   - A-short-4: 7 (at 2:1: the 178 BPM intro the operator heard as right);
+   - A-long-1 and A-long-2: 2 each (1:2).
+
+   A further 9 such windows are not drawn.
+4. **Non-exact splits kept by rule B'** (same amendment). These are calls still apart by a ratio that is not an exact
+   octave:
+   - A-long-4: 15 (13 at 3:2 or 2:3, mostly 139.7 against 92.3; w79 at 1.714; w693 at 0.566);
+   - B-mkv: 2 (2:3 at 0.664 and 0.582);
+   - B-mp4: 2 (3:2);
+   - B-opus: 1 (2:3);
+   - A-short-2: 1 (1.836);
+   - A-long-1, A-long-2, A-long-3: one each at 0.555, 0.489 and 0.512. The last two are near 1:2 but beyond the two
+     tempos' frame rounding, so they are not counted as exact.
+
+B-mkv's track BPM moves because two windows' stored `bpm` moved from 84.0 up to their ticks' tempo (165.5 and 165.9).
+That is the shift the decision anticipated. B-mkv w2, a low-confidence window (0.76) with bpm 184.6 and ticks 92.3, is
+the one target phaze-0xijg added. Re-tracked, it reads 184.6 for both, at confidence 1.70.
+
+**Blast radius.** This changes the fine-pass path for every analyzed file. The target test runs on every file, and the
+output changes only for windows whose two calls are an exact octave apart: 39 of 1,786 windows on the 11 samples, in
+6 files. What currently works that this could break:
+
+- every other window's `bpm`, key and ticks, which stay untouched because only targets are re-measured;
+- the file's analysis itself: every failure of the re-track keeps the first measurement, and a refused tracker no
+  longer propagates.
+
+Its cost is one extra decode of the target windows: 109.9 s on A-long-4's 2,946 s fine pass, and 18.7 s on B-opus's
+57.2 s. The tests that prove it:
+
+- `tests/analyze/services/pipeline/test_beat_grid_octaves.py`:
+  - a file in one octave constructs no second tracker;
+  - no window is folded toward its neighbours;
+  - each keep-first path, including a refused tracker, a re-track outside its band and a lost anchor;
+  - a low-confidence split, which is re-tracked and handed to the selection;
+  - 3:2 is not an octave;
+  - every reachable band excludes the four triplet levels, and the real tracker accepts every band from 20 to 400 BPM.
+- On real essentia: `test_a_window_split_across_its_two_calls_is_reconciled_on_real_essentia` and its control,
+  `test_the_split_fixture_really_splits_without_the_fix`.
+- The pinned `test_beat_grid_real_essentia.py::test_a_tempo_drop_of_more_than_2x_at_a_seam_records_no_fake_gaps`.
+
+**Acceptance criterion 3** ("decided on real audio") is discharged in the way the operator accepted: committed
+real-essentia tests on generated audio, plus the recorded local measurements above, by sample label only.
+
+**The general form.** A tracker's parameters are part of its input domain. A value derived from data (here, a band
+from a tempo) must be checked against what the installed build accepts across the whole range the data can reach, not
+only at the values the first samples produced. A correction that re-measures must also check that the re-measurement
+landed where it aimed before trusting it, since a confined tracker can still answer at a neighbouring level. And when
+another change redefines a field the correction reads (here phaze-0xijg, after which `beats` no longer implies
+"confident"), the correction's guards must be restated in the field's new terms, not left to pass on the old ones.
