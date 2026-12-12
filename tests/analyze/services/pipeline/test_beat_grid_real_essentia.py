@@ -31,6 +31,7 @@ import wave
 import pytest
 
 from phaze.services.analysis import _analyze_fine_windows, _beat_grid_payload
+from phaze.services.beat_grid import MIN_AUDIBLE_SHARE
 
 
 if TYPE_CHECKING:
@@ -128,9 +129,14 @@ def test_without_the_pre_roll_the_same_seams_lose_a_beat(click_track: Path, monk
 def test_a_silent_middle_window_is_a_recorded_gap_and_no_beat_is_invented_in_it(silent_middle: Path) -> None:
     payload, windows = _grid(silent_middle)
     # The window is not digitally silent -- the decode leaks a few hundred edge samples across it -- so the
-    # extractor still reports a tempo, at very low confidence. Its ticks are not trusted.
-    assert windows[1].confidence < 1.0
-    assert windows[1].beats == ()
+    # extractor still reports a tempo, at very low confidence, and ticks it. Those ticks do not agree with the
+    # confident neighbours' tempo (measured 109.0 against 120.0 BPM, phaze-0xijg), so they never enter the grid.
+    assert windows[1].beat_confidence < 1.0
+    assert windows[1].beats, "the premise: the tracker DID tick the leaked edges, and the grid must still refuse them"
+    # Its pre-rolled tick call can even carry the previous window's 120 BPM on through the silence (once in 15 runs:
+    # 119.2 BPM, agreeing with both neighbours); the audio is not audible at those ticks (measured 0.00-0.02 of them,
+    # phaze-0xijg), so agreement cannot rescue them.
+    assert windows[1].beat_audible < MIN_AUDIBLE_SHARE
     assert len(payload["gaps"]) == 1
     gap_start, gap_end = payload["gaps"][0]
     assert gap_start <= 31.0

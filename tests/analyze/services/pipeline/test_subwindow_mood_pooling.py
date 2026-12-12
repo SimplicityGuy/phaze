@@ -309,7 +309,7 @@ def test_every_selected_mood_set_is_one_the_projection_orders() -> None:
 def test_the_result_dict_is_unchanged_unless_grids_are_requested() -> None:
     from phaze.services.analysis_windows import CoarseWindow, FineWindow
 
-    fine = [FineWindow(0, 0.0, 30.0, 120.0, "A minor", 1.0, beats=(0.5, 1.0, 1.5))]
+    fine = [FineWindow(0, 0.0, 30.0, 120.0, "A minor", 1.0, beats=(0.5, 1.0, 1.5), beat_confidence=1.0)]
     moods = tuple((0.1,) * len(MOOD_ORDER) for _ in range(2))
     coarse = [CoarseWindow(0, 0.0, 30.0, "happy", "house", 0.5, {"danceability": {}}, subwindow_moods=moods)]
     default = analysis_mod._assemble_analysis_result("f", fine, 1, coarse, 1)

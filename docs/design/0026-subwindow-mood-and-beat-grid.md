@@ -262,14 +262,93 @@ slower window as a gap. On real ticks, a 70 → 150 BPM jump lost 15 of 185 beat
 `test_a_tempo_drop_of_more_than_2x_at_a_seam_records_no_fake_gaps`. Tests: `test_real_ticks_lose_and_double_nothing_at_each_seam`, and
 `test_without_the_pre_roll_the_same_seams_lose_a_beat` as its control.
 
-**`MIN_BEAT_CONFIDENCE` = 1.0 (the implementer's decision, open to review).** A window whose tracker
-confidence is below 1.0 keeps its `bpm` but contributes no beats, and so leaves a recorded gap. 1.0 is
-essentia's own boundary for "low" confidence on the extractor's [0, 5.32] scale. The measurement behind it: on a
-window holding only a few leaked edge samples (a click track with its middle 30 s zeroed), the extractor returned
-39 confident-looking beats at tempo 80.3 BPM with confidence 0.19, while the clean windows of the same file scored
-3.94. What it drops: beats from sparse or ambient sections where the tracker is unsure. Those sections show as
-gaps rather than as a plausible-looking grid that is not there. What it does not touch: stored `bpm`. The threshold
-rests on this one measured pair; the first archive-wide re-analysis is the place to check it against real sets.
+**Which windows' ticks enter the grid (phaze-0xijg; replaces the confidence-only gate of phaze-0296l).** The old
+rule dropped every window whose tick call scored below `MIN_BEAT_CONFIDENCE` = 1.0, on the strength of one measured
+pair (a window of leaked edge clicks at 0.19 against clean windows at 3.94). On real music that confidence is not a
+measure of whether the ticks are right: phaze-s7e0y found windows at 0.26-0.87 ticking the tempo and count of their
+confident neighbours, and the gate recorded them as gaps. The rule now, in `beat_grid.select_window_beats`, an
+implementer's design (phaze-0xijg), open to review:
+
+- A window at or above `MIN_BEAT_CONFIDENCE` is an **anchor** and its ticks enter as they are, exactly as before.
+- A window below it is **kept** when its ticks agree with an adjacent kept window (index ±1): its tempo within
+  `TEMPO_AGREEMENT` = 3.5 % of the neighbour's, or of twice or half it (`TEMPO_MULTIPLES`), and its tick count within
+  `COUNT_AGREEMENT` = 10 % of what that tempo predicts over the window. Agreement propagates in both directions, so a
+  run of low-confidence windows is kept from an anchor at either end. A file with no anchor keeps nothing.
+- A window's tempo is the mean of its **dominant** intervals, those within `DOMINANT_BAND` = 8 % of the median. The
+  median alone is quantized to the 11.61 ms hop (2.8 % of a beat at 140 BPM); the mean of all intervals is pulled off
+  by holes and by stretches where an unsure tracker wandered (measured at 0.70-0.86 and 1.27-1.43 of the median). A
+  window kept by agreement enters **without the interior of those stretches**, which the stitcher records as gaps.
+- A window kept by agreement must also be **audible** (peak above -60 dBFS within 50 ms) at no fewer than
+  `MIN_AUDIBLE_SHARE` = 0.9 of its ticks. The tick call is pre-rolled into the previous window, and the tracker
+  carries that window's tempo on through silence: a near-silent synthetic window was once ticked at 119.2 BPM between
+  120 BPM neighbours. Measured audible share: 0.00-0.02 on that silence, 0.98-1.00 on every real window rescued.
+
+What was measured and refused. (1) *Own-call support*: whether the window's own, un-pre-rolled call ticks the same
+beats. On real music the two calls of a confident, second-tracker-confirmed window often lock to a different phase:
+31 of 66 confident windows of two steady files scored below 1.0, some 0.00, and allowing a half-beat offset still
+left confident, confirmed windows of B-opus at 0.00-0.03. (2) *Onset share* (essentia `OnsetRate`): it scored 0.02 on a synthetic window whose ticks were 97 % on the
+beat under noise, the live-recording case, so it would refuse real beats. (3) *Seam phase continuity*: too noisy
+between confident windows of the same music to use (phase error 0.25-0.38 of a beat at several seams).
+
+**Measured basis** (real essentia 2.1-beta6-dev through the real fine pass, macOS arm64; samples by label, read-only,
+the first 40 windows of A-long-4, every window of the rest). Independent reference: essentia `BeatTrackerDegara`, a
+different tracker, scored as the share of kept ticks within 70 ms of a Degara beat, against a control of the same
+ticks shifted by half a beat.
+
+| window | confidence | tick tempo | kept neighbour | kept? | beats in grid | grid tempo | Degara | shifted |
+|---|---|---|---|---|---|---|---|---|
+| B-mkv w7 | 0.77 | 139.4 | (via w8) | yes | 69 | 139.4 | 1.00 | 0.00 |
+| B-mkv w8 | 0.38 | 138.8 | 143.0 | yes | 56 | 137.5 | 0.89 | 0.00 |
+| B-mkv w14 | 0.87 | 142.7 | 144.1 | yes | 70 | 142.7 | 1.00 | 0.00 |
+| B-mkv w15 | 0.26 | 142.7 | 146.0 | yes | 60 | 142.7 | 0.42 | 0.35 |
+| A-short-3 w2 | 0.63 | 153.2 | 157.4 | yes | 62 | 153.1 | 1.00 | 0.00 |
+| A-short-3 w3 | 0.35 | 152.9 | 157.0 | yes | 65 | 154.9 | 1.00 | 0.00 |
+| A-short-3 w31 | 0.37 | 83.6 (half) | 169.1 | yes | 34 | 83.6 | 0.65 | 0.00 |
+| A-short-3 w37 | 0.75 | 172.8 | 173.5 | yes | 59 | 172.8 | 0.76 | 0.14 |
+
+Over the eleven windows the rule rescued on the four music files, Degara puts a median 0.76 of the kept ticks on its
+beats (minimum 0.38), against 0.00 for the shifted control. The grid's tempo in each rescued window is within 0-2.0
+BPM of the tracker's ticks there. **Not confirmed by Degara:** B-mkv w15 (0.42 against 0.35) and B-mkv w28, an
+outro kept at half its neighbours' tempo (0.38 against 0.31). The operator confirmed both by ear instead. Operator
+decision 2026-12-11, recorded on phaze-0xijg. Question as put: "phaze-0xijg rescues windows the old confidence check
+threw away. Two of them aren't confirmed by the second, independent tracker: B-mkv window 15, which the acceptance
+names, and B-mkv window 28 (an outro at half the neighbours' tempo). Please listen. [excerpt folder in the dev's
+git-ignored scratch] Each pair has clicks at the KEPT beats ('_kept') and the same clicks moved half a beat
+('_shifted'). Silence in the clicks means the rule trimmed that stretch to a gap. Control: B-mkv_w7_kept/_shifted, a
+confirmed window. Then w15 (455-475 s, 142.7 BPM) and w28 (840-860 s, 83.5 BPM). Which sound on the beat?" Answer as
+given: "w15 and w28 both on beat".
+
+Stays out: B-opus w0-2 and w43-45 (the erratic intro and outro; the nearest, w43, is 4.0 % off twice its neighbours'
+tempo) and A-long-4 w0 (96.5 against 130.0); also A-short-3 w7 (127.1 against 164.0/170.8, and Degara puts its ticks
+on the off-beat: 0.15 against 0.63 shifted) and B-mkv w20 (140.5 against 146.0, 3.8 %). Non-music A-short-2 (26
+windows) and B-mp4 (23) keep an empty grid: no window anchors. Steady music is untouched: A-short-1, A-short-4 and
+A-long-4 w1-39 produce the same grid as before.
+
+Confidence of kept and dropped windows over B-mkv, A-short-3, B-opus and A-long-4 (156 windows with ticks): kept 146
+(confidence 0.26-3.87, median 2.77, 11 of them below 1.0); dropped 10 (0.32-0.88, median 0.48). The old gate kept 135
+and dropped 21. Grids: B-mkv 1,384 → 1,741 beats, gap time 182.6 → 51.2 s, gaps 5 → 14 (the trimmed stretches);
+A-short-3 2,622 → 2,842 beats, 164.1 → 72.5 s, gaps 23 → 31; B-opus and A-long-4 unchanged.
+
+Synthetic, committed (`test_beat_grid_low_confidence_real_essentia.py`, real essentia on generated audio): a window of
+clicks under noise at confidence 0.55, 97 % on the beat, is kept with no gap; one the tracker locked to 145.1 BPM is a
+gap; noise between music is a gap; noise alone is an empty grid. The silent-middle case is in
+`test_beat_grid_real_essentia.py`. The arithmetic is pinned in `test_beat_grid_window_selection.py`. Known limit,
+measured: a window ticking 79-80 % on the beat at its neighbours' dominant tempo is kept, wandering stretches
+trimmed, the same quality as the real windows above. Side finding: the tracker is not repeatable on near-silent audio
+within one process (bead phaze-5qqxn).
+
+Real audio as acceptance evidence. Operator decision 2026-12-11, recorded on phaze-0xijg. Question as put: "Each
+bead's acceptance asks for a test on REAL audio or real music, but archive audio can't be committed. All three
+developers propose the same substitute: committed tests that run the real beat tracker on generated audio with known
+beat times (steady, degraded, octave-ambiguous, erratic, silent, noise), plus before/after measurements on the real
+sample files, recorded on each bead and in ADR 0026 by label only. Accept that substitute for 'test on real audio'?" (its "ADR 0026" is this record, 0026-subwindow-mood-and-beat-grid.md)
+Answer as given: "Accept for all three".
+
+Blast radius (CLAUDE.md rule 4): this changes the grid of every file re-analysed with grids (the phaze-dqwcv full run
+rewrites all of them). What currently works that it could break: non-music keeping an empty grid, and steady music
+keeping every window. The tests that prove they still work: `test_a_file_with_no_confident_window_has_an_empty_grid`
+(and the A-short-2 / B-mp4 measurement above) and `test_a_low_confidence_window_whose_ticks_are_on_the_beat_is_kept_with_no_gap`
+(and A-short-1, A-short-4, A-long-4 above, unchanged). Stored `bpm` is untouched.
 
 **Silent coarse windows have no sub-window rows.** A coarse window with no analyzable signal runs no mood graph,
 so there is no patch matrix to pool: it contributes no `analysis_subwindow` rows at all, rather than rows of NULL
