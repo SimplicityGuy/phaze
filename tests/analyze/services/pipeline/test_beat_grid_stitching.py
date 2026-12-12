@@ -145,8 +145,8 @@ def test_a_modest_tempo_change_across_a_seam_loses_no_beat() -> None:
 
 def test_the_payload_grid_is_strictly_ascending_at_stored_precision() -> None:
     windows = [
-        FineWindow(0, 0.0, 30.0, 120.0, None, 1.0, beats=tuple(_train(0.0, 30.0, origin=0.001))),
-        FineWindow(1, 30.0, 60.0, 120.0, None, 1.0, beats=tuple(_train(30.0, 60.0, origin=0.001))),
+        FineWindow(0, 0.0, 30.0, 120.0, None, 1.0, beats=tuple(_train(0.0, 30.0, origin=0.001)), beat_confidence=1.0),
+        FineWindow(1, 30.0, 60.0, 120.0, None, 1.0, beats=tuple(_train(30.0, 60.0, origin=0.001)), beat_confidence=1.0),
     ]
     payload = _beat_grid_payload(windows)
     beats = payload["beats"]
@@ -158,8 +158,8 @@ def test_the_payload_grid_is_strictly_ascending_at_stored_precision() -> None:
 
 def test_the_payload_orders_windows_by_start_and_a_silent_window_leaves_a_gap() -> None:
     windows = [
-        FineWindow(2, 60.0, 90.0, 120.0, None, 1.0, beats=tuple(_train(60.0, 90.0))),
-        FineWindow(0, 0.0, 30.0, 120.0, None, 1.0, beats=tuple(_train(0.0, 30.0))),
+        FineWindow(2, 60.0, 90.0, 120.0, None, 1.0, beats=tuple(_train(60.0, 90.0)), beat_confidence=1.0),
+        FineWindow(0, 0.0, 30.0, 120.0, None, 1.0, beats=tuple(_train(0.0, 30.0)), beat_confidence=1.0),
         FineWindow(1, 30.0, 60.0, None, None, 0.0),  # silent: bpm None, no beats
     ]
     payload = _beat_grid_payload(windows)
@@ -178,13 +178,18 @@ def test_a_fine_window_carries_its_ticks_as_file_relative_seconds() -> None:
     assert measured.bpm == 120.0  # the tick change did not touch the tempo
 
 
-def test_a_low_confidence_window_keeps_its_bpm_but_contributes_no_beats() -> None:
+def test_a_low_confidence_window_keeps_its_bpm_and_its_ticks_for_the_file_level_decision() -> None:
+    # phaze-0xijg: the measurement no longer gates on confidence; it records the ticks and the confidence of the call
+    # that ticked them, and _beat_grid_payload decides per file (beat_grid.select_window_beats).
     rhythm = MagicMock(return_value=(88.9, np.array([0.7, 1.4, 2.1], dtype=np.float32), 0.19, None, None))
     key = MagicMock(return_value=("A", "minor", 0.9))
     measured = _measure_fine_window(rhythm, key, (1, 30.0, 60.0), {1: np.full(1000, 0.1, dtype=np.float32)}, MagicMock())
     assert measured is not None
     assert measured.bpm == 88.9
-    assert measured.beats == ()
+    assert measured.beats == pytest.approx((30.7, 31.4, 32.1))
+    assert measured.beat_confidence == pytest.approx(0.19)
+    # Alone in its file it has no confident neighbour to agree with, so it adds nothing to the grid.
+    assert _beat_grid_payload([measured]) == {"beats": [], "gaps": []}
 
 
 def test_a_silent_fine_window_has_no_beats_and_never_calls_the_extractor() -> None:

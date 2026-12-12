@@ -229,7 +229,7 @@ def test_a_sub_window_combine_error_keeps_the_coarse_window(monkeypatch: pytest.
 
 
 def _windows() -> tuple[list[FineWindow], list[CoarseWindow]]:
-    fine = [FineWindow(0, 0.0, 30.0, 120.0, "A minor", 1.0, beats=(0.5, 1.0, 1.5))]
+    fine = [FineWindow(0, 0.0, 30.0, 120.0, "A minor", 1.0, beats=(0.5, 1.0, 1.5), beat_confidence=1.0)]
     moods = tuple((0.1,) * len(MOOD_ORDER) for _ in range(2))
     coarse = [CoarseWindow(0, 0.0, 30.0, "happy", "house", 0.5, {"danceability": {}}, subwindow_moods=moods)]
     return fine, coarse

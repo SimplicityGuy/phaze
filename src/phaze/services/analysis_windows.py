@@ -38,6 +38,12 @@ class FineWindow:
     # Deliberately NOT in as_payload_dict: the per-window payload is unchanged, and the stitched
     # per-file grid travels separately (phaze-0296l).
     beats: tuple[float, ...] = ()
+    # Confidence of the tracker call that produced ``beats`` (the pre-rolled tick call when there is one). Whether
+    # the ticks enter the grid is decided per FILE, from this and the neighbouring windows (phaze-0xijg;
+    # beat_grid.select_window_beats). Not in as_payload_dict either.
+    beat_confidence: float = 0.0
+    # Share of those ticks at which the window's audio is audible (phaze-0xijg; beat_grid.MIN_AUDIBLE_SHARE).
+    beat_audible: float = 0.0
 
     def as_payload_dict(self) -> dict[str, Any]:
         """Serialize to a plain dict ready for AnalysisWindowPayload(**w)."""

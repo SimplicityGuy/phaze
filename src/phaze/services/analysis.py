@@ -100,9 +100,12 @@ from phaze.services.analysis_windows import (
     iter_subwindows,
 )
 from phaze.services.beat_grid import (
+    AUDIBLE_FLOOR,
+    AUDIBLE_RADIUS_SEC,
     BEAT_PREROLL_SEC,
-    MIN_BEAT_CONFIDENCE,
     SEAM_TOLERANCE_SEC,
+    WindowTicks,
+    select_window_beats,
     stitch_beat_grid,
     stored_beat_grid,
     to_stored_precision,
@@ -1179,6 +1182,24 @@ def _has_analyzable_signal(audio: Any) -> bool:
     return bool(np.max(np.abs(audio), initial=0.0) > 1e-5)
 
 
+def _audible_tick_share(audio: Any, origin_sec: float, ticks: tuple[float, ...]) -> float:
+    """Share of ``ticks`` (file-relative seconds) at which ``audio`` (starting at ``origin_sec``) is audible.
+
+    A tick is audible when the peak within :data:`~phaze.services.beat_grid.AUDIBLE_RADIUS_SEC` of it exceeds
+    :data:`~phaze.services.beat_grid.AUDIBLE_FLOOR` (-60 dBFS). ``0.0`` with no ticks. The window's selection uses it
+    to refuse ticks the tracker carried through silence (phaze-0xijg).
+    """
+    if not ticks:
+        return 0.0
+    radius = round(AUDIBLE_RADIUS_SEC * _FINE_SAMPLE_RATE)
+    audible = 0
+    for tick in ticks:
+        centre = round((tick - origin_sec) * _FINE_SAMPLE_RATE)
+        around = audio[max(0, centre - radius) : max(0, centre + radius + 1)]
+        audible += bool(np.max(np.abs(around), initial=0.0) > AUDIBLE_FLOOR)
+    return audible / len(ticks)
+
+
 def _measure_fine_window(
     rhythm_extractor: Any,
     key_extractor: Any,
@@ -1232,6 +1253,7 @@ def _measure_fine_window(
             except Exception:
                 record_grid_drop("fine_ticks", f"fine window {idx} [{start}, {end}) beat ticks", exc_info=True)
                 beat_ticks, beat_confidence = (), 0.0
+        beats = _owned_ticks(beat_ticks, tick_origin, start)
         return FineWindow(
             window_index=idx,
             start_sec=start,
@@ -1240,8 +1262,10 @@ def _measure_fine_window(
             musical_key=f"{key} {scale}" if _strength > 0.0 else None,
             confidence=float(confidence),
             # Window-relative ticks -> file-relative seconds. Python floats, so no essentia array
-            # outlives the window (phaze-0296l).
-            beats=_owned_ticks(beat_ticks, tick_origin, start) if beat_confidence >= MIN_BEAT_CONFIDENCE else (),
+            # outlives the window (phaze-0296l). Kept whatever the confidence: _beat_grid_payload decides (phaze-0xijg).
+            beats=beats,
+            beat_confidence=float(beat_confidence),
+            beat_audible=_audible_tick_share(full, start - lead, beats),
         )
     except Exception:  # per-window failure isolation: skip, never fail the file
         on_skip(idx, start, end, True)
@@ -2015,11 +2039,19 @@ def _beat_grid_payload(fine_windows: list[FineWindow]) -> dict[str, Any]:
 
     Positions are rounded BEFORE stitching, so "strictly ascending" and "no duplicate at the seam"
     are judged on the values that will actually be stored. Silent or failed windows add no beats and
-    are left as recorded gaps, never interpolated.
+    are left as recorded gaps, never interpolated, and so does a low-confidence window whose ticks do not
+    agree with a kept neighbour (:func:`~phaze.services.beat_grid.select_window_beats`, phaze-0xijg).
     """
-    stitched = stitch_beat_grid(
-        tuple(to_stored_precision(beat) for beat in window.beats) for window in sorted(fine_windows, key=lambda w: w.start_sec)
+    ordered = sorted(fine_windows, key=lambda w: w.start_sec)
+    selected = select_window_beats(
+        [
+            WindowTicks(
+                w.window_index, w.start_sec, w.end_sec, tuple(to_stored_precision(beat) for beat in w.beats), w.beat_confidence, w.beat_audible
+            )
+            for w in ordered
+        ]
     )
+    stitched = stitch_beat_grid(selected)
     return {
         "beats": stored_beat_grid(stitched.beats),
         "gaps": [[to_stored_precision(start), to_stored_precision(end)] for start, end in stitched.gaps],
