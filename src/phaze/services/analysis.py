@@ -103,12 +103,19 @@ from phaze.services.beat_grid import (
     AUDIBLE_FLOOR,
     AUDIBLE_RADIUS_SEC,
     BEAT_PREROLL_SEC,
+    MIN_BEAT_CONFIDENCE,
     SEAM_TOLERANCE_SEC,
     WindowTicks,
+    exact_octave_offset,
+    octave_offset,
+    octave_reference,
+    retrack_band,
     select_window_beats,
     stitch_beat_grid,
     stored_beat_grid,
+    tick_tempo,
     to_stored_precision,
+    within_band,
 )
 from phaze.services.grid_drops import record_grid_drop, tally_grid_drops
 from phaze.telemetry import instruments as telemetry, tracing as otel
@@ -1509,7 +1516,186 @@ def _analyze_fine_windows(
                 # rather than the peak plus a transient the trim was about to return.
                 _record_chunk_peak_rss("fine")
                 telemetry.add("phaze.analysis.chunks", 1, tier="fine")
+        if beats:
+            fine_windows = _retrack_off_octave_windows(file_path, fine_windows, natural, key_extractor, signals)
     return fine_windows, total
+
+
+def _off_octave(window: FineWindow, reference: float) -> bool:
+    """Whether the window's bpm, or the tempo its ticks are drawn at, sits outside ``reference``'s octave class."""
+    tempos = (window.bpm, tick_tempo(window.beats))
+    return any(tempo is not None and octave_offset(tempo, reference) != 0 for tempo in tempos)
+
+
+def _is_anchor(window: FineWindow) -> bool:
+    """Whether ``window``'s ticks enter the grid on their own confidence (an anchor of :func:`beat_grid.select_window_beats`)."""
+    return window.beat_confidence >= MIN_BEAT_CONFIDENCE and len(window.beats) > 0
+
+
+def _winning_tempo(bpm: float, ticks: float) -> float:
+    """Which of a window's two readings, an exact octave apart, is kept: the FASTER one.
+
+    Operator decision, 2026-12-11, put through dispatcher t73. Question as put: "phaze-fe20e: in 12 windows, the tracker's
+    two passes over the same audio disagree by an exact octave. Which reading should be kept? In the 5 of those windows
+    that are in files you listened to, the FASTER reading matched what you heard 5 of 5 times, the window's own bpm 3 of
+    5, and the other pass's beats 2 of 5. Choosing the faster reading also moves the stored bpm up an octave in 6 windows,
+    and the file's track BPM can shift slightly." Selected: "Faster octave wins (Recommended)". Durable record: the
+    operator-decision comments on bead phaze-fe20e. It uses nothing from any other window, so it is not the file's
+    majority; which octave a listener hears for a whole file is phaze-rozgt.
+    """
+    return max(bpm, ticks)
+
+
+def _split_octave_aim(window: FineWindow) -> float | None:
+    """The tempo to re-track ``window`` at, if its two tracker calls are an exact octave apart; else ``None``.
+
+    The bpm (the window's own samples) and the ticks (the same tracker on the pre-rolled buffer) are two readings of the
+    SAME audio, so an exact octave between them is the tracker's own error, whatever the rest of the file reads. "Exact" is
+    :func:`beat_grid.exact_octave_offset`: within the tracker's frame resolution, so a 3:2 split is not one.
+    """
+    ticks = tick_tempo(window.beats)
+    if window.bpm is None or ticks is None or exact_octave_offset(window.bpm, ticks) == 0:
+        return None
+    return _winning_tempo(window.bpm, ticks)
+
+
+def _log_octave_inconsistencies(file_path: str, fine_windows: list[FineWindow], reference: float | None) -> None:
+    """Record every window outside the file's octave class, labelled: kept as measured, never silently folded.
+
+    ``reference`` is ``None`` only for a file with no window bpm at all, which has no class to be outside of.
+    """
+    if reference is None:
+        return
+    for window in fine_windows:
+        if not _off_octave(window, reference):
+            continue
+        ticks = tick_tempo(window.beats)
+        log.warning(
+            "octave inconsistency: fine window %d [%.1f, %.1f) of %s reads bpm %s, ticks %s BPM, outside the file's %.1f BPM "
+            "octave class: kept as measured",
+            window.window_index,
+            window.start_sec,
+            window.end_sec,
+            file_path,
+            window.bpm,
+            None if ticks is None else round(ticks, 1),
+            reference,
+        )
+
+
+def _retrack_off_octave_windows(
+    file_path: str,
+    fine_windows: list[FineWindow],
+    natural: list[tuple[int, float, float]],
+    key_extractor: Any,
+    signals: AnalysisSignals,
+) -> list[FineWindow]:
+    """Reconcile every window whose two tracker calls are an exact octave apart, and label every window off the file's octave
+    (phaze-fe20e).
+
+    ``RhythmExtractor2013`` picks its metrical level per call. The fine pass calls it twice per window -- on the window's own
+    samples for the bpm, on the buffer pre-rolled by :data:`beat_grid.BEAT_PREROLL_SEC` for the ticks -- and the two can
+    land an octave apart: a bpm of 80 beside a grid drawn at 161. Such a window, and only such a window, is corrected
+    (operator decision cited on phaze-fe20e, 2026-12-11: "Fix exact errors only, no fold"). It is decoded again and measured
+    by the SAME :func:`_measure_fine_window`, with a tracker whose ``minTempo``/``maxTempo`` are
+    :func:`beat_grid.retrack_band` of the kept reading (:func:`_split_octave_aim`): narrow enough to exclude 4:3 and 3:2,
+    so the tracker cannot trade an octave error for a triplet one. The tracker itself places the ticks from the audio;
+    nothing is doubled or halved arithmetically, so no beat is invented and none is dropped by guessing a phase. Both calls
+    now run in one band, so the window's bpm and ticks agree. Its key is measured again on the same samples: unchanged.
+
+    No window is moved toward the file's octave or its neighbours': which octave a listener hears is not something the
+    tracker's numbers tell (phaze-rozgt). A window whose calls agree, at whatever octave, is kept as measured, and every
+    window outside the file's octave class -- the class of the median-based :func:`beat_grid.octave_reference` -- is
+    logged as a labelled octave inconsistency, so none is drawn at another density silently.
+
+    The re-decode is chunk-bounded exactly like the pass above (D-07): at most :data:`_FINE_CHUNK_WINDOWS` windows held
+    at once, each chunk gated at its last window unless it holds the file's final window. A file with no split window
+    decodes nothing more. A window that cannot be re-measured keeps its first measurement, and so does one whose re-track
+    falls under the beat-confidence gate where the first measurement was an anchor (:func:`_is_anchor`): a correction
+    never trades an anchor's beats for a gap. A low-confidence window is re-tracked like any other -- its bpm is stored
+    either way -- and its re-tracked ticks, confidence and audibility go to :func:`beat_grid.select_window_beats`
+    (phaze-0xijg), which decides as it would for a first measurement whether they enter the grid.
+    """
+    reference = octave_reference([w.bpm for w in fine_windows if w.bpm is not None and w.confidence != 0.0])
+    aims = {w.window_index: aim for w in fine_windows if (aim := _split_octave_aim(w)) is not None}
+    targets = [(w.window_index, w.start_sec, w.end_sec) for w in fine_windows if w.window_index in aims]
+    if not targets:
+        _log_octave_inconsistencies(file_path, fine_windows, reference)
+        return fine_windows
+    log.info(
+        "%s: %d of %d fine windows read an octave apart in their two tracker calls; re-tracking them", file_path, len(targets), len(fine_windows)
+    )
+    # One confined tracker per band, built once: windows aimed alike share one.
+    trackers: dict[tuple[int, int], Any] = {}
+
+    def _tracker(idx: int) -> Any:
+        band = retrack_band(aims[idx])
+        if band not in trackers:
+            trackers[band] = es.RhythmExtractor2013(method="multifeature", minTempo=band[0], maxTempo=band[1])
+        return trackers[band]
+
+    remeasured: dict[int, FineWindow] = {}
+
+    def _not_retracked(idx: int, start: float, end: float, exc_info: bool = True) -> None:
+        log.warning(
+            "fine window %d [%.1f, %.1f) of %s: its two tracker calls stay an octave apart, it could not be re-tracked",
+            idx,
+            start,
+            end,
+            file_path,
+            exc_info=exc_info,
+        )
+
+    first = {w.window_index: w for w in fine_windows}
+    last_natural = natural[-1][0]
+    for chunk in _chunked(targets, _FINE_CHUNK_WINDOWS):
+        signals.beat("fine_octave", len(remeasured), len(targets))
+        spans = [(idx, max(0.0, start - BEAT_PREROLL_SEC), end) for idx, start, end in chunk]
+        decoded = _decode_windows(
+            file_path,
+            _FINE_SAMPLE_RATE,
+            spans,
+            _own_span_reporter(chunk, _not_retracked),
+            stop_at_sec=None if chunk[-1][0] == last_natural else chunk[-1][2],
+            on_beat=lambda: signals.beat("fine_octave", len(remeasured), len(targets)),
+        )
+        for span in chunk:
+            try:
+                tracker = _tracker(span[0])
+            except Exception:  # a tracker the build refuses costs this window its correction, never the file its analysis
+                _not_retracked(*span)
+                continue
+            measured = _measure_fine_window(tracker, key_extractor, span, decoded, _not_retracked, BEAT_PREROLL_SEC)
+            if measured is None:
+                continue  # no audio, or a failed measurement: either way already reported through _not_retracked
+            if _is_anchor(first[measured.window_index]) and not _is_anchor(measured):
+                log.info(
+                    "fine window %d of %s: the re-track's ticks fell under the beat-confidence gate; kept as first measured",
+                    measured.window_index,
+                    file_path,
+                )
+                continue
+            band = retrack_band(aims[span[0]])
+            ticks = tick_tempo(measured.beats)
+            if measured.bpm is None or not within_band(measured.bpm, band) or (ticks is not None and not within_band(ticks, band)):
+                log.warning(
+                    "fine window %d [%.1f, %.1f) of %s: the re-track aimed at %.1f BPM read bpm %s, ticks %s BPM, outside its %s band;"
+                    " kept as first measured",
+                    *span,
+                    file_path,
+                    aims[span[0]],
+                    measured.bpm,
+                    None if ticks is None else round(ticks, 1),
+                    band,
+                )
+                continue
+            remeasured[measured.window_index] = measured
+            signals.beat("fine_octave", len(remeasured), len(targets))
+        decoded.clear()
+        _malloc_trim()
+    result = [remeasured.get(w.window_index, w) for w in fine_windows]
+    _log_octave_inconsistencies(file_path, result, reference)
+    return result
 
 
 def _make_span_reporter(
