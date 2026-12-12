@@ -277,6 +277,21 @@ def test_a_split_window_is_retracked_in_a_narrow_band_around_the_kept_reading(mo
     assert [w.bpm for w in (windows[0], windows[2])] == [120.0, 120.0]
 
 
+def test_a_retracked_windows_lead_ticks_come_from_the_confined_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``lead_beats`` is joined to ``beats``, so both must come from one tracker run (phaze-dxk8k on top of phaze-fe20e).
+
+    Window 1's first run ticks at 0.5 s and its bpm reads an octave faster, so it is re-tracked at 0.25 s.
+    """
+    windows, constructed, _decodes = _scripted_fine_pass(monkeypatch, {0: (240.0, 0.25), 1: (240.0, 0.5), 2: (240.0, 0.25)})
+    retracked = windows[1]
+    confined = 60.0 / math.sqrt(constructed[1]["minTempo"] * constructed[1]["maxTempo"])  # the scripted tracker answers at the band centre
+    assert confined < 0.3
+    assert np.diff(retracked.beats) == pytest.approx(confined, abs=0.005)
+    assert len(retracked.lead_beats) >= 5  # the first run's 0.5 s ticks would put at most three in the zone
+    assert np.diff(retracked.lead_beats) == pytest.approx(confined, abs=0.005)
+    assert retracked.lead_beats[-1] < retracked.beats[0]
+
+
 def test_the_kept_reading_uses_nothing_but_the_window_itself() -> None:
     """The faster reading wins (operator decision 2026-12-11, cited on phaze-fe20e), and the choice is a function of the window's two
     readings alone: not the file's majority."""

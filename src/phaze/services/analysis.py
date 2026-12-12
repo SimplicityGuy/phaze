@@ -105,8 +105,10 @@ from phaze.services.beat_grid import (
     BEAT_PREROLL_SEC,
     MIN_BEAT_CONFIDENCE,
     SEAM_TOLERANCE_SEC,
+    SEAM_ZONE_SEC,
     WindowTicks,
     exact_octave_offset,
+    join_seam,
     octave_offset,
     octave_reference,
     retrack_band,
@@ -1273,12 +1275,23 @@ def _measure_fine_window(
             beats=beats,
             beat_confidence=float(beat_confidence),
             beat_audible=_audible_tick_share(full, start - lead, beats),
+            lead_beats=_lead_ticks(beat_ticks, tick_origin, start),
         )
     except Exception:  # per-window failure isolation: skip, never fail the file
         on_skip(idx, start, end, True)
         return None
     finally:
         del buf, full
+
+
+def _lead_ticks(ticks: Any, origin_sec: float, start_sec: float) -> tuple[float, ...]:
+    """File-relative ticks in the seam zone BEFORE the window's own ticks: ``[start - SEAM_ZONE_SEC, start - SEAM_TOLERANCE_SEC)``.
+
+    They are the previous window's tail as THIS window's tracker run saw it, with its own phase. They are never
+    part of the grid on their own: ``beat_grid.join_seam`` may choose one as the first beat after a seam.
+    """
+    low, high = start_sec - SEAM_ZONE_SEC, start_sec - SEAM_TOLERANCE_SEC
+    return tuple(t for t in (origin_sec + float(tick) for tick in ticks) if low <= t < high)
 
 
 def _owned_ticks(ticks: Any, origin_sec: float, start_sec: float) -> tuple[float, ...]:
@@ -2237,7 +2250,14 @@ def _beat_grid_payload(fine_windows: list[FineWindow]) -> dict[str, Any]:
             for w in ordered
         ]
     )
-    stitched = stitch_beat_grid(selected)
+    # The join works on the SELECTED windows: an unselected (gapped) neighbour is empty here, which keeps the hard cut.
+    own = [list(ticks) for ticks in selected]
+    lead = [[to_stored_precision(beat) for beat in window.lead_beats] for window in ordered]
+    for i in range(len(ordered) - 1):
+        # Only windows that touch: a missing window between two leaves a real gap that no join may bridge.
+        if ordered[i + 1].window_index == ordered[i].window_index + 1:
+            own[i], own[i + 1] = join_seam(own[i], lead[i + 1], own[i + 1], ordered[i].end_sec)
+    stitched = stitch_beat_grid(own)
     return {
         "beats": stored_beat_grid(stitched.beats),
         "gaps": [[to_stored_precision(start), to_stored_precision(end)] for start, end in stitched.gaps],
