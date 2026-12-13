@@ -44,6 +44,10 @@ class FineWindow:
     beat_confidence: float = 0.0
     # Share of those ticks at which the window's audio is audible (phaze-0xijg; beat_grid.MIN_AUDIBLE_SHARE).
     beat_audible: float = 0.0
+    # The window's own pre-roll ticks from SEAM_ZONE_SEC before its start up to (not including) the ticks ``beats``
+    # keeps: what the tracker saw of the previous window's tail. Used only to choose the join at the seam
+    # (beat_grid.join_seam, phaze-dxk8k); empty for a window with no pre-roll or no trusted ticks.
+    lead_beats: tuple[float, ...] = ()
 
     def as_payload_dict(self) -> dict[str, Any]:
         """Serialize to a plain dict ready for AnalysisWindowPayload(**w)."""

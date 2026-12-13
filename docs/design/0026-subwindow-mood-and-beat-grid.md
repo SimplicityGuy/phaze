@@ -242,6 +242,81 @@ Cost: one extra tracker call on a 34 s buffer for every window but the first, an
 window, so the chunk's PCM bound is unchanged for practical purposes. `gaps` stays for real gaps: silence and
 undetectable sections.
 
+**A seam beat the pre-roll still loses, and the join that recovers it (phaze-dxk8k).** The 4 s pre-roll was measured
+on a click track. On real music one beat is still missing at some seams: a gap of 0.7-0.9 s at a multiple of 30 s,
+one beat long. Root cause, read from the ticks of the real tracker on real samples (by label; gate switched off so
+only the seam logic varies): two things happen together. (1) `RhythmExtractor2013` never ticks the last beat of its
+buffer, so window w misses the beat on its end seam (the pre-roll cured only the head). (2) Window w+1's ticks come
+from its own tracker run, whose phase differs from w's by 0.03-0.25 s, so the seam beat can sit just below w+1's
+ownership floor of `start - SEAM_TOLERANCE_SEC` (one A-short-3 seam: w's last tick at 119.47 s, w+1 ticks the beat at
+119.87 s against a floor of 119.9 s, its first kept tick 120.25 s). Neither window owns the beat. No fixed cut fixes it:
+ownership boundaries swept from -0.2 s to +0.1 s left between 1 and 26 seams short on A-short-3, and a 4 s post-roll
+(tick buffer past the window end) closed some seams but changed the tracker's own tempo and octave choices on B-mkv
+(1853 to 1772 beats, 1 to 13 short gaps), so it was dropped: a seam fix must not change which beats the tracker finds
+away from the seams.
+
+The fix chooses the join per seam, from ticks both windows already have. `FineWindow.lead_beats` keeps the next
+window's own pre-roll ticks from `SEAM_ZONE_SEC` = 1.5 s before its start (measured, then discarded until now), and
+`beat_grid.join_seam` picks, where the hard cut would record a gap (a step wider than `GAP_FACTOR` x the wider local
+interval), the pair (last tick of w, first tick of w+1) in the zone whose spacing best fits the local interval. A
+seam that records no gap is not touched (a join chosen by interval fit on a 150 to 70 BPM click track dropped three
+real beats), and a seam next to a window with fewer than two ticks (silent, gated, failed) keeps the hard cut, so
+no tick is extended into a real gap. No decode, no tracker call and no stored field is added.
+
+Measured on the 12 sample files, tracker output from the current fine-pass geometry, gate off, files longer than
+20 minutes cut to their first 20 minutes (A-long-1 to A-long-4; B-webm was run whole). "Seam gaps" are gaps under 2 s
+that contain a multiple of 30 s. Beats farther than 1.7 s from any seam are identical set for set before and after on
+all 12.
+
+| sample | seam gaps before | after | beats before | after |
+|---|---|---|---|---|
+| A-short-1 | 0 | 0 | 527 | 527 |
+| A-short-2 | 6 | 0 | 1344 | 1351 |
+| A-short-3 | 6 | 0 | 2993 | 2998 |
+| A-short-4 | 6 | 2 | 2892 | 2896 |
+| A-long-1 | 1 | 0 | 2515 | 2516 |
+| A-long-2 | 3 | 0 | 2609 | 2612 |
+| A-long-3 | 2 | 0 | 2632 | 2634 |
+| A-long-4 | 2 | 0 | 2580 | 2582 |
+| B-mkv | 1 | 0 | 1853 | 1854 |
+| B-mp4 | 8 | 1 | 1114 | 1121 |
+| B-opus | 7 | 0 | 2350 | 2358 |
+| B-webm | 56 | 9 | 35182 | 35229 |
+
+The gaps that remain are not lost beats. On A-short-4 the two remaining gaps (269.68 to 270.7 s, 329.80 to 330.82 s)
+are windows whose tracker phases differ by 0.33 s on a 0.66 s beat: w ticks 269.68, w+1 ticks 270.01 and 270.70, and
+the pair 269.68 / 270.01 is the same beat seen from two phases, which the duplicate rule must drop. That is a
+half-beat phase slip between two tracker runs, left recorded as a gap. Reconciling phase between windows is a
+different fix. The 15 other short gaps on A-short-3 are tempo-octave regions, unchanged by this fix (phaze-fe20e).
+Tests: `test_beat_grid_seam_join.py` (the pure join on the measured tick patterns; real essentia on generated
+120 BPM drums, with the join switched off as control, which leaves a seam gap on the same audio). The operator
+accepted generated audio plus these measurements as the discharge of "a real-music test" (bead phaze-dxk8k, comment
+of 2026-12-12: question "Accept that substitute for 'test on real audio'?", selected label "Accept for all three").
+
+**Measured again on the landed fine pass**, after phaze-0xijg's window selection and phaze-fe20e's re-tracking
+(the join sees the selected windows, and a re-tracked window's pre-roll ticks come from its
+re-track). Real decode, real audibility; "before" is the same windows with the join switched off; a seam gap is a gap
+under 2 s that contains a window boundary. No gap appears that the hard cut did not have, and beats farther than 1.7 s
+from any seam are identical set for set.
+
+| sample | seam gaps before | after | beats before | after |
+|---|---|---|---|---|
+| A-short-1 | 0 | 0 | 527 | 527 |
+| A-short-2 (no window selected) | 0 | 0 | 0 | 0 |
+| A-short-3 | 5 | 0 | 2883 | 2888 |
+| A-short-4 | 5 | 1 | 2927 | 2931 |
+| B-mkv | 2 | 1 | 1787 | 1788 |
+| B-opus | 7 | 0 | 2002 | 2009 |
+| A-long-4, first 20 min | 2 | 0 | 2532 | 2534 |
+| A-long-4, whole | 61 | 4 | 59977 | 60033 |
+
+On the whole of A-long-4 the hard cut leaves a gap of 0.64 to 0.80 s at four seams beside a re-tracked window; the join
+closes three. The four that remain: three (at 15120, 21120 and 23970 s) are the half-beat phase slip described above,
+where the two runs are about half a beat apart and the next window's first tick is dropped as a duplicate; at 22680 s
+the window selection had dropped that window's first tick, leaving a hole the pre-roll ticks do not reach. The join
+accepts a pair only when the whole sequence from the cut on is free of a gap, so such a seam is returned untouched
+rather than having its ticks swapped. The remaining B-mkv seam (840 s) joins windows reading 165.6 and 108.1 BPM.
+
 **The price of the pre-roll, measured (phaze-7hcgn.4).** On the real fine pass over a 600 s synthetic file
 (three signals: steady, ramping and wobbling tempo; essentia 2.1-beta6-dev, macOS arm64), CPU time was 14.40 /
 14.43 / 14.45 s with the second tracker call and 9.65 / 9.62 / 9.64 s with one call on the pre-rolled buffer: the

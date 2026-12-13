@@ -195,6 +195,10 @@ BEAT_PREROLL_SEC = 4.0
 # a window owns ticks from this far before its start. A beat seen from both sides is dropped by the
 # duplicate rule below. 0.1 s is under half a beat up to 300 BPM.
 SEAM_TOLERANCE_SEC = 0.1
+# The seam zone: the span either side of a window seam in which the join between two windows' tick trains is
+# chosen (phaze-dxk8k). Wide enough for the phase offset between two tracker runs (measured 0.03-0.25 s on real
+# music), narrow enough that no beat further from a seam than this is ever touched.
+SEAM_ZONE_SEC = 1.5
 # A beat closer than this fraction of the local median interval to the previous accepted beat is the
 # SAME beat seen from two windows (or a spurious double tick), and is dropped.
 DUPLICATE_FRACTION = 0.5
@@ -375,3 +379,65 @@ def stitch_beat_grid(windows: Iterable[Sequence[float]]) -> StitchedBeatGrid:
             beats.append(beat)
             seam = False
     return StitchedBeatGrid(beats=beats, gaps=gaps)
+
+
+# Joining two windows' ticks at a seam (phaze-dxk8k)
+#
+# Why a fixed ownership cut loses a beat (measured on real music, A-short-3 and four more samples, docs/design/0026-subwindow-mood-and-beat-grid.md
+# section 8): the tracker never ticks the last beat of window w's buffer, and window w+1's ticks come from its OWN
+# tracker run, whose phase differs from w's by 0.03-0.25 s. A beat on the seam can then sit below w+1's
+# ownership floor while w never ticked it, so NEITHER window owns it. No fixed cut fixes that: swept from -0.2 to
+# +0.1 s it left 1 to 26 seams short. The join is therefore CHOSEN per seam, from ticks both windows already have.
+
+
+def _best_join(prev: Sequence[float], candidates: Sequence[float], interval: float, seam_sec: float) -> tuple[float, float] | None:
+    """The ``(last prev tick, first next tick)`` pair in the seam zone whose spacing best fits ``interval``."""
+    best: tuple[float, float, float] | None = None
+    for p in (b for b in prev if b >= seam_sec - SEAM_ZONE_SEC):
+        n = next((c for c in candidates if c >= p + DUPLICATE_FRACTION * interval), None)
+        if n is None:
+            continue
+        cost = abs((n - p) - interval)
+        if best is None or cost < best[0]:
+            best = (cost, p, n)
+    return None if best is None else (best[1], best[2])
+
+
+def join_seam(prev: Sequence[float], lead: Sequence[float], following: Sequence[float], seam_sec: float) -> tuple[list[float], list[float]]:
+    """Cut two adjacent windows' ticks at the best-fitting join; returns ``(prev_beats, next_beats)``.
+
+    ``prev`` and ``following`` are the windows' OWN ticks, ``lead`` the following window's ticks from
+    ``SEAM_ZONE_SEC`` before its start (its pre-roll, already measured and until now discarded).
+
+    **Only a seam that would record a gap is touched.** If the hard cut already leaves the step from ``prev``'s
+    last tick to ``following``'s first within :data:`GAP_FACTOR` of the wider local interval, both windows are
+    returned as they are: a tempo change or a genuinely sparse stretch is not a lost beat, and a join chosen by
+    interval fit there dropped real ticks (measured: a 150 -> 70 BPM click track lost 3 beats). Where the cut
+    WOULD leave a gap, the pair ``(p, n)`` kept is the one inside the zone whose spacing ``n - p`` is closest to
+    the local interval (the smaller of the two windows' medians) and closes the gap. Everything of ``prev`` after
+    ``p`` and everything of ``lead + following`` before ``n`` is dropped, so nothing outside the zone moves.
+
+    The windows are returned unchanged -- the current hard cut -- also when either has fewer than two own ticks
+    (silent, gated or failed: its neighbour's ticks must not be extended into a gap, so no interval can be
+    judged either), or no pair in the zone yields a sequence without a gap.
+    """
+    if len(prev) < 2 or len(following) < 2:
+        return list(prev), list(following)
+    intervals = [m for m in (_median_interval(prev[-(_LOCAL_INTERVALS + 1) :]), _median_interval(following[: _LOCAL_INTERVALS + 1])) if m]
+    if not intervals:
+        return list(prev), list(following)
+    if following[0] - prev[-1] <= GAP_FACTOR * max(intervals):
+        return list(prev), list(following)
+    candidates = sorted({*lead, *following})
+    join = _best_join(prev, candidates, min(intervals), seam_sec)
+    if join is None:
+        return list(prev), list(following)
+    last, first = join
+    kept = [b for b in prev if b <= last]
+    joined = [c for c in candidates if c >= first]
+    # The pair itself can fit while the hole lies further on (between the pre-roll's last tick and the window's own
+    # first), which would swap ticks and close nothing: every step from the cut on must be free of a gap.
+    across = [last, *(c for c in joined if c <= following[1])]
+    if any(b - a > GAP_FACTOR * max(intervals) for a, b in pairwise(across)):
+        return list(prev), list(following)
+    return kept, joined
