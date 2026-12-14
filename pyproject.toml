@@ -19,7 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.167.0",
+    "fastapi>=0.168.0",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -109,7 +109,7 @@ dependencies = [
     # bridge raises ImportError without it; patchright used to pull it in transitively and its removal
     # (phaze-7muoo) left the api image without it, because the dev-group pin never reaches the image.
     "sqlalchemy[asyncio]>=2.1.10",
-    "sse-starlette>=3.7.1",
+    "sse-starlette>=3.8.0",
     "structlog>=26.1.0",
     "tenacity>=9.2.1",
     "uvicorn>=0.56.0",
@@ -465,7 +465,7 @@ dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
-    "pytest-xdist>=3.8.0",
+    "pytest-xdist>=3.9.0",
     "respx>=0.23.1",
     "ruff>=0.17.7",
     "types-defusedxml>=0.7.0.20260504",
