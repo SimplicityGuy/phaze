@@ -22,6 +22,7 @@ The test is marked with ``pytest.mark.integration`` per
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 from typing import TYPE_CHECKING
@@ -36,6 +37,7 @@ from phaze.cert_bootstrap import ensure_certs_present
 from phaze.config import AgentSettings
 from phaze.services.agent_client import PhazeAgentClient, _resolve_verify
 from phaze.tasks._shared.agent_bootstrap import construct_agent_client
+from tests._legacy_certs import LEGACY_SANS, write_legacy_p256_certs
 from tests._uvicorn_leaks import contained_uvicorn_logging
 
 
@@ -75,22 +77,9 @@ async def _wait_for_tcp(host: str, port: int, timeout: float = 5.0) -> None:
     raise TimeoutError(msg)
 
 
-@pytest.fixture
-async def tls_server(tmp_path: Path) -> AsyncIterator[tuple[int, Path, Path]]:
-    """Spin up a uvicorn server with a real TLS cert in tmp_path/server_certs.
-
-    Yields ``(port, server_certs_dir, wrong_certs_dir)``:
-        - ``port``: the bound port the server listens on
-        - ``server_certs_dir``: dir holding ``phaze-ca.crt`` matching the
-          server's leaf (the "correct" CA from the agent's POV)
-        - ``wrong_certs_dir``: dir holding a DIFFERENT CA -- the agent's
-          verify= path uses this to prove untrusted certs are rejected
-    """
-    server_certs_dir = tmp_path / "server_certs"
-    wrong_certs_dir = tmp_path / "wrong_certs"
-    ensure_certs_present(server_certs_dir, cn="localhost", sans_csv="127.0.0.1,localhost")
-    ensure_certs_present(wrong_certs_dir, cn="localhost", sans_csv="127.0.0.1,localhost")
-
+@contextlib.asynccontextmanager
+async def _serving(certs_dir: Path) -> AsyncIterator[int]:
+    """Serve ``GET /test`` over TLS with the leaf in ``certs_dir``; yields the port."""
     app = FastAPI()
 
     @app.get("/test")
@@ -104,8 +93,8 @@ async def tls_server(tmp_path: Path) -> AsyncIterator[tuple[int, Path, Path]]:
             app,
             host="127.0.0.1",
             port=port,
-            ssl_keyfile=str(server_certs_dir / "phaze-server.key"),
-            ssl_certfile=str(server_certs_dir / "phaze-server.crt"),
+            ssl_keyfile=str(certs_dir / "phaze-server.key"),
+            ssl_certfile=str(certs_dir / "phaze-server.crt"),
             log_level="warning",
             lifespan="off",
         )
@@ -146,13 +135,55 @@ async def tls_server(tmp_path: Path) -> AsyncIterator[tuple[int, Path, Path]]:
 
         await _wait_for_tcp("127.0.0.1", port, timeout=5.0)
         try:
-            yield port, server_certs_dir, wrong_certs_dir
+            yield port
         finally:
             server.should_exit = True
             try:
                 await asyncio.wait_for(server_task, timeout=5.0)
             except (TimeoutError, asyncio.CancelledError):
                 server_task.cancel()
+
+
+@pytest.fixture
+async def tls_server(tmp_path: Path) -> AsyncIterator[tuple[int, Path, Path]]:
+    """Spin up a uvicorn server with a real TLS cert in tmp_path/server_certs.
+
+    Yields ``(port, server_certs_dir, wrong_certs_dir)``:
+        - ``port``: the bound port the server listens on
+        - ``server_certs_dir``: dir holding ``phaze-ca.crt`` matching the
+          server's leaf (the "correct" CA from the agent's POV)
+        - ``wrong_certs_dir``: dir holding a DIFFERENT CA -- the agent's
+          verify= path uses this to prove untrusted certs are rejected
+    """
+    server_certs_dir = tmp_path / "server_certs"
+    wrong_certs_dir = tmp_path / "wrong_certs"
+    ensure_certs_present(server_certs_dir, cn="localhost", sans_csv="127.0.0.1,localhost")
+    ensure_certs_present(wrong_certs_dir, cn="localhost", sans_csv="127.0.0.1,localhost")
+
+    async with _serving(server_certs_dir) as port:
+        yield port, server_certs_dir, wrong_certs_dir
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reissue_leaf", [False, True], ids=["p256-leaf", "reissued-p384-leaf"])
+async def test_existing_p256_ca_still_verifies(tmp_path: Path, reissue_leaf: bool) -> None:
+    """phaze-0pjir: an agent holding an existing P-256 CA connects, before and after the leaf moves to P-384."""
+    write_legacy_p256_certs(tmp_path)
+    agent_ca = tmp_path / "agent-ca.crt"
+    agent_ca.write_bytes((tmp_path / "phaze-ca.crt").read_bytes())  # the copy distributed before the upgrade
+    leaf_before = (tmp_path / "phaze-server.crt").read_bytes()
+
+    sans = f"{LEGACY_SANS},api" if reissue_leaf else LEGACY_SANS
+    ensure_certs_present(tmp_path, cn="localhost", sans_csv=sans)
+    assert ((tmp_path / "phaze-server.crt").read_bytes() != leaf_before) is reissue_leaf
+
+    async with _serving(tmp_path) as port:
+        client = PhazeAgentClient(base_url=f"https://127.0.0.1:{port}", token=_TEST_TOKEN, verify=str(agent_ca))
+        try:
+            response = await client._client.get("/test")
+            assert response.status_code == 200
+        finally:
+            await client.close()
 
 
 @pytest.mark.asyncio
