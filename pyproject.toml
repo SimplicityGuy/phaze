@@ -416,7 +416,7 @@ constraint-dependencies = [
 
 [dependency-groups]
 browser = [
-    "playwright==1.65.3",
+    "playwright==1.66.0",
 ]
 dev = [
     "bandit>=1.9.4",
