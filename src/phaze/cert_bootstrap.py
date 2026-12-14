@@ -36,7 +36,11 @@ Banner discretion (CONTEXT D-02 "Both"):
     into the banner (RESEARCH Pitfall 4 -- private-key-leak guard).
 
 Algorithm (RESEARCH Pattern 1):
-    - ECDSA P-256 keys (CONTEXT D-discretion: faster + smaller than RSA-3072)
+    - New keys are ECDSA P-384 (phaze-0pjir; CONTEXT D-discretion: ECDSA over RSA
+      for speed and size). The signature hash follows the SIGNER: SHA-384 with a
+      P-384 CA key, SHA-256 with a P-256 one. A CA from an older install is P-256:
+      it stays in service and is never regenerated for its curve, and its leaf
+      moves to P-384 only when one of the re-issue triggers fires.
     - CA: 10-year validity, CN ``"Phaze Internal CA (<cn>)"``,
       BasicConstraints(ca=True) critical, KeyUsage(key_cert_sign+crl_sign+digital_signature) critical.
     - Leaf: 2-year validity, SubjectAlternativeName from sans_csv,
@@ -99,9 +103,14 @@ def _parse_san_entries(sans_csv: str) -> list[x509.GeneralName]:
     return entries
 
 
+def _signature_hash(signing_key: ec.EllipticCurvePrivateKey) -> hashes.SHA256 | hashes.SHA384:
+    """Digest matching the SIGNER's curve: SHA-384 for a P-384 key, else SHA-256."""
+    return hashes.SHA384() if isinstance(signing_key.curve, ec.SECP384R1) else hashes.SHA256()
+
+
 def _generate_ca(cn: str) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    """Generate a self-signed CA (ECDSA P-256, 10-year validity)."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    """Generate a self-signed CA (ECDSA P-384, 10-year validity)."""
+    key = ec.generate_private_key(ec.SECP384R1())
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     now = datetime.datetime.now(datetime.UTC)
     ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
@@ -133,7 +142,7 @@ def _generate_ca(cn: str) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]
         # validation chain with "Missing Authority Key Identifier" if either
         # extension is missing -- see test_correct_ca_succeeds.
         .add_extension(ski, critical=False)
-        .sign(key, hashes.SHA256())
+        .sign(key, _signature_hash(key))
     )
     return key, cert
 
@@ -144,8 +153,8 @@ def _generate_leaf(
     cn: str,
     sans: list[x509.GeneralName],
 ) -> tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
-    """Generate a CA-signed leaf cert (ECDSA P-256, 2-year validity)."""
-    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    """Generate a CA-signed leaf cert (ECDSA P-384, 2-year validity)."""
+    leaf_key = ec.generate_private_key(ec.SECP384R1())
     now = datetime.datetime.now(datetime.UTC)
     # AuthorityKeyIdentifier ties the leaf to the CA's SubjectKeyIdentifier --
     # required by Python 3.13's TLS verification path (test_correct_ca_succeeds
@@ -185,7 +194,7 @@ def _generate_leaf(
             x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.SERVER_AUTH]),
             critical=False,
         )
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, _signature_hash(ca_key))
     )
     return leaf_key, leaf_cert
 

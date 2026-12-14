@@ -335,7 +335,7 @@ The entrypoint reads three env vars, all with safe defaults so a plain `docker c
 
 ## Internal CA / server TLS and bearer authentication
 
-`phaze.cert_bootstrap` generates a self-signed ECDSA P-256 CA (10-year validity) and a CA-signed leaf cert (2-year validity) into `/certs/` on the app-server's first start:
+`phaze.cert_bootstrap` generates a self-signed ECDSA P-384 CA (10-year validity) and a CA-signed leaf cert (2-year validity) into `/certs/` on the app-server's first start:
 
 | File | Mode | Distribution |
 |------|------|--------------|
@@ -343,6 +343,8 @@ The entrypoint reads three env vars, all with safe defaults so a plain `docker c
 | `phaze-ca.key` | 0600 | **Private CA signing key. Never leaves the app-server host.** |
 | `phaze-server.crt` | 0644 | Leaf cert presented by uvicorn over TLS. |
 | `phaze-server.key` | 0600 | Leaf private key. |
+
+An install whose CA was generated as P-256 keeps it: the CA is never regenerated for its curve, so agents need no new `phaze-ca.crt`. Its leaf stays as it is until a re-issue is due (SAN change, 30 days or less to expiry, or a missing or unreadable leaf); the new leaf is P-384, signed by the existing P-256 CA with SHA-256.
 
 On actual generation (not the idempotent no-op path) a loud banner is emitted via **both** `print()` (interactive `docker compose up`) and `logger.warning()` (`docker compose logs api`). The banner references only the public CA path. Agents trust the app-server by validating its TLS chain against the operator-distributed `phaze-ca.crt`; the agent's outbound bearer token (`PHAZE_AGENT_TOKEN`) is what authenticates the agent to the app-server.
 

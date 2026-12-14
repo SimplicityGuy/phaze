@@ -30,6 +30,7 @@ from cryptography.x509.oid import NameOID
 import pytest
 
 from phaze.cert_bootstrap import _parse_san_entries, _write_private_key_file, ensure_certs_present
+from tests._legacy_certs import LEGACY_SANS, write_legacy_p256_certs
 
 
 if TYPE_CHECKING:
@@ -511,3 +512,45 @@ def test_permission_error_on_mkdir_reraised_with_actionable_message(tmp_path: Pa
 
     assert "chown" in str(excinfo.value)
     assert isinstance(excinfo.value.__cause__, PermissionError)
+
+
+def _curve_and_hash(certs_dir: Path, stem: str) -> tuple[str, str, str]:
+    """(certificate key curve, private key curve, signature hash) for one on-disk pair."""
+    cert = x509.load_pem_x509_certificate((certs_dir / f"{stem}.crt").read_bytes())
+    key = serialization.load_pem_private_key((certs_dir / f"{stem}.key").read_bytes(), password=None)
+    public_key = cert.public_key()
+    assert isinstance(public_key, ec.EllipticCurvePublicKey)
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    assert cert.signature_hash_algorithm is not None
+    return public_key.curve.name, key.curve.name, cert.signature_hash_algorithm.name
+
+
+def test_fresh_ca_and_leaf_are_p384_signed_with_sha384(tmp_path: Path) -> None:
+    """phaze-0pjir: a fresh bootstrap uses P-384 for both pairs and SHA-384 for both signatures."""
+    ensure_certs_present(tmp_path, cn="localhost", sans_csv=_DEFAULT_SANS)
+
+    for stem in ("phaze-ca", "phaze-server"):
+        assert _curve_and_hash(tmp_path, stem) == ("secp384r1", "secp384r1", "sha384"), stem
+
+
+def test_existing_p256_certs_are_not_regenerated(tmp_path: Path) -> None:
+    """phaze-0pjir: the curve change is not a re-issue trigger; a P-256 install is left byte-identical."""
+    write_legacy_p256_certs(tmp_path)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    ensure_certs_present(tmp_path, cn="localhost", sans_csv=LEGACY_SANS)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    _assert_signed_by_ca(x509.load_pem_x509_certificate((tmp_path / "phaze-server.crt").read_bytes()), _load_ca_cert(tmp_path))
+
+
+def test_p256_ca_reissues_a_p384_leaf_on_san_change(tmp_path: Path) -> None:
+    """phaze-0pjir: a triggered re-issue gives a P-384 leaf, signed with SHA-256 by the untouched P-256 CA."""
+    write_legacy_p256_certs(tmp_path)
+    ca_before = ((tmp_path / "phaze-ca.crt").read_bytes(), (tmp_path / "phaze-ca.key").read_bytes())
+
+    ensure_certs_present(tmp_path, cn="localhost", sans_csv=f"{LEGACY_SANS},api")
+
+    assert ((tmp_path / "phaze-ca.crt").read_bytes(), (tmp_path / "phaze-ca.key").read_bytes()) == ca_before
+    assert _curve_and_hash(tmp_path, "phaze-server") == ("secp384r1", "secp384r1", "sha256")
+    _assert_signed_by_ca(x509.load_pem_x509_certificate((tmp_path / "phaze-server.crt").read_bytes()), _load_ca_cert(tmp_path))
