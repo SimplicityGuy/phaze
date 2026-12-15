@@ -1706,6 +1706,9 @@ def _retrack_off_octave_windows(
             signals.beat("fine_octave", len(remeasured), len(targets))
         decoded.clear()
         _malloc_trim()
+        # Its own tier, so the fine series keeps meaning the fine pass only. AFTER the trim, like the fine pass: the
+        # reading is the peak the chunk left behind.
+        _record_chunk_peak_rss("retrack")
     result = [remeasured.get(w.window_index, w) for w in fine_windows]
     _log_octave_inconsistencies(file_path, result, reference)
     return result
