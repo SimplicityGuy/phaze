@@ -8,7 +8,7 @@ about essentia:
 * the previous chunk's PCM buffer is released (``clear``) before the next chunk's decode starts, so at most
   one chunk of PCM is held at a time;
 * each re-track chunk records its peak RSS through ``_record_chunk_peak_rss``, after its buffer is released,
-  under the fine tier (the re-track re-measures fine windows at the same 44.1 kHz rate).
+  under its own tier, "retrack" (the re-track re-measures fine windows at the same 44.1 kHz rate).
 """
 
 from __future__ import annotations
@@ -90,13 +90,13 @@ def test_the_previous_chunks_buffer_is_released_before_the_next_chunk_decodes(ru
 
 
 def test_each_retrack_chunk_records_its_peak_rss_once_after_its_buffer_is_released(run_retrack: list[tuple[str, ...]]) -> None:
-    """phaze-twcf3 acceptance 1 and 2: one reading per re-track chunk, under the fine tier, taken after the release."""
-    assert [event for event in run_retrack if event[0] == "record"] == [("record", "fine"), ("record", "fine")]
+    """phaze-twcf3 acceptance 1 and 2: one reading per re-track chunk, under the retrack tier, taken after the release."""
+    assert [event for event in run_retrack if event[0] == "record"] == [("record", "retrack"), ("record", "retrack")]
     assert run_retrack == [
         ("decode",),
         ("clear",),
-        ("record", "fine"),
+        ("record", "retrack"),
         ("decode",),
         ("clear",),
-        ("record", "fine"),
+        ("record", "retrack"),
     ]
