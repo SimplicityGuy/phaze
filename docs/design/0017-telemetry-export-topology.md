@@ -352,7 +352,7 @@ embedding-drop counter, `phaze-l5mzm`, added 3 more, and to 8,621 when `phaze-t0
 fourth stage, `server_capability`; the analysis-role block moved 2,290 → 2,295 → 2,298 → 2,299
 with them. The rows above for the 9,160 and 15,479 stages are the figures
 of their time. See
-[`metric-catalogue.md`](../telemetry/metric-catalogue.md#the-instance-multiplier-8621-becomes-24714-and-the-reason-it-stops-there).
+[`metric-catalogue.md`](../telemetry/metric-catalogue.md#the-instance-multiplier-8686-becomes-25234-and-the-reason-it-stops-there).
 The two operator-decision quotes below (round 3/4, 2026-09-24) predate that change and are left
 verbatim at the figures actually discussed at the time.)
 
