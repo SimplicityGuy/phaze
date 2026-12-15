@@ -11,6 +11,7 @@ minus the DB dependency this module's wrapper does not need to prove.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -277,7 +278,7 @@ async def test_reanalyze_completed_dry_run_prints_the_plan_in_a_read_only_transa
     assert statements == ["SET TRANSACTION READ ONLY"]
     assert rolled_back == [True]
     planner.assert_awaited_once()
-    assert planner.await_args.kwargs == {"cutoff": cutoff, "file_ids": None, "limit": 12}
+    assert planner.await_args.kwargs == {"cutoff": cutoff, "file_ids": None, "limit": 12, "stale_beat_grid": False, "since": None}
     enqueuer.assert_not_awaited()
     out = capsys.readouterr().out
     assert "bucket A (...): 3 file(s) -- local=2 cloud=1" in out
@@ -349,7 +350,7 @@ def test_main_refuses_a_restricted_cancel_instead_of_ignoring_the_restriction(
     assert cli.main(["backfill", "reanalyze-completed", "--cancel", "--apply", *restriction]) == 2
 
     cancel.assert_not_awaited()
-    assert "--limit and --file-id do not apply" in capsys.readouterr().err
+    assert "--limit, --file-id, --stale-beat-grid and --since do not apply" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
@@ -379,3 +380,41 @@ async def test_cancel_dry_run_opens_a_read_only_transaction_and_rolls_back(
     assert events == ["SET TRANSACTION READ ONLY", "rollback"]
     apply.assert_not_awaited()
     assert "DRY RUN: nothing written" in capsys.readouterr().out
+
+
+# phaze-zy3jk: --stale-beat-grid / --since -- argument handling only; selection is covered against real Postgres.
+
+
+def test_build_parser_reanalyze_completed_parses_stale_beat_grid_and_since() -> None:
+    args = cli._build_parser().parse_args(
+        ["backfill", "reanalyze-completed", "--cutoff", "2026-12-15T02:05:00+00:00", "--stale-beat-grid", "--since", "2026-12-02T00:00:00+00:00"]
+    )
+    assert args.stale_beat_grid is True
+    assert args.since == datetime(2026, 12, 2, tzinfo=UTC)
+    plain = cli._build_parser().parse_args(["backfill", "reanalyze-completed", "--cutoff", "2026-12-15T02:05:00+00:00"])
+    assert plain.stale_beat_grid is False and plain.since is None
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--cutoff", "2026-12-15T02:05:00+00:00", "--since", "2026-12-02T00:00:00+00:00"],
+        ["--cancel", "--stale-beat-grid"],
+        ["--cancel", "--since", "2026-12-02T00:00:00+00:00"],
+    ],
+)
+def test_main_refuses_since_without_stale_beat_grid_and_selector_flags_with_cancel(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["backfill", "reanalyze-completed", *argv]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_main_forwards_stale_beat_grid_and_since(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    async def runner(**kwargs: object) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_reanalyze_completed", runner)
+    assert cli.main(["backfill", "reanalyze-completed", "--cutoff", "2026-12-15T02:05:00+00:00", "--stale-beat-grid"]) == 0
+    assert seen["stale_beat_grid"] is True and seen["since"] is None

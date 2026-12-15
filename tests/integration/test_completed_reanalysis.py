@@ -43,6 +43,7 @@ from phaze.services.reanalysis_backfill import (
     ROUTE_LIVE_JOB,
     ROUTE_LOCAL,
     ReanalysisOutcome,
+    cancel_completed_reanalysis,
     enqueue_completed_reanalysis,
     enqueue_incomplete_reanalysis,
     plan_completed_reanalysis,
@@ -618,3 +619,98 @@ async def test_a_truncated_file_routes_by_its_decodable_length_and_an_intact_one
     plan = await plan_completed_reanalysis(session, cutoff=datetime.now(UTC))
 
     assert {c.file.id: (c.duration, route) for c, route in plan.routed} == expected
+
+
+# --- phaze-zy3jk: --stale-beat-grid (bucket C), bounded below by --since ------------------------------------
+
+
+_DEFAULT_SINCE = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+async def test_stale_beat_grid_selects_embedded_analyses_in_the_window_and_nothing_a_first_run_selects(
+    session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any], cloud_on: int
+) -> None:
+    """Bucket C is completed-in-[since, cutoff) WITH an embedding; it is disjoint from buckets A and B."""
+    cutoff = datetime(2026, 12, 15, 2, 5, tzinfo=UTC)
+    c_short, c_long = await make_file(), await make_file()
+    await _completed(session, c_short, at=datetime(2026, 12, 9, tzinfo=UTC), embedding=True, duration=60.0)
+    await _completed(session, c_long, at=_DEFAULT_SINCE, embedding=True, duration=float(cloud_on))  # lower bound is inclusive
+    pre_release = await make_file()
+    await _completed(session, pre_release, at=_DEFAULT_SINCE - timedelta(seconds=1), embedding=True)  # analysed before 2026.12.0
+    at_cutoff = await make_file()
+    await _completed(session, at_cutoff, at=cutoff, embedding=True)  # the 2026.12.3 deploy: already has the fixes
+    re_analysed = await make_file()
+    await _completed(session, re_analysed, at=cutoff + timedelta(hours=3), embedding=True)  # what phaze-dqwcv already redid
+    no_embedding = await make_file()  # bucket A: phaze-dqwcv's, not this selector's
+    await _completed(session, no_embedding, at=datetime(2026, 12, 9, tzinfo=UTC))
+    failed = await make_file()
+    await _failed(session, failed, at=datetime(2026, 12, 9, tzinfo=UTC))
+    applied = await make_file()
+    await _completed(session, applied, at=datetime(2026, 12, 9, tzinfo=UTC), embedding=True)
+    session.add(RenameProposal(file_id=applied.id, proposed_filename="x.mp3", confidence=0.9, status=ProposalStatus.EXECUTED))
+    skipped = await make_file()
+    await _completed(session, skipped, at=datetime(2026, 12, 9, tzinfo=UTC), embedding=True)
+    session.add(StageSkip(file_id=skipped.id, stage="analyze", reason="Proceed without analysis"))
+    await session.commit()
+
+    plan = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True)
+    first_run = await plan_completed_reanalysis(session, cutoff=cutoff)
+
+    assert {c.file.id: (c.bucket, route) for c, route in plan.routed} == {c_short.id: ("C", ROUTE_LOCAL), c_long.id: ("C", ROUTE_CLOUD)}
+    assert {c.file.id for c, _ in first_run.routed} == {no_embedding.id, failed.id}, "A and B never pick an embedded file"
+    lines = plan.lines()
+    assert lines[0].startswith("bucket C") and "local=1 cloud=1 in_cloud_pipeline=0 live_job=0" in lines[0]
+    assert "total: 2 file(s)" in lines[1]
+    assert await session.scalar(select(func.count()).select_from(CloudJob)) == 0, "the dry run wrote nothing"
+
+
+async def test_since_widens_the_window_and_is_validated(session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any]) -> None:
+    cutoff = datetime(2026, 12, 15, 2, 5, tzinfo=UTC)
+    older = await make_file()
+    await _completed(session, older, at=datetime(2026, 11, 20, tzinfo=UTC), embedding=True)
+
+    default = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True)
+    widened = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=datetime(2026, 11, 1, tzinfo=UTC))
+
+    assert [c.file.id for c, _ in default.routed] == []
+    assert [c.file.id for c, _ in widened.routed] == [older.id]
+    with pytest.raises(ValueError, match="since must be timezone-aware"):
+        await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=datetime(2026, 11, 1))
+    with pytest.raises(ValueError, match="since must be before cutoff"):
+        await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=cutoff)
+    with pytest.raises(ValueError, match="only to the stale-beat-grid selector"):
+        await plan_completed_reanalysis(session, cutoff=cutoff, since=datetime(2026, 11, 1, tzinfo=UTC))
+
+
+async def test_stale_beat_grid_apply_queues_below_first_passes_and_a_rerun_requeues_nothing(
+    session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any], cloud_on: int
+) -> None:
+    _, app_state = env
+    await make_agent_live(session)
+    cutoff = datetime.now(UTC)
+    local, long_ = await make_file(), await make_file()
+    await _completed(session, local, embedding=True, duration=60.0)
+    await _completed(session, long_, embedding=True, duration=cloud_on + 60.0)
+
+    _, first = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True, since=_DEFAULT_SINCE)
+    _, second = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True, since=_DEFAULT_SINCE)
+
+    assert {o.file_id: (o.bucket, o.outcome) for o in first} == {local.id: ("C", "queued"), long_.id: ("C", "awaiting_cloud")}
+    assert await _saq_priority(session, local) == _STAGE_PRIORITY + REANALYSIS_PRIORITY_OFFSET
+    assert await _saq_count(session, local) == 1
+    assert {o.file_id: o.outcome for o in second} == {local.id: ROUTE_LIVE_JOB, long_.id: ROUTE_LIVE_CLOUD}, "already-queued files are skipped"
+    assert await _saq_count(session, local) == 1
+
+
+async def test_cancel_removes_a_bucket_c_hold(session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any], cloud_on: int) -> None:
+    _, app_state = env
+    await make_agent_live(session)
+    held = await make_file()
+    await _completed(session, held, embedding=True, duration=cloud_on + 60.0)
+    await enqueue_completed_reanalysis(session, app_state, cutoff=datetime.now(UTC), stale_beat_grid=True, since=_DEFAULT_SINCE)
+    assert (await _cloud_row(session, held)) is not None
+
+    plan, result = await cancel_completed_reanalysis(session)
+
+    assert held.id in plan.holds and result.holds_released == 1
+    assert await _cloud_row(session, held) is None
