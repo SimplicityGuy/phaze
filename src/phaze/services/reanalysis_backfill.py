@@ -43,7 +43,10 @@ SELECTION, given an explicit ``cutoff`` (the run's start). Both buckets: the fil
   completed analyses, so A and C never overlap and together cover every analysis completed before the
   cutoff. ``analysis`` carries no analyzer-version stamp, so "produced before 2026.12.3" can only be read
   from ``analysis_completed_at`` against the deploy time, which is why this selector takes the same
-  explicit ``--cutoff``. The operator approved 2026.12.0-2026.12.2 only, so bucket C is bounded below by
+  explicit ``--cutoff``. ``--cancel`` does NOT release bucket C cloud holds: a hold over an older embedded analysis
+  is indistinguishable from one another producer wrote (``tests/integration/test_reanalysis_cancel_and_priority``
+  pins "not a hold this producer writes"), so it needs a marker on the hold first. Queued local jobs are marked
+  and ARE cancelled. The operator approved 2026.12.0-2026.12.2 only, so bucket C is bounded below by
   ``--since`` (default :data:`STALE_BEAT_GRID_DEFAULT_SINCE`, the 2026.12.0 deploy date); earlier embedded
   files are not selected unless the operator widens it. A file the phaze-dqwcv run re-analysed has ``analysis_completed_at >= cutoff``
   and is never picked; a file it (or this selector) has queued reads ``live_job`` / ``in_cloud_pipeline``.
@@ -81,7 +84,7 @@ removes, and only these: queued ``process_file`` jobs whose ``Job.meta`` carries
 their ledger rows; marked ledger rows whose job is already lost (else ``recover_orphaned_work`` would
 re-drive them after the abort); and ``awaiting`` cloud rows that satisfy a bucket's predicate with the
 row's ``created_at`` as the cutoff, i.e. holds over an OLDER terminal analysis
-(:func:`~phaze.services.stage_status.reanalysis_hold_clause`, narrowed to buckets A, B and C). A hold that
+(:func:`~phaze.services.stage_status.reanalysis_hold_clause`, narrowed to buckets A and B). A hold that
 ``reenqueue-incomplete-analyses`` wrote over a file that also fits a bucket has the same row shape and is
 released with them. Running work is never interrupted: active jobs and in-flight cloud chains
 are counted and left. Either can come back as queued or held (a SAQ retry, a cloud spill), so cancel is
@@ -880,7 +883,7 @@ def _reanalysis_cloud_rows(*statuses: str) -> Any:
         select(CloudJob.file_id)
         .join(FileRecord, FileRecord.id == CloudJob.file_id)
         .join(AnalysisResult, AnalysisResult.file_id == CloudJob.file_id)
-        .where(CloudJob.status.in_(statuses), or_(_bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at), _bucket_c(CloudJob.created_at)))
+        .where(CloudJob.status.in_(statuses), or_(_bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
     )
 
 

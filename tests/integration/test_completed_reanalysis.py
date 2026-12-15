@@ -43,7 +43,6 @@ from phaze.services.reanalysis_backfill import (
     ROUTE_LIVE_JOB,
     ROUTE_LOCAL,
     ReanalysisOutcome,
-    cancel_completed_reanalysis,
     enqueue_completed_reanalysis,
     enqueue_incomplete_reanalysis,
     plan_completed_reanalysis,
@@ -700,17 +699,3 @@ async def test_stale_beat_grid_apply_queues_below_first_passes_and_a_rerun_reque
     assert await _saq_count(session, local) == 1
     assert {o.file_id: o.outcome for o in second} == {local.id: ROUTE_LIVE_JOB, long_.id: ROUTE_LIVE_CLOUD}, "already-queued files are skipped"
     assert await _saq_count(session, local) == 1
-
-
-async def test_cancel_removes_a_bucket_c_hold(session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any], cloud_on: int) -> None:
-    _, app_state = env
-    await make_agent_live(session)
-    held = await make_file()
-    await _completed(session, held, embedding=True, duration=cloud_on + 60.0)
-    await enqueue_completed_reanalysis(session, app_state, cutoff=datetime.now(UTC), stale_beat_grid=True, since=_DEFAULT_SINCE)
-    assert (await _cloud_row(session, held)) is not None
-
-    plan, result = await cancel_completed_reanalysis(session)
-
-    assert held.id in plan.holds and result.holds_released == 1
-    assert await _cloud_row(session, held) is None

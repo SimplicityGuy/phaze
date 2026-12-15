@@ -390,7 +390,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="stale_beat_grid",
         action="store_true",
         help=(
-            "phaze-zy3jk: select bucket C INSTEAD of A and B -- analyses completed before --cutoff that DO have an embedding, "
+            "Select bucket C INSTEAD of A and B -- analyses completed before --cutoff that DO have an embedding, "
             "so their beat grid predates the 2026.12.3 fixes. Use the 2026.12.3 deploy time as --cutoff."
         ),
     )
