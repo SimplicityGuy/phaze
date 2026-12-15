@@ -12,8 +12,8 @@ browser exactly as a drifted CDN response would be, and ``tests/shared/core/test
 checks the copies against the template's pins without a browser or a network.
 
 Why not vendoring into ``static/`` or a bounded retry: the first changes how production serves these assets
-(CLAUDE.md records "HTMX and Alpine from CDN" as the serving choice -- an operator decision, not a test
-fix), and the second keeps the dependency and only makes it fail less often.
+(CLAUDE.md records "HTMX and Alpine from CDN" as how the product serves them -- a production
+change, not a test fix), and the second keeps the dependency and only makes it fail less often.
 
 Everything else that is not the app itself is answered locally too. The Google Fonts stylesheet is not a
 script, but layout assertions measure text in it (``test_files_details_width.py`` fails on the fallback
