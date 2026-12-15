@@ -35,17 +35,15 @@ deliberately, one rule at a time, with the fixes in the same change.
 Loading
 -------
 
-axe is fetched once per session from a pinned CDN URL and verified against a pinned SHA-384 digest
-BEFORE it is injected, then handed to the page as inline script content. Reaching a CDN is not a new
-dependency class for this suite -- it already cannot run without unpkg for htmx and Alpine -- but
-three details of how are deliberate:
+axe is read from a checked-in copy (``tests/vendor/cdn/``, phaze-irjg4) and verified against a pinned
+SHA-384 digest BEFORE it is injected, then handed to the page as inline script content. It used to be
+fetched from the CDN once per session, which made a CDN blip fail the accessibility gate; the pinned URL
+is kept as the name the copy stands for and as the key ``tests/browser/cdn_assets.py`` serves it under.
 
 * **Verified in Python, not by SRI.** Playwright's ``add_script_tag`` has no ``integrity``
   parameter, and hand-writing the tag would put the check in a place whose failure mode is a silent
   no-op script. Checking the bytes here fails loudly, with both digests in the message.
-* **Fetched once, cached for the session.** A per-test download would put a network round trip in
-  front of every scan -- roughly two dozen of them -- which is the single most likely way this gate
-  becomes the flaky test everyone reruns.
+* **Read once, cached for the session.**
 * **Not a pyproject dependency.** The browser suite is deliberately outside the default install
   (Playwright itself is an ephemeral ``uv run --with``), so adding axe to the project's dependency
   tree would make every non-browser install pay for it.
@@ -66,24 +64,22 @@ _SOURCE_CACHE: dict[str, str] = {}
 
 
 def axe_source() -> str:
-    """Fetch (once) and digest-verify the pinned axe-core bundle."""
+    """Read (once) and digest-verify the checked-in axe-core bundle."""
     if AXE_URL in _SOURCE_CACHE:
         return _SOURCE_CACHE[AXE_URL]
 
     import base64
 
-    import httpx
+    from tests.browser.cdn_assets import asset_path
 
-    response = httpx.get(AXE_URL, timeout=30.0, follow_redirects=True)
-    response.raise_for_status()
-    digest = base64.b64encode(hashlib.sha384(response.content).digest()).decode()
+    content = asset_path(AXE_URL).read_bytes()
+    digest = base64.b64encode(hashlib.sha384(content).digest()).decode()
     if digest != AXE_SHA384:
         raise RuntimeError(
-            f"{AXE_URL} does not match its pinned digest.\n  expected sha384-{AXE_SHA384}\n  got      sha384-{digest}\n"
-            "Either the CDN served something unexpected or the pin is stale; do not 'fix' this by updating the digest "
-            "without checking what changed."
+            f"the checked-in copy of {AXE_URL} does not match its pinned digest.\n  expected sha384-{AXE_SHA384}\n  got      sha384-{digest}\n"
+            "Either the copy was edited or the pin is stale; do not 'fix' this by updating the digest without checking what changed."
         )
-    _SOURCE_CACHE[AXE_URL] = response.text
+    _SOURCE_CACHE[AXE_URL] = content.decode("utf-8")
     return _SOURCE_CACHE[AXE_URL]
 
 
