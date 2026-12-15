@@ -165,7 +165,7 @@ to the same base. So a host-lane child and a burst pod on the same index both re
 burst Job now carries a code-injected `PHAZE_TELEMETRY_LANE=burst`, which puts the lane between the
 base and the slot (`phaze-analysis-burst-<n>`). The analysis block is therefore
 `2,364 × (worker_process_pool_size + Σ kueue cap)` = `2,364 × 8` = **18,912**, and the ceiling is
-**25,234** (the retrack tier, `phaze-twcf3`, added a third `tier` value: 65 more series across five tier-labelled metrics, 8,621 → 8,686; before it, 24,714. 24,617 when this was decided; the runtime-config reload family, config snapshots, added
+**25,234** (the retrack tier, added a third `tier` value: 65 more series across five tier-labelled metrics, 8,621 → 8,686; before it, 24,714. 24,617 when this was decided; the runtime-config reload family, config snapshots, added
 22 per-instance series to reach 24,639, the controller reload fix added three controller gauges to reach
 24,642, the grid-drop counter `phaze_analysis_grids_dropped_total` added 5 analysis-role
 series per identity, 40 at 8 identities, to reach 24,682, the embedding-drop counter

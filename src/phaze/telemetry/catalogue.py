@@ -154,7 +154,7 @@ TIER = LabelSpec(
     cardinality=3,
     description=(
         "Which analysis pass -- the 44.1 kHz BPM/key tier, the 16 kHz model tier, or the re-track pass that re-decodes "
-        "split fine windows (phaze-twcf3). Only the peak-RSS metric carries 'retrack' today."
+        "split fine windows. Only the peak-RSS metric carries 'retrack' today."
     ),
     values=("fine", "coarse", "retrack"),
 )
