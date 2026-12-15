@@ -43,10 +43,9 @@ SELECTION, given an explicit ``cutoff`` (the run's start). Both buckets: the fil
   completed analyses, so A and C never overlap and together cover every analysis completed before the
   cutoff. ``analysis`` carries no analyzer-version stamp, so "produced before 2026.12.3" can only be read
   from ``analysis_completed_at`` against the deploy time, which is why this selector takes the same
-  explicit ``--cutoff``. ``--cancel`` does NOT release bucket C cloud holds: a hold over an older embedded analysis
-  is indistinguishable from one another producer wrote (``tests/integration/test_reanalysis_cancel_and_priority``
-  pins "not a hold this producer writes"), so it needs a marker on the hold first. Queued local jobs are marked
-  and ARE cancelled. The operator approved 2026.12.0-2026.12.2 only, so bucket C is bounded below by
+  explicit ``--cutoff``. ``--cancel`` releases a bucket C hold through ``cloud_job.reanalysis`` (migration 102): a
+  hold over an older embedded analysis cannot be told from another writer's by shape, so the producer marks its
+  own, and an unmarked one is left alone. The operator approved 2026.12.0-2026.12.2 only, so bucket C is bounded below by
   ``--since`` (default :data:`STALE_BEAT_GRID_DEFAULT_SINCE`, the 2026.12.0 deploy date); earlier embedded
   files are not selected unless the operator widens it. A file the phaze-dqwcv run re-analysed has ``analysis_completed_at >= cutoff``
   and is never picked; a file it (or this selector) has queued reads ``live_job`` / ``in_cloud_pipeline``.
@@ -214,7 +213,7 @@ _TERMINAL_CLOUD_STATUSES: tuple[str, ...] = (CloudJobStatus.SUCCEEDED.value, Clo
 """``cloud_job`` statuses that END a chain: nothing is running on a compute lane for the file."""
 
 
-async def hold_for_reanalysis(session: AsyncSession, file: FileRecord) -> None:
+async def hold_for_reanalysis(session: AsyncSession, file: FileRecord, *, mark: bool = False) -> None:
     """Hold an already-analyzed file for the cloud drain as a NEW chain (phaze-8zf3w). NEVER commits.
 
     Deletes a surviving terminal (``succeeded``/``failed``) ``cloud_job`` row first, then writes the hold
@@ -227,11 +226,14 @@ async def hold_for_reanalysis(session: AsyncSession, file: FileRecord) -> None:
     hold needs: ``routers/agent_analysis``'s D-14 reaper deletes the same rows at every analyze terminal,
     and a spent cloud budget lives in the durable ``cloud_budget`` ledger, not on the row.
 
+    ``mark=True`` (``reanalyze-completed`` only, phaze-zy3jk) stamps ``cloud_job.reanalysis`` so ``--cancel`` can
+    tell this producer's hold from another writer's.
+
     The caller must already have excluded files with a LIVE cloud job (awaiting or in flight); a live row
     is never touched here (the delete is status-scoped), and ``hold_awaiting_cloud`` would only re-stamp it.
     """
     await session.execute(delete(CloudJob).where(CloudJob.file_id == file.id, CloudJob.status.in_(_TERMINAL_CLOUD_STATUSES)))
-    await hold_awaiting_cloud(session, file)
+    await hold_awaiting_cloud(session, file, reanalysis=mark)
 
 
 @dataclass(frozen=True)
@@ -335,6 +337,8 @@ async def _hold_long_candidates_for_cloud(
     long_candidates: list[FileRecord],
     record: Callable[[ReanalysisOutcome], None],
     buckets: dict[uuid.UUID, str] | None = None,
+    *,
+    mark: bool = False,
 ) -> None:
     """Hold every long candidate for the bounded cloud drain via :func:`hold_for_reanalysis`, then
     commit once (module docstring, "CLOUD ROUTING" -- mirrors ``_route_discovered_by_duration``'s
@@ -350,7 +354,7 @@ async def _hold_long_candidates_for_cloud(
     for f in long_candidates:
         try:
             async with session.begin_nested():
-                await hold_for_reanalysis(session, f)
+                await hold_for_reanalysis(session, f, mark=mark)
         except IntegrityError:
             logger.info("reanalysis hold: file deleted before hold could commit; skipping", file_id=str(f.id))
             record(ReanalysisOutcome(f.id, f.original_path, "vanished", bucket=buckets.get(f.id)))
@@ -787,7 +791,7 @@ async def enqueue_completed_reanalysis(
         else:
             local_files.append(c.file)
 
-    await _hold_long_candidates_for_cloud(session, long_files, _record, buckets)
+    await _hold_long_candidates_for_cloud(session, long_files, _record, buckets, mark=True)
     if not local_files:
         return plan, outcomes
 
@@ -878,12 +882,16 @@ def _key_file_id(key: str) -> uuid.UUID:
 
 
 def _reanalysis_cloud_rows(*statuses: str) -> Any:
-    """File ids whose ``cloud_job`` (in ``statuses``) is a re-analysis chain of bucket A or B."""
+    """File ids whose ``cloud_job`` (in ``statuses``) is a re-analysis chain: marked by the producer, or shaped like bucket A or B.
+
+    The marker (phaze-zy3jk, migration 102) is what identifies a bucket C hold; the shape test stays for holds written
+    before the column existed. A hold with neither -- another writer's hold over an older embedded analysis -- is not ours.
+    """
     return (
         select(CloudJob.file_id)
         .join(FileRecord, FileRecord.id == CloudJob.file_id)
         .join(AnalysisResult, AnalysisResult.file_id == CloudJob.file_id)
-        .where(CloudJob.status.in_(statuses), or_(_bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
+        .where(CloudJob.status.in_(statuses), or_(CloudJob.reanalysis.is_(True), _bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
     )
 
 
