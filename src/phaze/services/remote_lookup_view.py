@@ -80,6 +80,8 @@ class AssessmentView:
     tied_with: int
     reasons: tuple[str, ...]
     conflicting: bool
+    # Ancillary evidence: how the recording's length compares with how far the listing reaches. Never a verdict.
+    duration_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,28 @@ def safe_attribution_url(url: str | None) -> str | None:
     return url if parts.scheme in {"http", "https"} and parts.netloc else None
 
 
+def _clock(seconds: float) -> str:
+    whole = round(seconds)
+    hours, rest = divmod(whole, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}"
+
+
+def _duration_text(value: str | None) -> str | None:
+    """The stored ``recording:listing:difference`` seconds as a sentence; None unless both lengths are known."""
+    if not value:
+        return None
+    try:
+        recording, listing, difference = (None if part == "-" else float(part) for part in value.split(":"))
+    except ValueError:
+        return None
+    if recording is None or listing is None or difference is None:
+        return None
+    return (
+        f"Recording is {_clock(recording)}; the listing reaches {_clock(listing)} (difference {_clock(difference)}). "
+        "A partial listing is normally shorter, so this is context only and does not change the match."
+    )
+
+
 def parse_assessment(evidence: list[str] | tuple[str, ...]) -> AssessmentView | None:
     """The matcher's recorded assessment, back from the candidate's evidence strings. None if there is none."""
     values: dict[str, str] = {}
@@ -222,6 +246,7 @@ def parse_assessment(evidence: list[str] | tuple[str, ...]) -> AssessmentView | 
         tied_with=tied,
         reasons=tuple(reasons),
         conflicting=band == "conflicting" or any(field.conflicting for field in fields),
+        duration_text=_duration_text(values.get("duration")),
     )
 
 

@@ -8,6 +8,7 @@
         {% endfor %}
     </ul>
     {% if assessment.date_alternatives %}<p data-date-alternatives class="break-words">The recording's date is ambiguous. Possible dates: {{ assessment.date_alternatives | join(', ') }}.</p>{% endif %}
+    {% if assessment.duration_text %}<p data-evidence-duration class="text-muted break-words">{{ assessment.duration_text }}</p>{% endif %}
     {% if assessment.tied_with %}<p class="text-warn">{{ assessment.tied_with }} other candidate(s) matched equally well. Display order does not rank them.</p>{% endif %}
     {% if assessment.scope_state == 'incomplete' %}<p data-incomplete-scope class="text-warn break-words">Search scope incomplete{% if assessment.scope_reason %}: {{ assessment.scope_reason }}{% endif %}. Candidates missing from this list are not evidence that no tracklist exists.</p>{% endif %}
     {% if assessment.reasons %}<details><summary class="cursor-pointer text-xs text-muted">Why this band</summary><ul class="list-disc pl-5 text-xs break-words">{% for reason in assessment.reasons %}<li>{{ reason }}</li>{% endfor %}</ul></details>{% endif %}

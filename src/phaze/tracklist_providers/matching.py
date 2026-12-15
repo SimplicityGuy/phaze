@@ -67,6 +67,32 @@ class DurationEvidence(DomainModel):
     difference_seconds: float | None = None
 
 
+def listing_extent_seconds(source: Snapshot | ProviderCandidate) -> float | None:
+    """How far into the recording a loaded listing reaches: its latest usable track start offset, in seconds.
+
+    Per provider (checked against the interpreters, not assumed):
+
+    * TrackId: the detail document has no stream-level duration field. Track rows carry ``startTime`` (an approximate
+      offset, relative to the platform stream). The latest start is a LOWER bound on the stream's length.
+    * MixesDB: no duration field either. A bracketed cue is an approximate offset only when its origin is evidenced,
+      otherwise unusable and carrying no offset. The same lower bound applies.
+    * A discovery candidate (either provider) carries no timing at all, so it has no duration: ``None``.
+
+    A partial listing is therefore expected to read shorter than the recording; that is not evidence of a wrong set,
+    which is why the difference is shown to the reviewer and never feeds the band or the ranking.
+    """
+    if not isinstance(source, Snapshot):
+        return None
+    latest: float | None = None
+    for track in source.tracks:
+        stamp = track.timestamp
+        if stamp is None or stamp.offset is None or stamp.offset_usability == "unusable":
+            continue
+        seconds = float(stamp.offset.as_fraction())
+        latest = seconds if latest is None else max(latest, seconds)
+    return latest
+
+
 class AssessedSubject(DomainModel):
     """A provider candidate or loaded snapshot plus the facts the provider contract does not carry."""
 
@@ -77,6 +103,11 @@ class AssessedSubject(DomainModel):
     @property
     def identity(self) -> SourceIdentity:
         return self.source.identity
+
+
+def assessed_subject(source: Snapshot | ProviderCandidate) -> AssessedSubject:
+    """The subject for a provider source, with the duration the source itself supports (see ``listing_extent_seconds``)."""
+    return AssessedSubject(source=source, duration_seconds=listing_extent_seconds(source))
 
 
 class MatchAssessment(DomainModel):

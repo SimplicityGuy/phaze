@@ -90,7 +90,7 @@ from phaze.tracklist_providers.domain import (
     SourceReference,
 )
 from phaze.tracklist_providers.host_profile import RemoteHostProfile
-from phaze.tracklist_providers.matching import AssessedSubject, MatchAssessment, assess_candidates, assess_recording_match
+from phaze.tracklist_providers.matching import MatchAssessment, assess_candidates, assess_recording_match, assessed_subject
 from phaze.tracklist_providers.port import ProviderEffects
 from phaze.tracklist_providers.recording_hints import hints_from_name
 from phaze.tracklist_providers.registry import ProviderRegistry
@@ -344,6 +344,14 @@ async def _rejections(session: AsyncSession, media_id: uuid.UUID, provider_id: s
     return dict(rows.tuples().all())
 
 
+def _duration_evidence(assessment: MatchAssessment) -> str:
+    """``assessment:duration:<recording>:<listing>:<difference>`` in seconds, ``-`` for an unknown value. Ancillary: no verdict."""
+    duration = assessment.duration
+    return "assessment:duration:" + ":".join(
+        "-" if value is None else f"{value:.1f}" for value in (duration.recording_seconds, duration.subject_seconds, duration.difference_seconds)
+    )
+
+
 def _assessment_evidence(assessment: MatchAssessment) -> tuple[str, ...]:
     """The assessment as bounded candidate evidence: relations and band, never a score, and never authority."""
     date = assessment.date
@@ -356,6 +364,7 @@ def _assessment_evidence(assessment: MatchAssessment) -> tuple[str, ...]:
         *(f"assessment:date_alternative:{value}" for value in date.recording_alternatives[:4]),
         f"assessment:scope:{assessment.scope.state}:{assessment.scope.reason}"[:4096],
         f"assessment:tied_with:{len(assessment.tied_with)}",
+        _duration_evidence(assessment),
         *(f"assessment:reason:{reason}"[:4096] for reason in assessment.reasons[:8]),
     )
 
@@ -522,9 +531,7 @@ class RemoteLookup:
         persisted: list[LookupCandidate] = []
         previously_rejected: list[PreviouslyRejected] = []
         if outcome.candidates:
-            assessed = assess_candidates(
-                context, tuple(AssessedSubject(source=candidate) for candidate in outcome.candidates), scope=outcome.completeness
-            )
+            assessed = assess_candidates(context, tuple(assessed_subject(candidate) for candidate in outcome.candidates), scope=outcome.completeness)
             assessments = {(item.identity.provider_id, item.identity.native_id): item for item in assessed.ranked}
             async with self._sessions() as session, session.begin():
                 rejected = await _rejections(session, media_id, provider_id)
@@ -636,7 +643,7 @@ class RemoteLookup:
                 evidence = (
                     "kind:tracklist",
                     f"discovered:{discovery_id}",
-                    *_assessment_evidence(assess_recording_match(context, AssessedSubject(source=snapshot), scope=snapshot.completeness)),
+                    *_assessment_evidence(assess_recording_match(context, assessed_subject(snapshot), scope=snapshot.completeness)),
                 )
                 review = await add_candidate(session, media_id, stored.observation.id, evidence=evidence)
                 stored_id, review_id = stored.observation.id, review.id
