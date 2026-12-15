@@ -155,7 +155,6 @@ from phaze.services.junk_quarantine import enqueue_quarantine, plan_quarantine
 from phaze.services.live_sentinel import ensure_live_sentinel
 from phaze.services.queue_introspection import ActiveJobBreakdown, summarize_active_jobs
 from phaze.services.reanalysis_backfill import (
-    STALE_BEAT_GRID_DEFAULT_SINCE,
     ReanalysisOutcome,
     cancel_completed_reanalysis,
     compute_exit_code,
@@ -399,7 +398,7 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="since",
         type=_aware_datetime,
         default=None,
-        help="With --stale-beat-grid: only analyses completed at or after this timestamp. Default 2026-12-02T00:00:00+00:00, the 2026.12.0 deploy date.",
+        help="With --stale-beat-grid: optional lower bound, only analyses completed at or after this timestamp. Default: no lower bound.",
     )
     reanalyze.add_argument("--limit", dest="limit", type=_positive_int, default=None, help="Keep only the first N selected files (by file id).")
     reanalyze.add_argument("--file-id", dest="file_ids", type=uuid.UUID, action="append", default=None, help="Restrict to this file id. Repeatable.")
@@ -1138,7 +1137,7 @@ async def _run_reanalyze_completed(
     """
     print(
         f"cutoff: {cutoff.isoformat()}"
-        + (f"  selector: stale-beat-grid (bucket C) since {(since or STALE_BEAT_GRID_DEFAULT_SINCE).isoformat()}" if stale_beat_grid else "")
+        + (f"  selector: stale-beat-grid (bucket C) since {since.isoformat() if since else 'the beginning'}" if stale_beat_grid else "")
         + (f"  limit: {limit}" if limit else "")
         + (f"  file ids: {len(file_ids)}" if file_ids else "")
     )

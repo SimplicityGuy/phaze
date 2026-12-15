@@ -45,9 +45,9 @@ SELECTION, given an explicit ``cutoff`` (the run's start). Both buckets: the fil
   from ``analysis_completed_at`` against the deploy time, which is why this selector takes the same
   explicit ``--cutoff``. ``--cancel`` releases a bucket C hold through ``cloud_job.reanalysis`` (migration 102): a
   hold over an older embedded analysis cannot be told from another writer's by shape, so the producer marks its
-  own, and an unmarked one is left alone. The operator approved 2026.12.0-2026.12.2 only, so bucket C is bounded below by
-  ``--since`` (default :data:`STALE_BEAT_GRID_DEFAULT_SINCE`, the 2026.12.0 deploy date); earlier embedded
-  files are not selected unless the operator widens it. A file the phaze-dqwcv run re-analysed has ``analysis_completed_at >= cutoff``
+  own, and an unmarked one is left alone. With no ``--since`` bucket C is every
+  embedded analysis completed before the cutoff, including those from before 2026.12.0 (operator decision
+  2026-12-15); ``--since`` is an optional lower bound. A file the phaze-dqwcv run re-analysed has ``analysis_completed_at >= cutoff``
   and is never picked; a file it (or this selector) has queued reads ``live_job`` / ``in_cloud_pipeline``.
 
 The cutoff is what makes a re-run converge instead of loop: a file re-analysed after the cutoff has
@@ -94,7 +94,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 import uuid
 
@@ -124,6 +123,7 @@ from phaze.telemetry.pipeline import record_transition
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+    from datetime import datetime
 
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import InstrumentedAttribute
@@ -604,19 +604,13 @@ def _bucket_a(cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute
     )
 
 
-STALE_BEAT_GRID_DEFAULT_SINCE = datetime(2026, 12, 2, tzinfo=UTC)
-"""Default lower bound of bucket C: the 2026.12.0 deploy DATE (homelab ``docs/guides/phaze.md`` release log, which
-records no time of day, so this is midnight UTC). The operator approved re-analysing files analysed on
-2026.12.0-2026.12.2 (phaze-zy3jk); earlier embedded files are a separate question and need an explicit ``--since``."""
-
-
 def _bucket_c(
     cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute[datetime],
     since: datetime | None = None,
 ) -> Any:
     """Completed in ``[since, cutoff)`` WITH a stored embedding (phaze-zy3jk): the complement of bucket A, bounded below.
 
-    ``since=None`` is no lower bound (the cancel path, where ``cutoff`` is a hold's ``created_at``).
+    ``since=None`` is no lower bound: the default selector, and the cancel path where ``cutoff`` is a hold's ``created_at``.
     """
     lower = [] if since is None else [AnalysisResult.analysis_completed_at >= since]
     return and_(
@@ -655,10 +649,9 @@ async def select_reanalysis_candidates(
         raise ValueError("since must be timezone-aware")
     if since is not None and not stale_beat_grid:
         raise ValueError("since applies only to the stale-beat-grid selector")
-    lower = since or STALE_BEAT_GRID_DEFAULT_SINCE
-    if stale_beat_grid and lower >= cutoff:
+    if stale_beat_grid and since is not None and since >= cutoff:
         raise ValueError("since must be before cutoff")
-    wanted = _bucket_c(cutoff, lower) if stale_beat_grid else or_(a, _bucket_b(cutoff))
+    wanted = _bucket_c(cutoff, since) if stale_beat_grid else or_(a, _bucket_b(cutoff))
     live_cloud = exists(select(CloudJob.id).where(CloudJob.file_id == FileRecord.id, CloudJob.status.in_(LIVE_CLOUD_STATUSES)))
     stmt = (
         select(FileRecord, DECODABLE_OR_ESTIMATED_DURATION, a.label("is_a"), live_cloud.label("live_cloud"))

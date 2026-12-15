@@ -620,22 +620,24 @@ async def test_a_truncated_file_routes_by_its_decodable_length_and_an_intact_one
     assert {c.file.id: (c.duration, route) for c, route in plan.routed} == expected
 
 
-# --- phaze-zy3jk: --stale-beat-grid (bucket C), bounded below by --since ------------------------------------
+# --- phaze-zy3jk: --stale-beat-grid (bucket C), optionally bounded below by --since ------------------------------------
 
 
-_DEFAULT_SINCE = datetime(2026, 12, 2, tzinfo=UTC)
+_SINCE = datetime(2026, 12, 2, tzinfo=UTC)
 
 
 async def test_stale_beat_grid_selects_embedded_analyses_in_the_window_and_nothing_a_first_run_selects(
     session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any], cloud_on: int
 ) -> None:
-    """Bucket C is completed-in-[since, cutoff) WITH an embedding; it is disjoint from buckets A and B."""
+    """Bucket C is completed-before-cutoff WITH an embedding, however old; it is disjoint from buckets A and B."""
     cutoff = datetime(2026, 12, 15, 2, 5, tzinfo=UTC)
     c_short, c_long = await make_file(), await make_file()
     await _completed(session, c_short, at=datetime(2026, 12, 9, tzinfo=UTC), embedding=True, duration=60.0)
-    await _completed(session, c_long, at=_DEFAULT_SINCE, embedding=True, duration=float(cloud_on))  # lower bound is inclusive
+    await _completed(session, c_long, at=_SINCE, embedding=True, duration=float(cloud_on))  # lower bound is inclusive
     pre_release = await make_file()
-    await _completed(session, pre_release, at=_DEFAULT_SINCE - timedelta(seconds=1), embedding=True)  # analysed before 2026.12.0
+    await _completed(
+        session, pre_release, at=_SINCE - timedelta(seconds=1), embedding=True
+    )  # analysed before 2026.12.0: selected too, no lower bound by default
     at_cutoff = await make_file()
     await _completed(session, at_cutoff, at=cutoff, embedding=True)  # the 2026.12.3 deploy: already has the fixes
     re_analysed = await make_file()
@@ -655,24 +657,28 @@ async def test_stale_beat_grid_selects_embedded_analyses_in_the_window_and_nothi
     plan = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True)
     first_run = await plan_completed_reanalysis(session, cutoff=cutoff)
 
-    assert {c.file.id: (c.bucket, route) for c, route in plan.routed} == {c_short.id: ("C", ROUTE_LOCAL), c_long.id: ("C", ROUTE_CLOUD)}
+    assert {c.file.id: (c.bucket, route) for c, route in plan.routed} == {
+        c_short.id: ("C", ROUTE_LOCAL),
+        c_long.id: ("C", ROUTE_CLOUD),
+        pre_release.id: ("C", ROUTE_LOCAL),
+    }
     assert {c.file.id for c, _ in first_run.routed} == {no_embedding.id, failed.id}, "A and B never pick an embedded file"
     lines = plan.lines()
-    assert lines[0].startswith("bucket C") and "local=1 cloud=1 in_cloud_pipeline=0 live_job=0" in lines[0]
-    assert "total: 2 file(s)" in lines[1]
+    assert lines[0].startswith("bucket C") and "local=2 cloud=1 in_cloud_pipeline=0 live_job=0" in lines[0]
+    assert "total: 3 file(s)" in lines[1]
     assert await session.scalar(select(func.count()).select_from(CloudJob)) == 0, "the dry run wrote nothing"
 
 
-async def test_since_widens_the_window_and_is_validated(session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any]) -> None:
+async def test_since_is_an_optional_lower_bound_and_is_validated(session: AsyncSession, make_file: Any, env: tuple[PostgresQueue, Any]) -> None:
     cutoff = datetime(2026, 12, 15, 2, 5, tzinfo=UTC)
     older = await make_file()
     await _completed(session, older, at=datetime(2026, 11, 20, tzinfo=UTC), embedding=True)
 
     default = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True)
-    widened = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=datetime(2026, 11, 1, tzinfo=UTC))
+    bounded = await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=_SINCE)
 
-    assert [c.file.id for c, _ in default.routed] == []
-    assert [c.file.id for c, _ in widened.routed] == [older.id]
+    assert [c.file.id for c, _ in default.routed] == [older.id], "no --since: every embedded analysis before the cutoff"
+    assert [c.file.id for c, _ in bounded.routed] == [], "--since excludes an analysis completed before it"
     with pytest.raises(ValueError, match="since must be timezone-aware"):
         await plan_completed_reanalysis(session, cutoff=cutoff, stale_beat_grid=True, since=datetime(2026, 11, 1))
     with pytest.raises(ValueError, match="since must be before cutoff"):
@@ -691,8 +697,8 @@ async def test_stale_beat_grid_apply_queues_below_first_passes_and_a_rerun_reque
     await _completed(session, local, embedding=True, duration=60.0)
     await _completed(session, long_, embedding=True, duration=cloud_on + 60.0)
 
-    _, first = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True, since=_DEFAULT_SINCE)
-    _, second = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True, since=_DEFAULT_SINCE)
+    _, first = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True)
+    _, second = await enqueue_completed_reanalysis(session, app_state, cutoff=cutoff, stale_beat_grid=True)
 
     assert {o.file_id: (o.bucket, o.outcome) for o in first} == {local.id: ("C", "queued"), long_.id: ("C", "awaiting_cloud")}
     assert await _saq_priority(session, local) == _STAGE_PRIORITY + REANALYSIS_PRIORITY_OFFSET
