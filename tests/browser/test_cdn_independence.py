@@ -45,3 +45,18 @@ async def test_a_host_the_suite_does_not_know_is_unreachable(page_at: Any) -> No
             "() => fetch('https://example.invalid/x.js', {mode: 'no-cors'}).then(() => 'reached', () => 'blocked')",
         )
     assert outcome == "blocked"
+
+
+async def test_the_real_inter_and_jura_faces_load_and_apply(page_at: Any) -> None:
+    """The font stylesheet is answered verbatim and its woff2 files load, so layout is measured in the real fonts.
+
+    A bare "the page rendered" would also be true in a fallback font, which is exactly how an earlier version of the font
+    serving shipped green on macOS and red on Linux CI (the Details button measured wider than in Google's fonts).
+    """
+    async with page_at() as page:
+        await open_shell(page)
+        await page.evaluate("() => document.fonts.ready")
+        loaded = await page.evaluate("() => [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family.replace(/[\"']/g, ''))")
+        unloaded = await page.evaluate("() => [...document.fonts].filter(f => f.status === 'error').map(f => f.family + ' ' + f.weight)")
+    assert not unloaded, f"font faces that failed to load: {unloaded}"
+    assert {"Inter", "Jura"} <= set(loaded), f"Inter and Jura must both load and be used by the shell; loaded faces: {sorted(set(loaded))}"

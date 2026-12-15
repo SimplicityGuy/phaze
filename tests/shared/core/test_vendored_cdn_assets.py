@@ -11,14 +11,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from pathlib import Path
 import re
 
 import pytest
 
 from tests.browser.axe import AXE_SHA384, AXE_URL
-from tests.browser.cdn_assets import CDN_ASSETS, FONT_CSS_URL, FONT_DIR, FONT_FILES, VENDOR_DIR, asset_path
+from tests.browser.cdn_assets import CDN_ASSETS, FONT_CSS_FILE, FONT_CSS_URL, FONT_DIR, VENDOR_DIR, asset_path, font_file_for
 
 
 _SHELL_HTML = Path(__file__).resolve().parents[3] / "src" / "phaze" / "templates" / "shell" / "shell.html"
@@ -74,8 +73,11 @@ def test_the_font_stylesheet_the_suite_answers_is_the_one_shell_html_links() -> 
     assert hrefs == [FONT_CSS_URL]
 
 
-def test_the_served_fonts_are_the_files_google_serves_per_their_recorded_provenance() -> None:
-    recorded = {entry["source"]: entry["sha256"] for entry in json.loads((FONT_DIR / "provenance.json").read_text())["fonts"]}
-    for family, (name, gstatic, _) in FONT_FILES.items():
-        assert gstatic in recorded, f"{family}: {gstatic} is not a source recorded in provenance.json"
-        assert hashlib.sha256((FONT_DIR / name).read_bytes()).hexdigest() == recorded[gstatic], f"{family}: {name} drifted from its recorded sha256"
+def test_every_font_file_the_snapshot_names_is_checked_in_and_nothing_else_is() -> None:
+    names = re.findall(r"url\((https://fonts\.gstatic\.com/[^)]+)\)", FONT_CSS_FILE.read_text())
+    assert names, "the font stylesheet snapshot names no font files, so this guard would be vacuous"
+    missing = [url for url in names if font_file_for(url) is None]
+    assert not missing, f"font files named by the snapshot but not checked in: {missing}"
+    on_disk = {p.name for p in FONT_DIR.glob("*.woff2")}
+    assert on_disk == {url.rsplit("/", 1)[-1] for url in names}, "unreferenced font files under tests/vendor/cdn/fonts"
+    assert all(font_file_for(url).read_bytes()[:4] == b"wOF2" for url in names), "a checked-in font is not a woff2 file"

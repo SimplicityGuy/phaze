@@ -16,10 +16,16 @@ Why not vendoring into ``static/`` or a bounded retry: the first changes how pro
 change, not a test fix), and the second keeps the dependency and only makes it fail less often.
 
 Everything else that is not the app itself is answered locally too. The Google Fonts stylesheet is not a
-script, but layout assertions measure text in it (``test_files_details_width.py`` fails on the fallback
-font), so it is answered with a stylesheet built from the very woff2 files Google serves, which
-``docs/diagrams/fonts/`` already holds with their provenance. Any other foreign request is aborted, so a
-test cannot quietly start depending on a host this module does not know.
+script, but layout assertions measure text in it (``test_files_details_width.py`` is sensitive to a
+couple of pixels), so it is answered with the stylesheet Google served to a Chrome user agent, VERBATIM,
+and every ``fonts.gstatic.com`` file that stylesheet names is served from ``tests/vendor/cdn/fonts/``. An
+earlier version of this module generated its own ``@font-face`` rules from older woff2 files in
+``docs/diagrams/fonts/`` (Inter v20, weight ranges instead of Google's discrete weights); Linux CI measured
+the Details button 0.9px wider than with Google's real fonts and failed the width test. Verbatim bytes and
+verbatim rules are what "the real fonts apply" means. The snapshot is dated 2026-12-15; the link in
+``shell.html`` is not version-pinned in production, so refresh the snapshot deliberately, not on a CDN's
+schedule. Any other foreign request is aborted, so a test cannot quietly start depending on a host this
+module does not know.
 """
 
 from __future__ import annotations
@@ -41,15 +47,19 @@ CDN_ASSETS: dict[str, str] = {
     "https://cdn.jsdelivr.net/npm/axe-core@4.10.3/axe.min.js": "axe-core-4.10.3.min.js",
 }
 
-# The shell's font stylesheet link (guarded against shell.html) and the latin-subset variable fonts behind it.
+# The shell's font stylesheet link (guarded against shell.html), its verbatim snapshot, and the woff2 files it names.
 FONT_CSS_URL = "https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Jura:wght@300;500&display=swap"
-FONT_DIR = Path(__file__).resolve().parents[2] / "docs" / "diagrams" / "fonts"
-# family -> (woff2 in FONT_DIR, the gstatic URL Google serves it from, weight range). The files are variable fonts, so one
-# file covers both weights of its family (``provenance.json`` records the same sha256 for both weight entries).
-FONT_FILES: dict[str, tuple[str, str, str]] = {
-    "Inter": ("inter-400.woff2", "https://fonts.gstatic.com/s/inter/v20/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7W0Q5nw.woff2", "400 600"),
-    "Jura": ("jura-300.woff2", "https://fonts.gstatic.com/s/jura/v34/z7NbdRfiaC4VXcRJUQZA3Jw.woff2", "300 500"),
-}
+FONT_DIR = VENDOR_DIR / "fonts"
+FONT_CSS_FILE = FONT_DIR / "google-fonts.css"
+_GSTATIC_PREFIX = "https://fonts.gstatic.com/"
+
+
+def font_file_for(url: str) -> Path | None:
+    """The checked-in woff2 for a ``fonts.gstatic.com`` URL the snapshot names, or None."""
+    if not url.startswith(_GSTATIC_PREFIX):
+        return None
+    path = FONT_DIR / url.rsplit("/", 1)[-1]
+    return path if path.is_file() else None
 
 
 def asset_path(url: str) -> Path:
@@ -68,14 +78,11 @@ async def _handle_foreign_request(route: Any) -> None:
             body=asset_path(url).read_bytes(),
         )
     elif url == FONT_CSS_URL:
-        css = "".join(
-            f"@font-face{{font-family:'{family}';font-style:normal;font-weight:{weight};font-display:swap;src:url({gstatic}) format('woff2');}}\n"
-            for family, (_, gstatic, weight) in FONT_FILES.items()
+        await route.fulfill(
+            status=200, content_type="text/css; charset=utf-8", headers={"access-control-allow-origin": "*"}, body=FONT_CSS_FILE.read_bytes()
         )
-        await route.fulfill(status=200, content_type="text/css; charset=utf-8", headers={"access-control-allow-origin": "*"}, body=css)
-    elif any(url == gstatic for _, gstatic, _ in FONT_FILES.values()):
-        name = next(file for file, gstatic, _ in FONT_FILES.values() if gstatic == url)
-        await route.fulfill(status=200, content_type="font/woff2", headers={"access-control-allow-origin": "*"}, body=(FONT_DIR / name).read_bytes())
+    elif (font := font_file_for(url)) is not None:
+        await route.fulfill(status=200, content_type="font/woff2", headers={"access-control-allow-origin": "*"}, body=font.read_bytes())
     else:
         await route.abort("blockedbyclient")
 
