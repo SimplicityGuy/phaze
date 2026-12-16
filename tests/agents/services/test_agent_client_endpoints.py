@@ -477,3 +477,47 @@ async def test_a_client_error_carries_its_status_and_detail(client, response, st
         )
     assert (caught.value.status_code, caught.value.detail) == (status_code, detail)
     assert route.call_count == 1  # a 4xx is never retried (D-12)
+
+
+@respx.mock
+async def test_patch_cue_write_uses_correct_url_and_body(client):  # type: ignore[no-untyped-def]
+    """phaze-bujj6: patch_cue_write -> PATCH /api/internal/agent/cue-writes/{log_id}; log_id rides the path only."""
+    from phaze.enums.cue_write import CueWriteStatus
+    from phaze.schemas.agent_cue_writes import CueWriteResultPayload, CueWriteResultResponse
+
+    log_id = uuid.uuid4()
+    route = respx.patch(f"{_BASE_URL}/api/internal/agent/cue-writes/{log_id}").mock(
+        return_value=httpx.Response(200, json={"agent_id": "fileserver-01", "log_id": str(log_id), "status": "noop", "applied": True}),
+    )
+
+    result = await client.patch_cue_write(log_id, CueWriteResultPayload(status=CueWriteStatus.NOOP, cue_path="/synthetic/set.cue", cue_version=1))
+
+    sent = json.loads(route.calls[0].request.content)
+    assert sent == {"status": "noop", "cue_path": "/synthetic/set.cue", "cue_version": 1, "error_message": None}
+    assert isinstance(result, CueWriteResultResponse) and result.status == CueWriteStatus.NOOP
+
+
+@respx.mock
+async def test_check_cue_source_omits_an_absent_log_id_for_an_older_controller(client):  # type: ignore[no-untyped-def]
+    """phaze-bujj6: an older controller forbids the ``log_id`` key, so a job without one must not send ``null``."""
+    from phaze.schemas.agent_tasks import CueSourceBinding, CueSourceCheck
+
+    binding = CueSourceBinding(
+        observation_id=uuid.uuid4(),
+        selection_token=uuid.uuid4(),
+        media_sha256="a" * 64,
+        source_sha256="b" * 64,
+        source_revision=None,
+        parser_version="1",
+        target_mapping_digest="c" * 64,
+        content_sha256="d" * 64,
+    )
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/cue-source-check").mock(return_value=httpx.Response(204))
+    check = CueSourceCheck(file_id=uuid.uuid4(), audio_path="/synthetic/set.mp3", source_binding=binding)
+    await client.check_cue_source(check)
+    log_id = uuid.uuid4()
+    await client.check_cue_source(check.model_copy(update={"log_id": log_id}))
+
+    first, second = (json.loads(call.request.content) for call in route.calls)
+    assert "log_id" not in first and first["source_binding"]["source_revision"] is None
+    assert second["log_id"] == str(log_id)

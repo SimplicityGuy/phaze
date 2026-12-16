@@ -11,12 +11,14 @@ import pytest
 from phaze.services.cue_generator import (
     CueTrackData,
     generate_cue_content,
+    latest_cue_path_and_version,
     next_cue_path,
     next_cue_path_and_version,
     parse_timestamp_string,
     retarget_cue_file_line,
     seconds_to_cue_timestamp,
     write_cue_file,
+    write_cue_file_unless_identical,
 )
 
 
@@ -489,6 +491,70 @@ class TestWriteCueFile:
         next_path, next_version = next_cue_path_and_version(audio)
         assert next_path.name == "<set-01>.v3.cue"
         assert next_version == 3
+
+
+class TestLatestCueAndIdenticalSkip:
+    """phaze-bujj6 (review R5 F5): a regenerate with unchanged bytes adds no ``.vN.cue``."""
+
+    def test_a_write_error_after_the_exclusive_create_leaves_a_file_on_disk(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Why a FAILED cue_write_log row is applied work that blocks a scan delete (services/scan_deletion).
+
+        The exclusive create makes the ``.cue`` before its bytes are written, so an ``OSError`` from the
+        write (a full disk, an I/O error) -- which ``write_cue_sheet`` reports as ``failed`` -- leaves an
+        empty or partial sheet beside the audio.
+        """
+        import phaze.services.cue_generator as cue_generator
+
+        class _FullDisk:
+            def __init__(self, fd: int) -> None:
+                self._fd = fd
+
+            def __enter__(self) -> _FullDisk:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                cue_generator.os.close(self._fd)
+
+            def write(self, _data: bytes) -> int:
+                raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(cue_generator.os, "fdopen", lambda fd, _mode: _FullDisk(fd))
+        with pytest.raises(OSError, match="No space left"):
+            write_cue_file("REM A\n", tmp_path / "set.mp3")
+        assert (tmp_path / "set.cue").exists()
+
+    def test_no_cue_yet_is_none(self, tmp_path: Path) -> None:
+        assert latest_cue_path_and_version(tmp_path / "set.mp3") is None
+
+    def test_highest_version_wins_and_counts_without_the_base(self, tmp_path: Path) -> None:
+        audio = tmp_path / "set.mp3"
+        (tmp_path / "set.cue").write_text("a")
+        (tmp_path / "set.v3.cue").write_text("c")
+        (tmp_path / "set.v2.cue").write_text("b")
+        (tmp_path / "set.v9.cue").mkdir()  # a directory with a CUE-like name is not a version
+        (tmp_path / "other.v7.cue").write_text("x")  # another recording's sheet
+        assert latest_cue_path_and_version(audio) == (tmp_path / "set.v3.cue", 3)
+        (tmp_path / "set.cue").unlink()
+        assert latest_cue_path_and_version(audio) == (tmp_path / "set.v3.cue", 3)
+
+    def test_identical_newest_is_reported_and_nothing_is_written(self, tmp_path: Path) -> None:
+        audio = tmp_path / "set.mp3"
+        assert write_cue_file_unless_identical("REM A\n", audio) == (tmp_path / "set.cue", 1, True)
+        assert write_cue_file_unless_identical("REM A\n", audio) == (tmp_path / "set.cue", 1, False)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["set.cue"]
+
+    @pytest.mark.parametrize("on_disk", ["REM B\n", "REM AA\n"], ids=["same-size-different-bytes", "different-size"])
+    def test_a_different_newest_gets_the_next_version(self, tmp_path: Path, on_disk: str) -> None:
+        audio = tmp_path / "set.mp3"
+        (tmp_path / "set.cue").write_bytes(on_disk.encode("utf-8-sig"))
+        assert write_cue_file_unless_identical("REM A\n", audio) == (tmp_path / "set.v2.cue", 2, True)
+
+    def test_only_the_newest_version_is_compared(self, tmp_path: Path) -> None:
+        """Content equal to an OLDER version but not the newest is a new version (the spec is "the last")."""
+        audio = tmp_path / "set.mp3"
+        write_cue_file_unless_identical("REM A\n", audio)
+        write_cue_file_unless_identical("REM B\n", audio)
+        assert write_cue_file_unless_identical("REM A\n", audio) == (tmp_path / "set.v3.cue", 3, True)
 
 
 class TestWriteCueFileConcurrency:

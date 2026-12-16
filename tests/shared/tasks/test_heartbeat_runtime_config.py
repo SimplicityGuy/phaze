@@ -307,6 +307,7 @@ async def test_a_beat_without_effective_config_omits_the_key_for_an_old_control_
     assert len(accepted) == 1
     assert "effective_config" not in accepted[0]
     assert "selected_cue_v1" not in accepted[0]
+    assert "cue_write_log_v1" not in accepted[0]
 
 
 @respx.mock

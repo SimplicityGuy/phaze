@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     from phaze.schemas.agent_companion_features import CompanionFeaturesChunk, CompanionFeaturesResponse
     from phaze.schemas.agent_config import AgentConfigResponse
 
+    # phaze-bujj6 CUE-write result callback.
+    from phaze.schemas.agent_cue_writes import CueWriteResultPayload, CueWriteResultResponse
+
     # D-06 execution-batch schema.
     from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
     from phaze.schemas.agent_execution import (
@@ -831,6 +834,18 @@ class PhazeAgentClient:
         """Validate one pinned selected authority; stale/unauthorized responses refuse the write."""
         await self._request("POST", "/api/internal/agent/cue-source-check", json=payload.model_dump(mode="json"))
 
+    async def patch_cue_write(self, log_id: uuid.UUID, payload: CueWriteResultPayload) -> CueWriteResultResponse:
+        """PATCH /api/internal/agent/cue-writes/{log_id} -- what ``write_cue_sheet`` did (phaze-bujj6).
+
+        Moves the control plane's ``cue_write_log`` row out of ``queued``. Idempotent on ``log_id``:
+        a replay after the first report landed gets 200 with ``applied=false``. ``log_id`` rides the
+        path only (AUTH-01). httpx-only, no database import (tests/shared/core/test_task_split.py).
+        """
+        from phaze.schemas.agent_cue_writes import CueWriteResultResponse  # noqa: PLC0415
+
+        response = await self._request("PATCH", f"/api/internal/agent/cue-writes/{log_id}", json=payload.model_dump(mode="json"))
+        return CueWriteResultResponse.model_validate(response.json())
+
     async def heartbeat(self, payload: HeartbeatRequest) -> None:
         """POST /api/internal/agent/heartbeat -- agent liveness ping (204 No Content).
 
@@ -845,7 +860,8 @@ class PhazeAgentClient:
             json=payload.model_dump(
                 mode="json",
                 exclude=({"effective_config"} if payload.effective_config is None else set())
-                | ({"selected_cue_v1"} if payload.selected_cue_v1 is None else set()),
+                | ({"selected_cue_v1"} if payload.selected_cue_v1 is None else set())
+                | ({"cue_write_log_v1"} if payload.cue_write_log_v1 is None else set()),
             ),
         )
         return None

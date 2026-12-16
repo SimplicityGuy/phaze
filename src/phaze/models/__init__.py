@@ -8,6 +8,7 @@ from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.companion_content import CompanionContentFeatures
 from phaze.models.companion_import import CompanionImportItem, CompanionImportRun, ProviderAcquisitionAttempt
 from phaze.models.companion_junk_review import CompanionJunkReview
+from phaze.models.cue_write_log import CueWriteLog, CueWriteStatus
 from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.dedup_review_plan import DedupReviewPlan
 from phaze.models.deployment import Deployment
@@ -55,6 +56,8 @@ __all__ = [
     "CompanionImportItem",
     "CompanionImportRun",
     "CompanionJunkReview",
+    "CueWriteLog",
+    "CueWriteStatus",
     "DedupResolution",
     "DedupReviewPlan",
     "Deployment",

@@ -21,18 +21,17 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
-import structlog
 
 from phaze.database import get_session
+from phaze.enums.cue_write import CueWriteStatus
 from phaze.models.file import FileRecord
 from phaze.routers.request_guards import require_same_origin_form
 from phaze.schemas.agent_tasks import CueSourceBinding, WriteCueSheetPayload
+from phaze.services.cue_writer import CueWriteAlreadyQueuedError, enqueue_cue_write
 from phaze.services.selected_cue import agent_supports_selected_cue, build_selected_cue_artifact, validate_selected_cue_binding
 from phaze.services.stage_status import is_applied
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
-
-logger = structlog.get_logger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -115,14 +114,23 @@ async def generate_selected_cue(
     payload = WriteCueSheetPayload(
         file_id=media_id, source_binding=reviewed, agent_id=artifact.file.agent_id, audio_path=artifact.file.current_path, content=artifact.content
     )
-    await session.commit()  # Release the read transaction before the broker round-trip.
+    # phaze-bujj6: the click is recorded in cue_write_log before the job is dispatched; a second
+    # click while the first is still queued is refused instead of queueing a second write.
     try:
-        await request.app.state.task_router.enqueue_for_file(file_record=artifact.file, task_name="write_cue_sheet", payload=payload)
-    except Exception:
-        logger.warning("selected CUE dispatch failed", media_id=str(media_id), exc_info=True)
+        log_entry = await enqueue_cue_write(session, request.app.state.task_router, artifact.file, payload)
+    except CueWriteAlreadyQueuedError:
+        await session.rollback()
+        return await _selected_preview_response(
+            request, session, media_id, "A CUE write for this recording is already queued; wait for the agent to report it, then check the Audit log"
+        )
+    if log_entry.status == CueWriteStatus.FAILED:
         return await _selected_preview_response(
             request, session, media_id, "Could not queue the CUE artifact; check the agent and task broker, then retry"
         )
     return await _selected_preview_response(
-        request, session, media_id, "CUE artifact queued; the worker will recheck this exact reviewed source before writing"
+        request,
+        session,
+        media_id,
+        "CUE artifact queued; the worker will recheck this exact reviewed source before writing, and skips the write if the newest CUE"
+        " already has these exact contents. The outcome appears in the Audit log",
     )

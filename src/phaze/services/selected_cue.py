@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
@@ -38,18 +38,28 @@ class SelectedCueArtifact:
     omitted_track_count: int
 
 
+# phaze-bujj6: every CUE job now carries a ``cue_write_log`` id, which an older agent's payload model
+# forbids, so dispatch needs both capabilities from the same meta lane.
+_CUE_CAPABILITIES = ("selected_cue_v1", "cue_write_log_v1")
+
+
 async def agent_supports_selected_cue(session: AsyncSession, agent_id: str) -> bool:
-    """Only a recently received owning meta/all-mode capability permits the new wire shape."""
+    """Only recently received owning meta/all-mode capabilities permit the new wire shape."""
     agent = await session.scalar(select(Agent).where(Agent.id == agent_id).execution_options(populate_existing=True))
     if agent is None or agent.revoked_at is not None:
         return False
     status = agent.last_status or {}
     if isinstance(status.get("lanes"), dict):
         status = status["lanes"].get("meta", {})
-    if not isinstance(status, dict) or status.get("selected_cue_v1") is not True:
+    # ``lanes.meta`` is agent-written JSON: anything but an object grants nothing.
+    return isinstance(status, dict) and all(_capability_is_current(status, capability) for capability in _CUE_CAPABILITIES)
+
+
+def _capability_is_current(status: dict[str, Any], capability: str) -> bool:
+    if status.get(capability) is not True:
         return False
     try:
-        received = datetime.fromisoformat(status["selected_cue_v1_received_at"])
+        received = datetime.fromisoformat(status[f"{capability}_received_at"])
         return 0 <= (datetime.now(UTC) - received).total_seconds() < AGENT_LIVENESS_ALIVE_SECONDS
     except (KeyError, TypeError, ValueError):
         return False

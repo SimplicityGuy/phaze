@@ -57,6 +57,10 @@ LEDGER_REPLAY_TIME_INVARIANT: frozenset[str] = frozenset(
         "push_file",
         "submit_cloud_job",
         "write_file_tags",
+        # phaze-bujj6: the reviewed source binding, the rendered sheet and the audio path -- no clock
+        # and no credential. A late replay is re-checked by the controller (binding still current,
+        # row still queued) before it writes, and an identical newest sheet makes it a noop.
+        "write_cue_sheet",
         # phaze-5fta.3: the payload is at most a ``batch_size`` page-size knob -- the sweep reads
         # the corpus at RUN time and names no file, no credential and no clock. A row replayed a
         # week later recomputes against the corpus as it stands then, which is the only thing a

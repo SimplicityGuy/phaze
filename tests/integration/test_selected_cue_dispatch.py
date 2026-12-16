@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import select, update
 
 from phaze.config import AgentSettings
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.discogs_link import DiscogsLink
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.provider_source import ProviderRecordingSelection, ProviderSourceObservation
@@ -70,7 +71,7 @@ async def test_real_selected_cue_dispatch_authenticated_worker_and_stale_refusal
     ) as agent_http:
         beat = await agent_http.post(
             "/api/internal/agent/heartbeat",
-            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True},
+            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True, "cue_write_log_v1": True},
         )
         assert beat.status_code == 204 and await agent_supports_selected_cue(session, agent.id)
         preview = await client.get(f"/cue/files/{media.id}/preview")
@@ -89,42 +90,88 @@ async def test_real_selected_cue_dispatch_authenticated_worker_and_stale_refusal
         cfg.scan_roots = [str(tmp_path)]
         with patch("phaze.tasks.cue_write.get_settings", return_value=cfg):
             result = await write_cue_sheet({"api_client": api}, **kwargs)
-        assert result["cue_version"] == 1
+        assert result["cue_version"] == 1 and result["status"] == "written"
         written = audio.with_suffix(".cue").read_text(encoding="utf-8-sig")
         assert "INDEX 01 00:01:01" in written and "INDEX 01 00:02:02" in written
         assert 'REM LABEL "Accepted Label"' in written and 'REM YEAR "2025"' in written
+        first = await session.scalar(
+            select(CueWriteLog).where(CueWriteLog.id == uuid.UUID(kwargs["log_id"])).execution_options(populate_existing=True)
+        )
+        assert first.status == "written" and first.cue_version == 1 and first.cue_path == str(audio.with_suffix(".cue"))
+        # A duplicate of a job that already reported: the controller refuses the stale log_id before
+        # any disk I/O, the refusal is reported, and the first outcome stands (applied=false).
+        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg):
+            assert (await write_cue_sheet({"api_client": api}, **kwargs))["status"] == "failed"
+        await session.refresh(first)
+        assert first.status == "written" and not audio.with_name("recording.v2.cue").exists()
         # A changed accepted overlay changes the actual artifact digest even with the same selected token.
+        # Queued before the change, run after it: actual HTTP 409 refuses disk I/O, and the row records why.
+        stale_job = await _queue_one(client, router, media.id, form)
         accepted.discogs_year = 2026
         await session.commit()
         assert (await build_selected_cue_artifact(session, media.id)).binding.content_sha256 != artifact.binding.content_sha256
-        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg), pytest.raises(AgentApiClientError):
-            await write_cue_sheet({"api_client": api}, **kwargs)
+        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg):
+            assert (await write_cue_sheet({"api_client": api}, **stale_job))["status"] == "failed"
+        refused = await session.scalar(select(CueWriteLog).where(CueWriteLog.id == uuid.UUID(stale_job["log_id"])))
+        assert refused.status == "failed" and "409" in refused.error_message and refused.cue_path is None
         assert not audio.with_name("recording.v2.cue").exists()
         # Selection changed while the same payload waited in the queue: actual HTTP409 refuses disk I/O.
+        current = await build_selected_cue_artifact(session, media.id)
+        waiting = await _queue_one(client, router, media.id, {**form, "binding": current.binding.model_dump_json()})
         await session.execute(
             update(ProviderRecordingSelection).where(ProviderRecordingSelection.media_id == media.id).values(selection_token=uuid.uuid4())
         )
         await session.commit()
-        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg), pytest.raises(AgentApiClientError):
-            await write_cue_sheet({"api_client": api}, **kwargs)
+        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg):
+            assert (await write_cue_sheet({"api_client": api}, **waiting))["status"] == "failed"
         assert not audio.with_name("recording.v2.cue").exists()
+        # A job queued by a controller from before cue_write_log carries no log_id: it keeps the old raise.
+        legacy = {key: value for key, value in waiting.items() if key != "log_id"}
+        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg), pytest.raises(AgentApiClientError):
+            await write_cue_sheet({"api_client": api}, **legacy)
+        assert not audio.with_name("recording.v2.cue").exists()
+
+
+async def _queue_one(client, router, media_id, form: dict[str, str]) -> dict[str, object]:
+    """POST one generate click and return the job kwargs it queued."""
+    before = len(router.captures)
+    response = await client.post(f"/cue/files/{media_id}/generate", data=form)
+    assert "artifact queued" in response.text and len(router.captures) == before + 1, response.text
+    return router.captures[-1][2]
+
+
+def _capable(received_at: str) -> dict[str, object]:
+    """A meta lane status carrying both CUE capabilities, received at ``received_at``."""
+    return {
+        "selected_cue_v1": True,
+        "selected_cue_v1_received_at": received_at,
+        "cue_write_log_v1": True,
+        "cue_write_log_v1_received_at": received_at,
+    }
 
 
 async def test_capability_requires_current_owning_meta_heartbeat(session, seed_test_agent):
     agent, _ = seed_test_agent
     fresh = datetime.now(UTC).isoformat()
-    agent.last_status = {"selected_cue_v1": True, "selected_cue_v1_received_at": fresh, "lanes": {"analyze": {"selected_cue_v1": True}}}
+    agent.last_status = {**_capable(fresh), "lanes": {"analyze": {"selected_cue_v1": True, "cue_write_log_v1": True}}}
     await session.flush()
     assert not await agent_supports_selected_cue(session, agent.id)
-    agent.last_status = {"lanes": {"meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": fresh}}}
+    agent.last_status = {"lanes": {"meta": _capable(fresh)}}
     await session.flush()
     assert await agent_supports_selected_cue(session, agent.id)
-    agent.last_status = {
-        "lanes": {"meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": (datetime.now(UTC) - timedelta(minutes=2)).isoformat()}}
-    }
+    agent.last_status = {"lanes": {"meta": _capable((datetime.now(UTC) - timedelta(minutes=2)).isoformat())}}
     await session.flush()
     assert not await agent_supports_selected_cue(session, agent.id)
     agent.last_status = {"lanes": {"meta": {"agent_version": "old"}}}
+    await session.flush()
+    assert not await agent_supports_selected_cue(session, agent.id)
+    # phaze-bujj6: a meta lane from before cue_write_log forbids the job's log_id, so selected-CUE
+    # support alone no longer enables dispatch; and a stale cue_write_log claim expires like the other.
+    agent.last_status = {"lanes": {"meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": fresh}}}
+    await session.flush()
+    assert not await agent_supports_selected_cue(session, agent.id)
+    stale = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
+    agent.last_status = {"lanes": {"meta": {**_capable(fresh), "cue_write_log_v1_received_at": stale}}}
     await session.flush()
     assert not await agent_supports_selected_cue(session, agent.id)
 
@@ -181,7 +228,7 @@ async def test_invalid_frame_capture_metadata_review_requires_target_bound_exclu
     ) as agent_http:
         await agent_http.post(
             "/api/internal/agent/heartbeat",
-            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True},
+            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True, "cue_write_log_v1": True},
         )
         preview = await client.get(f"/cue/files/{media.id}/preview")
         assert 'name="accept_omitted_tracks"' in preview.text and "1 tracks lack qualified offsets" in preview.text
@@ -205,8 +252,8 @@ async def test_invalid_frame_capture_metadata_review_requires_target_bound_exclu
         await session.commit()
         stale = await client.post(f"/cue/files/{media.id}/generate", data={**form, "accept_omitted_tracks": "true"})
         assert "selection or inventory changed" in stale.text and len(router.captures) == 1
-        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg), pytest.raises(AgentApiClientError):
-            await write_cue_sheet({"api_client": api}, **kwargs)
+        with patch("phaze.tasks.cue_write.get_settings", return_value=cfg):
+            assert (await write_cue_sheet({"api_client": api}, **kwargs))["status"] == "failed"
         assert not audio.with_name("recording.v2.cue").exists()
 
 
@@ -255,7 +302,7 @@ async def test_selected_cue_http_refusals_preserve_recoverable_preview(client, s
     await decide_local_source(session, decision(media, companion, imported.tracklist_observation_id, ordinal=1), actor="reviewer")
     if fault != "unapplied":
         session.add(RenameProposal(file_id=media.id, proposed_filename=media.original_filename, status=ProposalStatus.EXECUTED))
-    agent.last_status = {"lanes": {"meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": datetime.now(UTC).isoformat()}}}
+    agent.last_status = {"lanes": {"meta": _capable(datetime.now(UTC).isoformat())}}
     await session.commit()
     artifact = await build_selected_cue_artifact(session, media.id)
     form = {"binding": artifact.binding.model_dump_json(), "audio_path": str(audio)}

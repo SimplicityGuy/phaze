@@ -22,6 +22,7 @@ Coverage:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 import uuid
 
@@ -31,6 +32,7 @@ from sqlalchemy import func, select
 from phaze.models.analysis import AnalysisResult
 from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.companion_content import CompanionContentFeatures
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.discogs_link import DiscogsLink
 from phaze.models.execution import ExecutionLog
@@ -75,6 +77,9 @@ _EXPECTED_COUNTS = {
     # phaze-brsc4: a tag-write row is applied work and now REFUSES a scan delete, so the default
     # (machine-state-only) full graph carries none. Applied work is seeded by ``applied=True``.
     "tag_write_log": 0,
+    # phaze-bujj6: the CUE-write record goes with its file. The default graph carries a NOOP row
+    # (it wrote nothing); a queued, written or failed one refuses the delete like a tag write.
+    "cue_write_log": 1,
     "file_companions": 1,
     # phaze-6l74: a force-skip sidecar (fk_stage_skip_file_id_files, NO ON DELETE) on the media file.
     # Before the fix this blocked the files delete with a ForeignKeyViolation (batch undeletable).
@@ -153,6 +158,17 @@ async def _seed_full_graph(session: AsyncSession, *, applied: bool = False) -> u
                 status="completed",
             )
         )
+    session.add(
+        CueWriteLog(
+            id=uuid.uuid4(),
+            file_id=media.id,
+            content_sha256="e" * 64,
+            status="noop",
+            cue_path="/data/music/media.cue",
+            cue_version=1,
+            written_at=datetime.now(UTC),
+        )
+    )
     session.add(FileCompanion(id=uuid.uuid4(), companion_id=companion.id, media_id=media.id))
     # phaze-osy6j: the companion's content-features sidecar (FK ON DELETE CASCADE, deleted explicitly).
     session.add(
@@ -236,6 +252,7 @@ async def test_cascade_removes_full_graph_and_returns_counts(session: AsyncSessi
         AnalysisResult,
         FileMetadata,
         TagWriteLog,
+        CueWriteLog,
         FileCompanion,
         StageSkip,
         FileRecord,
@@ -257,6 +274,7 @@ async def test_cascade_does_not_touch_sibling_batch(session: AsyncSession) -> No
     assert await _count(session, FileMetadata) == _EXPECTED_COUNTS["metadata"]
     assert await _count(session, AnalysisResult) == _EXPECTED_COUNTS["analysis"]
     assert await _count(session, TagWriteLog) == _EXPECTED_COUNTS["tag_write_log"]
+    assert await _count(session, CueWriteLog) == _EXPECTED_COUNTS["cue_write_log"]
     assert await _count(session, RenameProposal) == _EXPECTED_COUNTS["proposals"]
     assert await _count(session, ExecutionLog) == _EXPECTED_COUNTS["execution_log"]
     assert await _count(session, Tracklist) == _EXPECTED_COUNTS["tracklists"]
@@ -488,7 +506,18 @@ async def test_cascade_purges_scheduling_ledger_rows_for_its_files(session: Asyn
 # table the cascade would have touched are compared before and after, so a refusal that deleted a
 # prefix of the steps before raising would fail here.
 
-_COUNTED_MODELS = (ExecutionLog, RenameProposal, TagWriteLog, FileRecord, FileMetadata, AnalysisResult, DedupResolution, Tracklist, ScanBatch)
+_COUNTED_MODELS = (
+    ExecutionLog,
+    RenameProposal,
+    TagWriteLog,
+    CueWriteLog,
+    FileRecord,
+    FileMetadata,
+    AnalysisResult,
+    DedupResolution,
+    Tracklist,
+    ScanBatch,
+)
 
 
 async def _snapshot(session: AsyncSession) -> dict[str, int]:
@@ -547,6 +576,57 @@ async def test_scan_delete_refuses_a_tag_write_row_including_a_queued_one(sessio
 
     assert excinfo.value.blockers == {"tag_write": 1}
     assert await _snapshot(session) == before
+
+
+def _cue_row(file_id: uuid.UUID, status: str) -> CueWriteLog:
+    """A cue_write_log row in ``status`` that satisfies the table's CHECKs."""
+    reported = None if status == "queued" else datetime.now(UTC)
+    has_file = status in {"written", "noop"}
+    return CueWriteLog(
+        id=uuid.uuid4(),
+        file_id=file_id,
+        content_sha256="e" * 64,
+        status=status,
+        cue_path="/data/music/one.cue" if has_file else None,
+        cue_version=1 if has_file else None,
+        error_message="synthetic failure" if status == "failed" else None,
+        written_at=reported,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cue_status", ["queued", "written", "failed"])
+async def test_scan_and_file_delete_refuse_a_queued_written_or_failed_cue_write(session: AsyncSession, cue_status: str) -> None:
+    """phaze-bujj6: a CUE write that touched, or may yet touch, the archive is applied work.
+
+    ``failed`` blocks too: the agent's exclusive create makes the ``.cue`` file before writing its
+    bytes, so a failed row can stand for a partial file on disk (see the next test).
+    """
+    batch, record = await _batch_with_one_file(session)
+    session.add(_cue_row(record.id, cue_status))
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as scan_refusal:
+        await delete_scan_cascade(session, batch.id)
+    with pytest.raises(RetentionBlockedError) as file_refusal:
+        await delete_file_cascade(session, record.id)
+
+    assert scan_refusal.value.blockers == file_refusal.value.blockers == {"cue_write": 1}
+    assert str(scan_refusal.value) == "1 file (cue_write)"
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+async def test_a_noop_cue_write_wrote_nothing_and_goes_with_the_scan(session: AsyncSession) -> None:
+    batch, record = await _batch_with_one_file(session)
+    session.add(_cue_row(record.id, "noop"))
+    await session.flush()
+
+    counts = await delete_scan_cascade(session, batch.id)
+
+    assert counts["cue_write_log"] == 1
+    assert await _count(session, CueWriteLog) == 0
 
 
 @pytest.mark.asyncio

@@ -66,6 +66,7 @@ from phaze.models.cloud_budget import CloudBudget
 from phaze.models.cloud_job import CloudJob
 from phaze.models.companion_content import CompanionContentFeatures
 from phaze.models.companion_junk_review import CompanionJunkReview
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.file import FileRecord
 from phaze.models.file_companion import FileCompanion
 from phaze.models.metadata import FileMetadata
@@ -443,7 +444,7 @@ async def _merge_children(session: AsyncSession, *, keep: uuid.UUID, drop: uuid.
     if keep_pending:
         moved_proposals = moved_proposals.where(RenameProposal.status != ProposalStatus.PENDING.value)
     await session.execute(moved_proposals.values(file_id=keep).execution_options(synchronize_session=False))
-    for history_model in (TagWriteLog, Tracklist):
+    for history_model in (TagWriteLog, CueWriteLog, Tracklist):
         await _reparent(session, history_model, keep, drop)
     await _move_one_to_one(session, CompanionContentFeatures, keep, drop)
     kept_stages = select(StageSkip.stage).where(StageSkip.file_id == keep)

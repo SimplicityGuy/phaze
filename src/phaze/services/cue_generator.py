@@ -285,6 +285,49 @@ def next_cue_path_and_version(audio_path: Path) -> tuple[Path, int]:
     return parent / f"{base}.v{max_version + 1}.cue", max_version + 1
 
 
+def latest_cue_path_and_version(audio_path: Path) -> tuple[Path, int] | None:
+    """The highest-versioned CUE beside ``audio_path`` (``audio.cue`` counts as v1), or None if there is none.
+
+    phaze-bujj6: the file a new write is compared against, so a click that renders the same bytes
+    as the newest version adds no ``.vN.cue``. Same naming as :func:`next_cue_path_and_version`;
+    unlike it, a ``.vN.cue`` counts even when the base ``audio.cue`` has been deleted.
+    """
+    base = audio_path.stem
+    parent = audio_path.parent
+    pattern = re.compile(rf"^{re.escape(base)}\.v(\d+)\.cue$")
+    latest: tuple[Path, int] | None = None
+    base_cue = parent / f"{base}.cue"
+    if base_cue.is_file():
+        latest = (base_cue, 1)
+    for entry in parent.iterdir():
+        m = pattern.match(entry.name)
+        if m and int(m.group(1)) > (latest[1] if latest else 0) and entry.is_file():
+            latest = (entry, int(m.group(1)))
+    return latest
+
+
+def write_cue_file_unless_identical(content: str, audio_path: Path) -> tuple[Path, int, bool]:
+    """Write ``content`` as the next CUE version, unless the newest version already holds these exact bytes.
+
+    Returns ``(path, version, written)``. ``written`` is False when nothing was created; ``path`` and
+    ``version`` then name the identical file already there (review R5 F5: a second click with
+    unchanged content used to add ``.v2.cue``, ``.v3.cue``, ...). The comparison is byte-for-byte on
+    the encoded sheet, BOM included, so a file the operator edited by hand is never mistaken for it.
+
+    Agent-side, like :func:`write_cue_file`. The compare is a check-then-act, so two concurrent jobs
+    for one file could still both write; the control plane's one-queued-row-per-file guard
+    (``services/cue_writer.py``) is what keeps them from running together.
+    """
+    encoded = content.encode("utf-8-sig")
+    latest = latest_cue_path_and_version(audio_path)
+    if latest is not None:
+        path, version = latest
+        if path.stat().st_size == len(encoded) and path.read_bytes() == encoded:
+            return path, version, False
+    path, version = write_cue_file(content, audio_path)
+    return path, version, True
+
+
 def next_cue_path(audio_path: Path) -> Path:
     """Path-only view of :func:`next_cue_path_and_version` (unchanged legacy shape)."""
     return next_cue_path_and_version(audio_path)[0]
