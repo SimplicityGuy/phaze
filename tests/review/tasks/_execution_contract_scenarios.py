@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 import uuid
 
@@ -11,8 +13,6 @@ from phaze.services.agent_client import AgentApiServerError
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     import pytest
 
 
@@ -85,3 +85,28 @@ def _fail_only_telemetry_posts() -> AsyncMock:
             raise AgentApiServerError("progress endpoint down")
 
     return AsyncMock(side_effect=_side_effect)
+
+
+def _record_file_ops(monkeypatch: pytest.MonkeyPatch, names: dict[str, str]) -> list[tuple[str, str]]:
+    """Record every read-only ``os.open`` and every ``os.link`` onto a watched file name, in order.
+
+    ``names`` maps a file name to its role. This is the level the engine reads files at (the intent
+    hash, the verify hash and the streamed copy all ``os.open`` the path), so a hash read added or
+    dropped anywhere shows up here, whichever helper does it.
+    """
+    events: list[tuple[str, str]] = []
+    real_open, real_link = os.open, os.link
+
+    def recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if not flags & (os.O_WRONLY | os.O_RDWR) and Path(path).name in names:
+            events.append(("read", names[Path(path).name]))
+        return real_open(path, flags, *args, **kwargs)
+
+    def recording_link(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name in names:
+            events.append(("link", names[Path(dst).name]))
+        real_link(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "link", recording_link)
+    return events
