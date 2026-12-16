@@ -54,6 +54,7 @@ async def hold_awaiting_cloud(
     expect_status: Sequence[str] | None = None,
     expect_upload_id: str | None = None,
     clear_cloud_phase: bool = False,
+    reanalysis: bool = False,
 ) -> bool:
     """The SINGLE go-forward writer of ``cloud_job.status='awaiting'`` (D-01/D-02). NEVER commits.
 
@@ -84,6 +85,10 @@ async def hold_awaiting_cloud(
       concurrent re-drive can otherwise win its CAS against a generation it never actually observed.
       Pinning ``upload_id`` too makes a re-drive's fresh generation fail the CAS -- a clean no-op --
       instead of silently spilling live work out from under its running job.
+
+    ``reanalysis`` (hold mode only, phaze-zy3jk) records that ``reanalyze-completed`` wrote this hold, so its
+    ``--cancel`` can release exactly its own holds; every other writer leaves it False, and a re-stamp resets it.
+    Spill mode never touches it: a spill returns the SAME chain to ``awaiting``.
 
     ``'awaiting'`` is deliberately OUT of :data:`IN_FLIGHT`, so a held/re-stamped row never inflates any
     backend's ``in_flight_count`` (D-03). NEVER commits in EITHER mode -- the caller owns the commit
@@ -129,6 +134,7 @@ async def hold_awaiting_cloud(
             file_id=file.id,
             status=CloudJobStatus.AWAITING.value,
             attempts=attempts,
+            reanalysis=reanalysis,
         )
         stmt = stmt.on_conflict_do_update(
             # uq_cloud_job_file_id -> a plain INSERT is unsafe on the spill re-stamp case; upsert on file_id.
@@ -141,7 +147,12 @@ async def hold_awaiting_cloud(
             # (``waited = now - lane_entered_at >= cloud_spill_to_local_after_seconds``). A stale clock makes
             # ``waited`` immediately True, so a re-held file bypasses the wait window and spills to local while
             # cloud lanes are merely momentarily full. Stamp it so a fresh hold restarts the lane-entry clock.
-            set_={"status": stmt.excluded.status, "attempts": stmt.excluded.attempts, "updated_at": func.now()},
+            set_={
+                "status": stmt.excluded.status,
+                "attempts": stmt.excluded.attempts,
+                "reanalysis": stmt.excluded.reanalysis,
+                "updated_at": func.now(),
+            },
         )
         await session.execute(stmt)
         await _fold_spent_budget_if_edge(session, file.id, attempts=attempts, cap=cap, prior=prior)

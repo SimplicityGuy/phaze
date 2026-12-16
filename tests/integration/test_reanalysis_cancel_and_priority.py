@@ -386,3 +386,57 @@ async def test_a_first_pass_file_spilled_to_local_stays_at_first_pass_priority(w
 
     assert (await w.jobs())[f"process_file:{fresh.id}"] == ("queued", _STAGE_PRIORITY)
     assert REANALYSIS_META_KEY not in (await w.ledger())[f"process_file:{fresh.id}"]
+
+
+# --- phaze-zy3jk: the hold-origin marker (migration 102) -------------------------------------------------
+
+
+async def _reanalysis_mark(w: _World, record: FileRecord) -> bool | None:
+    async with w.maker() as session:
+        return await session.scalar(select(CloudJob.reanalysis).where(CloudJob.file_id == record.id))
+
+
+async def test_cancel_releases_a_marked_bucket_c_hold_and_leaves_an_unmarked_hold_on_an_embedded_file(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both directions: the producer's own hold over an embedded analysis goes; another writer's hold over the same shape stays."""
+    w = world
+    ours = await w.file(duration=w.long, completed=True, embedding=True)
+    theirs = await w.file(duration=w.long, completed=True, embedding=True)
+    await w.hold(theirs)  # a plain hold writer: marker false
+    async with w.maker() as session:
+        _, outcomes = await enqueue_completed_reanalysis(
+            session, w.app_state, cutoff=datetime.now(UTC), file_ids=[ours.id], stale_beat_grid=True, since=datetime(2026, 1, 1, tzinfo=UTC)
+        )
+    assert {o.file_id: (o.bucket, o.outcome) for o in outcomes} == {ours.id: ("C", "awaiting_cloud")}
+    assert await _reanalysis_mark(w, ours) is True
+    assert await _reanalysis_mark(w, theirs) is False
+    monkeypatch.setattr(cli, "async_session", w.maker)
+
+    assert await cli._run_cancel_reanalysis(apply=True) == 0
+
+    assert await w.cloud_rows() == {theirs.id: CloudJobStatus.AWAITING.value}
+
+
+async def test_a_plain_hold_over_a_marked_row_clears_the_marker_and_a_producer_hold_of_a_bucket_a_file_is_marked(world: _World) -> None:
+    w = world
+    a_file = await w.file(duration=w.long, completed=True)
+    await w.reanalyze(a_file)
+    assert await _reanalysis_mark(w, a_file) is True
+    await w.hold(a_file)  # a first-pass writer re-stamps the same row
+    assert await _reanalysis_mark(w, a_file) is False
+
+
+async def test_a_spill_back_to_awaiting_keeps_the_marker(world: _World) -> None:
+    """The spill path returns the SAME chain to ``awaiting``: it must not forget the chain was a re-analysis."""
+    w = world
+    f = await w.file(duration=w.long, completed=True, embedding=True)
+    async with w.maker() as session:
+        await enqueue_completed_reanalysis(
+            session, w.app_state, cutoff=datetime.now(UTC), file_ids=[f.id], stale_beat_grid=True, since=datetime(2026, 1, 1, tzinfo=UTC)
+        )
+    async with w.maker() as session:
+        await session.execute(text("UPDATE cloud_job SET status = 'uploading' WHERE file_id = :f"), {"f": f.id})
+        await hold_awaiting_cloud(session, f, attempts=1, expect_status=[CloudJobStatus.UPLOADING.value])
+        await session.commit()
+    assert await _reanalysis_mark(w, f) is True

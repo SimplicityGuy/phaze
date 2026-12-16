@@ -37,6 +37,18 @@ SELECTION, given an explicit ``cutoff`` (the run's start). Both buckets: the fil
   build that stored no embeddings, sub-windows or beat grid.
 - **Bucket B**: ``failed_at < cutoff`` and the ``error_message`` is the child-died class ("... without
   a result", ``services/analysis_exec.py``). The ~1,417 other failures are out of scope.
+- **Bucket C** (phaze-zy3jk, ``--stale-beat-grid``, selected INSTEAD of A and B): ``analysis_completed_at <
+  cutoff`` and an ``analysis_embedding`` row EXISTS -- analysed by a build that stored embeddings but
+  predates the beat-grid fixes of 2026.12.3 (#838, #840, #839). Bucket A is exactly its complement among
+  completed analyses, so A and C never overlap and together cover every analysis completed before the
+  cutoff. ``analysis`` carries no analyzer-version stamp, so "produced before 2026.12.3" can only be read
+  from ``analysis_completed_at`` against the deploy time, which is why this selector takes the same
+  explicit ``--cutoff``. ``--cancel`` releases a bucket C hold through ``cloud_job.reanalysis`` (migration 102): a
+  hold over an older embedded analysis cannot be told from another writer's by shape, so the producer marks its
+  own, and an unmarked one is left alone. With no ``--since`` bucket C is every
+  embedded analysis completed before the cutoff, including those from before 2026.12.0 (operator decision
+  2026-12-15); ``--since`` is an optional lower bound. A file the phaze-dqwcv run re-analysed has ``analysis_completed_at >= cutoff``
+  and is never picked; a file it (or this selector) has queued reads ``live_job`` / ``in_cloud_pipeline``.
 
 The cutoff is what makes a re-run converge instead of loop: a file re-analysed after the cutoff has
 ``analysis_completed_at >= cutoff`` (or, if it failed again, ``failed_at >= cutoff``) and is not picked
@@ -201,7 +213,7 @@ _TERMINAL_CLOUD_STATUSES: tuple[str, ...] = (CloudJobStatus.SUCCEEDED.value, Clo
 """``cloud_job`` statuses that END a chain: nothing is running on a compute lane for the file."""
 
 
-async def hold_for_reanalysis(session: AsyncSession, file: FileRecord) -> None:
+async def hold_for_reanalysis(session: AsyncSession, file: FileRecord, *, mark: bool = False) -> None:
     """Hold an already-analyzed file for the cloud drain as a NEW chain (phaze-8zf3w). NEVER commits.
 
     Deletes a surviving terminal (``succeeded``/``failed``) ``cloud_job`` row first, then writes the hold
@@ -214,11 +226,14 @@ async def hold_for_reanalysis(session: AsyncSession, file: FileRecord) -> None:
     hold needs: ``routers/agent_analysis``'s D-14 reaper deletes the same rows at every analyze terminal,
     and a spent cloud budget lives in the durable ``cloud_budget`` ledger, not on the row.
 
+    ``mark=True`` (``reanalyze-completed`` only, phaze-zy3jk) stamps ``cloud_job.reanalysis`` so ``--cancel`` can
+    tell this producer's hold from another writer's.
+
     The caller must already have excluded files with a LIVE cloud job (awaiting or in flight); a live row
     is never touched here (the delete is status-scoped), and ``hold_awaiting_cloud`` would only re-stamp it.
     """
     await session.execute(delete(CloudJob).where(CloudJob.file_id == file.id, CloudJob.status.in_(_TERMINAL_CLOUD_STATUSES)))
-    await hold_awaiting_cloud(session, file)
+    await hold_awaiting_cloud(session, file, reanalysis=mark)
 
 
 @dataclass(frozen=True)
@@ -256,7 +271,8 @@ class ReanalysisOutcome:
 
     bucket: str | None = None
     """``reanalyze-completed`` only (phaze-8zf3w): ``"A"`` (completed before the cutoff with no
-    embedding) or ``"B"`` (failed before the cutoff, child died without a result). ``None`` for
+    embedding) or ``"B"`` (failed before the cutoff, child died without a result) or ``"C"`` (phaze-zy3jk: completed before
+    the cutoff with an embedding, a stale beat grid). ``None`` for
     ``reenqueue-incomplete-analyses``."""
 
 
@@ -321,6 +337,8 @@ async def _hold_long_candidates_for_cloud(
     long_candidates: list[FileRecord],
     record: Callable[[ReanalysisOutcome], None],
     buckets: dict[uuid.UUID, str] | None = None,
+    *,
+    mark: bool = False,
 ) -> None:
     """Hold every long candidate for the bounded cloud drain via :func:`hold_for_reanalysis`, then
     commit once (module docstring, "CLOUD ROUTING" -- mirrors ``_route_discovered_by_duration``'s
@@ -336,7 +354,7 @@ async def _hold_long_candidates_for_cloud(
     for f in long_candidates:
         try:
             async with session.begin_nested():
-                await hold_for_reanalysis(session, f)
+                await hold_for_reanalysis(session, f, mark=mark)
         except IntegrityError:
             logger.info("reanalysis hold: file deleted before hold could commit; skipping", file_id=str(f.id))
             record(ReanalysisOutcome(f.id, f.original_path, "vanished", bucket=buckets.get(f.id)))
@@ -516,6 +534,14 @@ ROUTE_LIVE_CLOUD = "in_cloud_pipeline"
 ROUTE_LIVE_JOB = "live_job"
 ROUTES: tuple[str, ...] = (ROUTE_LOCAL, ROUTE_CLOUD, ROUTE_LIVE_CLOUD, ROUTE_LIVE_JOB)
 
+FIRST_RUN_BUCKETS: tuple[str, ...] = ("A", "B")
+STALE_BEAT_GRID_BUCKETS: tuple[str, ...] = ("C",)
+BUCKET_LABELS: dict[str, str] = {
+    "A": "completed before cutoff, no embedding",
+    "B": "failed before cutoff, child died",
+    "C": "completed before cutoff, has embedding: beat grid predates the fixes",
+}
+
 _ID_CHUNK = 5000
 """Bound on one ``IN`` list: asyncpg refuses more than 32,767 bind parameters, and bucket A alone was
 24,867 files."""
@@ -539,10 +565,16 @@ class ReanalysisPlan:
     routed: list[tuple[Candidate, str]] = field(default_factory=list)
     cloud_enabled: bool = False
     threshold_sec: int = 0
+    stale_beat_grid: bool = False
+    """True for a ``--stale-beat-grid`` run: the buckets are ``("C",)`` instead of ``("A", "B")``."""
+
+    @property
+    def buckets(self) -> tuple[str, ...]:
+        return STALE_BEAT_GRID_BUCKETS if self.stale_beat_grid else FIRST_RUN_BUCKETS
 
     def counts(self) -> dict[str, Counter[str]]:
-        """``{bucket: Counter(route -> files)}`` for buckets ``A`` and ``B``, every route present."""
-        out: dict[str, Counter[str]] = {bucket: Counter(dict.fromkeys(ROUTES, 0)) for bucket in ("A", "B")}
+        """``{bucket: Counter(route -> files)}`` for this run's buckets, every route present."""
+        out: dict[str, Counter[str]] = {bucket: Counter(dict.fromkeys(ROUTES, 0)) for bucket in self.buckets}
         for candidate, route in self.routed:
             out[candidate.bucket][route] += 1
         return out
@@ -551,10 +583,14 @@ class ReanalysisPlan:
         """The per-bucket, per-route breakdown, one line per bucket plus a total."""
         counts = self.counts()
         rows = []
-        for bucket, label in (("A", "completed before cutoff, no embedding"), ("B", "failed before cutoff, child died")):
+        for bucket in self.buckets:
             c = counts[bucket]
-            rows.append(f"bucket {bucket} ({label}): {sum(c.values())} file(s) -- " + " ".join(f"{route}={c[route]}" for route in ROUTES))
-        total = counts["A"] + counts["B"]
+            rows.append(
+                f"bucket {bucket} ({BUCKET_LABELS[bucket]}): {sum(c.values())} file(s) -- " + " ".join(f"{route}={c[route]}" for route in ROUTES)
+            )
+        total: Counter[str] = Counter()
+        for bucket in self.buckets:
+            total += counts[bucket]
         rows.append(f"total: {len(self.routed)} file(s) -- " + " ".join(f"{route}={total[route]}" for route in ROUTES))
         rows.append(f"routing: cloud_enabled={self.cloud_enabled} threshold_sec={self.threshold_sec}")
         return rows
@@ -565,6 +601,22 @@ def _bucket_a(cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute
     return and_(
         AnalysisResult.analysis_completed_at < cutoff,
         ~exists(select(AnalysisEmbedding.file_id).where(AnalysisEmbedding.file_id == FileRecord.id)),
+    )
+
+
+def _bucket_c(
+    cutoff: datetime | ColumnElement[datetime] | InstrumentedAttribute[datetime],
+    since: datetime | None = None,
+) -> Any:
+    """Completed in ``[since, cutoff)`` WITH a stored embedding (phaze-zy3jk): the complement of bucket A, bounded below.
+
+    ``since=None`` is no lower bound: the default selector, and the cancel path where ``cutoff`` is a hold's ``created_at``.
+    """
+    lower = [] if since is None else [AnalysisResult.analysis_completed_at >= since]
+    return and_(
+        *lower,
+        AnalysisResult.analysis_completed_at < cutoff,
+        exists(select(AnalysisEmbedding.file_id).where(AnalysisEmbedding.file_id == FileRecord.id)),
     )
 
 
@@ -579,8 +631,10 @@ async def select_reanalysis_candidates(
     cutoff: datetime,
     file_ids: Sequence[uuid.UUID] | None = None,
     limit: int | None = None,
+    stale_beat_grid: bool = False,
+    since: datetime | None = None,
 ) -> list[Candidate]:
-    """Return bucket A + bucket B (module docstring), ordered by file id, restricted for a sample.
+    """Return bucket A + bucket B, or with ``stale_beat_grid`` bucket C alone (module docstring), ordered by file id.
 
     ``file_ids`` (the CLI's repeatable ``--file-id``) restricts selection to those files -- a listed file
     outside both buckets is simply not selected. ``limit`` keeps the first ``limit`` selected files by id.
@@ -591,6 +645,13 @@ async def select_reanalysis_candidates(
     if limit is not None and limit < 1:
         raise ValueError("limit must be at least 1")
     a = _bucket_a(cutoff)
+    if since is not None and since.tzinfo is None:
+        raise ValueError("since must be timezone-aware")
+    if since is not None and not stale_beat_grid:
+        raise ValueError("since applies only to the stale-beat-grid selector")
+    if stale_beat_grid and since is not None and since >= cutoff:
+        raise ValueError("since must be before cutoff")
+    wanted = _bucket_c(cutoff, since) if stale_beat_grid else or_(a, _bucket_b(cutoff))
     live_cloud = exists(select(CloudJob.id).where(CloudJob.file_id == FileRecord.id, CloudJob.status.in_(LIVE_CLOUD_STATUSES)))
     stmt = (
         select(FileRecord, DECODABLE_OR_ESTIMATED_DURATION, a.label("is_a"), live_cloud.label("live_cloud"))
@@ -601,7 +662,7 @@ async def select_reanalysis_candidates(
             FileRecord.file_type.in_(MUSIC_VIDEO_TYPES),
             ~applied_clause(),
             ~skipped_clause(Stage.ANALYZE),
-            or_(a, _bucket_b(cutoff)),
+            wanted,
         )
         .order_by(FileRecord.id)
     )
@@ -612,7 +673,13 @@ async def select_reanalysis_candidates(
     rows = (await session.execute(stmt)).all()
     live_jobs = await _live_process_file_ids(session, [row[0].id for row in rows])
     return [
-        Candidate(file=record, duration=duration, bucket="A" if is_a else "B", live_cloud=bool(cloud), live_job=record.id in live_jobs)
+        Candidate(
+            file=record,
+            duration=duration,
+            bucket="C" if stale_beat_grid else ("A" if is_a else "B"),
+            live_cloud=bool(cloud),
+            live_job=record.id in live_jobs,
+        )
         for record, duration, is_a, cloud in rows
     ]
 
@@ -661,9 +728,13 @@ async def plan_completed_reanalysis(
     cutoff: datetime,
     file_ids: Sequence[uuid.UUID] | None = None,
     limit: int | None = None,
+    stale_beat_grid: bool = False,
+    since: datetime | None = None,
 ) -> ReanalysisPlan:
     """Select and route without writing anything -- the dry run, and the first half of a run."""
-    candidates = await select_reanalysis_candidates(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+    candidates = await select_reanalysis_candidates(
+        session, cutoff=cutoff, file_ids=file_ids, limit=limit, stale_beat_grid=stale_beat_grid, since=since
+    )
     settings = cast("ControlSettings", get_settings())
     # BEUI-02/D-08 fold, as every duration-router caller: effective cloud = registry cloud AND NOT force_local.
     cloud_enabled = settings.cloud_enabled and not await get_route_control(session)
@@ -672,6 +743,7 @@ async def plan_completed_reanalysis(
         routed=route_candidates(candidates, cloud_enabled=cloud_enabled, threshold_sec=threshold),
         cloud_enabled=cloud_enabled,
         threshold_sec=threshold,
+        stale_beat_grid=stale_beat_grid,
     )
 
 
@@ -682,6 +754,8 @@ async def enqueue_completed_reanalysis(
     cutoff: datetime,
     file_ids: Sequence[uuid.UUID] | None = None,
     limit: int | None = None,
+    stale_beat_grid: bool = False,
+    since: datetime | None = None,
     on_outcome: Callable[[ReanalysisOutcome], None] | None = None,
 ) -> tuple[ReanalysisPlan, list[ReanalysisOutcome]]:
     """Plan, then execute: skip live files, hold long files for cloud, enqueue the rest locally at low priority.
@@ -691,7 +765,7 @@ async def enqueue_completed_reanalysis(
     contained and reported, never raised (that module's ``"enqueue_error"`` / ``"unknown"`` /
     ``"vanished"`` containment, reused).
     """
-    plan = await plan_completed_reanalysis(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+    plan = await plan_completed_reanalysis(session, cutoff=cutoff, file_ids=file_ids, limit=limit, stale_beat_grid=stale_beat_grid, since=since)
     outcomes: list[ReanalysisOutcome] = []
 
     def _record(outcome: ReanalysisOutcome) -> None:
@@ -710,7 +784,7 @@ async def enqueue_completed_reanalysis(
         else:
             local_files.append(c.file)
 
-    await _hold_long_candidates_for_cloud(session, long_files, _record, buckets)
+    await _hold_long_candidates_for_cloud(session, long_files, _record, buckets, mark=True)
     if not local_files:
         return plan, outcomes
 
@@ -801,12 +875,16 @@ def _key_file_id(key: str) -> uuid.UUID:
 
 
 def _reanalysis_cloud_rows(*statuses: str) -> Any:
-    """File ids whose ``cloud_job`` (in ``statuses``) is a re-analysis chain of bucket A or B."""
+    """File ids whose ``cloud_job`` (in ``statuses``) is a re-analysis chain: marked by the producer, or shaped like bucket A or B.
+
+    The marker (phaze-zy3jk, migration 102) is what identifies a bucket C hold; the shape test stays for holds written
+    before the column existed. A hold with neither -- another writer's hold over an older embedded analysis -- is not ours.
+    """
     return (
         select(CloudJob.file_id)
         .join(FileRecord, FileRecord.id == CloudJob.file_id)
         .join(AnalysisResult, AnalysisResult.file_id == CloudJob.file_id)
-        .where(CloudJob.status.in_(statuses), or_(_bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
+        .where(CloudJob.status.in_(statuses), or_(CloudJob.reanalysis.is_(True), _bucket_a(CloudJob.created_at), _bucket_b(CloudJob.created_at)))
     )
 
 

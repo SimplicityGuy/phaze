@@ -116,6 +116,10 @@ class CloudJob(TimestampMixin, Base):
     # Drives the D-06 operator alert: set when the Kueue Workload is Inadmissible (never enters
     # the re-drive cap path).
     inadmissible: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    # phaze-zy3jk (migration 102): true on a hold ``phaze backfill reanalyze-completed`` wrote, false on every other row
+    # (and every row that predates the column). ``--cancel`` releases exactly the holds carrying it, plus the older
+    # bucket A/B-shaped holds. Reset by any plain hold over the same row, so a later first-pass hold is never mistaken.
+    reanalysis: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
     # D-04: the Kueue admission progression (queued_behind_quota -> admitted -> running ->
     # finished). NULL for a1/local rows (admission is k8s-only); kept ORTHOGONAL to ``inadmissible``.
     cloud_phase: Mapped[str | None] = mapped_column(String(20), nullable=True)

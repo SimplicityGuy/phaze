@@ -5,7 +5,7 @@ Command groups:
     phaze agents add --id <id> --name <name> --scan-roots /a,/b
     phaze queue status --queue <name>
     phaze backfill reenqueue-incomplete-analyses
-    phaze backfill reanalyze-completed --cutoff <ts> [--limit <n>] [--file-id <id> ...] [--apply]
+    phaze backfill reanalyze-completed --cutoff <ts> [--stale-beat-grid] [--limit <n>] [--file-id <id> ...] [--apply]
     phaze backfill reanalyze-completed --cancel [--apply]
     phaze backfill recover-stranded-analyses [--enqueue]
     phaze backfill set-projection
@@ -91,7 +91,10 @@ Rules live in `phaze.services.companion` and `phaze.services.companion_autolink`
 with no stored embedding, and bucket B, failed before `--cutoff` because the analysis child died
 without a result. Without `--apply` it is a dry run in a READ ONLY transaction that prints the counts
 per bucket and per route (local, cloud, skipped as live) and writes nothing. `--limit` and the
-repeatable `--file-id` restrict the selection for a sample. Logic lives in
+repeatable `--file-id` restrict the selection for a sample. `--stale-beat-grid` (phaze-zy3jk) selects
+bucket C instead of A and B: analyses completed before `--cutoff` that DO have an embedding, i.e. a beat
+grid from before the 2026.12.3 fixes; `analysis` stores no version stamp, so the cutoff is the deploy time.
+Logic lives in
 `phaze.services.reanalysis_backfill`.
 
 `backfill reenqueue-incomplete-analyses` is the phaze-kj8dl one-time operator command: it
@@ -381,6 +384,22 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_aware_datetime,
         help="Timezone-aware ISO-8601 timestamp, normally the run's start (e.g. 2026-12-01T00:00:00+00:00).",
     )
+    reanalyze.add_argument(
+        "--stale-beat-grid",
+        dest="stale_beat_grid",
+        action="store_true",
+        help=(
+            "Select bucket C INSTEAD of A and B -- analyses completed before --cutoff that DO have an embedding, "
+            "so their beat grid predates the 2026.12.3 fixes. Use the 2026.12.3 deploy time as --cutoff."
+        ),
+    )
+    reanalyze.add_argument(
+        "--since",
+        dest="since",
+        type=_aware_datetime,
+        default=None,
+        help="With --stale-beat-grid: optional lower bound, only analyses completed at or after this timestamp. Default: no lower bound.",
+    )
     reanalyze.add_argument("--limit", dest="limit", type=_positive_int, default=None, help="Keep only the first N selected files (by file id).")
     reanalyze.add_argument("--file-id", dest="file_ids", type=uuid.UUID, action="append", default=None, help="Restrict to this file id. Repeatable.")
     reanalyze.add_argument("--apply", action="store_true", help="Hold and enqueue (or, with --cancel, remove). Without it this is a dry run.")
@@ -610,11 +629,26 @@ def _main_backfill(args: argparse.Namespace) -> int:
         return asyncio.run(_run_reenqueue_incomplete_analyses())
     if args.backfill_command == "reanalyze-completed":
         if args.cancel:
-            if args.limit is not None or args.file_ids:
-                print("error: --cancel removes all queued and held re-analysis work; --limit and --file-id do not apply", file=sys.stderr)
+            if args.limit is not None or args.file_ids or args.stale_beat_grid or args.since is not None:
+                print(
+                    "error: --cancel removes all queued and held re-analysis work; --limit, --file-id, --stale-beat-grid and --since do not apply",
+                    file=sys.stderr,
+                )
                 return 2
             return asyncio.run(_run_cancel_reanalysis(apply=args.apply))
-        return asyncio.run(_run_reanalyze_completed(cutoff=args.cutoff, file_ids=args.file_ids, limit=args.limit, apply=args.apply))
+        if args.since is not None and not args.stale_beat_grid:
+            print("error: --since applies only with --stale-beat-grid", file=sys.stderr)
+            return 2
+        return asyncio.run(
+            _run_reanalyze_completed(
+                cutoff=args.cutoff,
+                file_ids=args.file_ids,
+                limit=args.limit,
+                apply=args.apply,
+                stale_beat_grid=args.stale_beat_grid,
+                since=args.since,
+            )
+        )
     if args.backfill_command == "set-projection":
         return asyncio.run(_run_backfill_set_projection())
     if args.backfill_command == "recover-stranded-analyses":
@@ -1086,18 +1120,33 @@ async def _run_cancel_reanalysis(*, apply: bool) -> int:
     return 1 if result.busy else 0
 
 
-async def _run_reanalyze_completed(*, cutoff: datetime, file_ids: list[uuid.UUID] | None, limit: int | None, apply: bool) -> int:
+async def _run_reanalyze_completed(
+    *,
+    cutoff: datetime,
+    file_ids: list[uuid.UUID] | None,
+    limit: int | None,
+    apply: bool,
+    stale_beat_grid: bool = False,
+    since: datetime | None = None,
+) -> int:
     """Run ``phaze backfill reanalyze-completed`` (phaze-8zf3w). Returns a process exit code.
 
     The dry run opens its transaction ``READ ONLY`` (Postgres itself refuses a write), prints the plan
     and rolls back. ``--apply`` prints the same plan, then one audit line per file as it is routed, and
     a summary; the exit code is :func:`~phaze.services.reanalysis_backfill.compute_exit_code`'s.
     """
-    print(f"cutoff: {cutoff.isoformat()}" + (f"  limit: {limit}" if limit else "") + (f"  file ids: {len(file_ids)}" if file_ids else ""))
+    print(
+        f"cutoff: {cutoff.isoformat()}"
+        + (f"  selector: stale-beat-grid (bucket C) since {since.isoformat() if since else 'the beginning'}" if stale_beat_grid else "")
+        + (f"  limit: {limit}" if limit else "")
+        + (f"  file ids: {len(file_ids)}" if file_ids else "")
+    )
     if not apply:
         async with async_session() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
-            plan = await plan_completed_reanalysis(session, cutoff=cutoff, file_ids=file_ids, limit=limit)
+            plan = await plan_completed_reanalysis(
+                session, cutoff=cutoff, file_ids=file_ids, limit=limit, stale_beat_grid=stale_beat_grid, since=since
+            )
             await session.rollback()
         for line in plan.lines():
             print(line)
@@ -1114,7 +1163,14 @@ async def _run_reanalyze_completed(*, cutoff: datetime, file_ids: list[uuid.UUID
     try:
         async with async_session() as session:
             plan, outcomes = await enqueue_completed_reanalysis(
-                session, SimpleNamespace(task_router=task_router), cutoff=cutoff, file_ids=file_ids, limit=limit, on_outcome=_print_outcome
+                session,
+                SimpleNamespace(task_router=task_router),
+                cutoff=cutoff,
+                file_ids=file_ids,
+                limit=limit,
+                stale_beat_grid=stale_beat_grid,
+                since=since,
+                on_outcome=_print_outcome,
             )
     finally:
         await task_router.close()
