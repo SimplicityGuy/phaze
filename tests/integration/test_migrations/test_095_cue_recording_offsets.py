@@ -30,6 +30,7 @@ from phaze.models.file_companion import FileCompanion
 from phaze.schemas.local_source_import import ImportLocalSource
 from phaze.services.cue_review import cue_tracks_from_selected
 from phaze.services.local_source_import import decide_local_source, get_selected_recording_source, import_local_source
+from tests.analytics_role import set_analytics_role_password
 from tests.integration.test_local_source_import import decision, inventory
 from tests.integration.test_selected_source_consumers import CUE
 
@@ -52,8 +53,8 @@ async def world() -> AsyncGenerator[tuple[AsyncSession, AsyncEngine]]:
     ro_url = make_url(MIGRATIONS_TEST_DATABASE_URL).set(username="analytics_ro", password=_PASSWORD).render_as_string(hide_password=False)
     ro = create_async_engine(ro_url)
     try:
+        await set_analytics_role_password(MIGRATIONS_TEST_DATABASE_URL, _PASSWORD)
         async with owner.begin() as conn:
-            await conn.execute(text(f"ALTER ROLE analytics_ro PASSWORD '{_PASSWORD}'"))
             await conn.execute(
                 text(
                     "INSERT INTO agents (id, name, kind, created_at, updated_at) VALUES ('test-fileserver', 'test-fileserver', 'fileserver', NOW(), NOW())"
