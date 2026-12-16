@@ -60,6 +60,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests._throwaway_docker import remove_container_with_volumes, volumes_still_present
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -131,7 +133,8 @@ def throwaway_redis() -> Iterator[str]:
             pytest.skip("throwaway Redis never became ready")
         yield container
     finally:
-        _docker("rm", "-f", container)
+        volumes = remove_container_with_volumes(container)
+        assert not volumes_still_present(volumes), f"{container} left anonymous volumes behind: {volumes}"
 
 
 def _postgres_ready(container: str) -> bool:
@@ -177,7 +180,8 @@ def throwaway_postgres() -> Iterator[str]:
             pytest.skip("throwaway Postgres never became ready")
         yield container
     finally:
-        _docker("rm", "-f", container)
+        volumes = remove_container_with_volumes(container)
+        assert not volumes_still_present(volumes), f"{container} left anonymous volumes behind: {volumes}"
 
 
 # Both catalogue queries below are scoped with ``current_database()`` and run while connected to the

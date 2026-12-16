@@ -65,7 +65,7 @@ cleanup_run() {
     fi
   done
   ((found == 1)) || die "no dedicated integration containers found for run ${run_id}"
-  "$docker_bin" rm -f "$db_container" "$valkey_container" >/dev/null 2>&1 || true
+  "$docker_bin" rm -f -v "$db_container" "$valkey_container" >/dev/null 2>&1 || true
   echo "🧹 Removed owned stale integration run ${run_id}"
 }
 
