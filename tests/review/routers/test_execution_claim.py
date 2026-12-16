@@ -39,6 +39,7 @@ from phaze.services.pipeline import get_stage_progress
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review_changes import _REVIEW_STATUS_FOR, _build_changes_review_row, _changes_review_stats
 from tests._queue_fakes import install_fake_queues
+from tests._same_origin import SAME_ORIGIN_HEADERS
 
 
 if TYPE_CHECKING:
@@ -75,7 +76,8 @@ async def app_client(session: AsyncSession, redis_client: redis_async.Redis) -> 
     """The REAL application (every router), on the test session and the seat's Redis; the broker enqueue is a double."""
     app = create_app()
     app.dependency_overrides[get_session] = lambda: session
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    # phaze-zfbb0: the real app refuses a state-changing browser request without same-origin evidence.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=SAME_ORIGIN_HEADERS) as client:
         install_fake_queues(client)
         enqueue = AsyncMock(return_value=None)
         app.state.task_router = SimpleNamespace(enqueue_for_agent=enqueue)
