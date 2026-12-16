@@ -97,7 +97,16 @@ logger = structlog.get_logger(__name__)
 # distortion. The bump is what puts exactly them -- and nothing else -- in the backfill's
 # `projection_version <` predicate. Bumping when the affected population turns out to be empty
 # costs nothing; not bumping would leave a distorted row indistinguishable from a correct one.
-CURRENT_PROJECTION_VERSION: Final[int] = 2
+#
+# 2 -> 3: a silent coarse window is now stored as MEASURED silence (energy 0.0 set from the
+# analysis's own silence determination, `mood_scores` NULL) instead of an accidental 0.0 beside an
+# all-null mood dict. The rows to re-derive are the ones written at version 2 or earlier.
+CURRENT_PROJECTION_VERSION: Final[int] = 3
+
+# The energy a measured-silent coarse window is stored with. Deliberate, not a by-product of
+# all-`None` mood inputs and a zero BPM z-score: silence IS the lowest energy, and readers tell it
+# from quiet music by the pair (this value, `mood_scores` NULL) -- see `AnalysisWindow.is_silent`.
+SILENT_ENERGY: Final[float] = 0.0
 
 # The plausible-tempo band the BPM z-score's reference distribution is drawn from (phaze-aswsz).
 #
@@ -224,6 +233,23 @@ def _bpm_z_for_range(index: OverlapIndex, start_sec: float, end_sec: float, stat
     return (statistics.fmean(overlapping) - mean) / stdev
 
 
+def is_silent_features(features: Any) -> bool:
+    """True when ``features`` is the shape the analysis stores for a window with no analysable signal.
+
+    The analysis keeps such a window as completed-with-absent-measurements: every model set is
+    present but empty and the genre block carries ``predictions == []`` (``services/analysis.py``,
+    the ``_has_analyzable_signal`` branch). A window with ANY model output, or a genre prediction,
+    was analysed and is not silent; a window whose ``features`` is ``None`` / ``{}`` / lacks the
+    ``genre`` block was never measured at all and is not silent either -- it stays a gap.
+    """
+    if not isinstance(features, Mapping) or not features:
+        return False
+    genre = features.get("genre")
+    if not isinstance(genre, Mapping) or genre.get("predictions") != []:
+        return False
+    return all(not value for key, value in features.items() if key != "genre")
+
+
 def compute_window_projection(windows: Sequence[Any]) -> list[dict[str, Any]]:
     """Per-window ``{"energy", "mood_scores"}`` for ``windows``, in the same order.
 
@@ -246,7 +272,11 @@ def compute_window_projection(windows: Sequence[Any]) -> list[dict[str, Any]]:
 
     results: list[dict[str, Any]] = []
     for fact in facts:
-        if fact["tier"] == "coarse" and fact["features"]:
+        if fact["tier"] == "coarse" and is_silent_features(fact["features"]):
+            # Measured silence: set from the determination above, never derived from the (all-`None`)
+            # mood inputs, so an overlapping fine BPM cannot move it off the silence value.
+            results.append({"energy": SILENT_ENERGY, "mood_scores": None})
+        elif fact["tier"] == "coarse" and fact["features"]:
             vector = positive_class_vector(fact["features"])
             scores = dict(zip(MOOD_ORDER, vector, strict=True))
             bpm_z = _bpm_z_for_range(overlap_index, fact["start_sec"], fact["end_sec"], stats)

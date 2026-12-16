@@ -132,3 +132,20 @@ async def test_key_run_at_resolves_boundaries_gaps_and_the_final_instant(page: A
     assert (await _lookup(page, "keyRunAt", _KEY_RUNS, 90.0))["index"] == 1
     assert (await _lookup(page, "keyRunAt", _KEY_RUNS, 120.0))["index"] == 1
     assert await _lookup(page, "keyRunAt", [], 30.0) is None
+
+
+async def test_the_readout_phrases_name_silence_distinct_from_a_gap_and_from_quiet_music(page: Any, seed: Seeder) -> None:
+    """The shipped phrase functions, in a real browser: silence reads "silence", a gap "no energy" / "no mood"."""
+    await _open_host(page, seed)
+
+    async def phrase(name: str, coarse: dict[str, Any] | None) -> str:
+        return await page.evaluate("([name, coarse]) => window.PhazeAnalysisTimeline[name](coarse)", [name, coarse])
+
+    silent = {"silent": True, "energy": 0.0, "mood_top": None}
+    quiet = {"silent": False, "energy": 0.0, "mood_top": {"label": "Relaxed", "share": 0.4}}
+    assert await phrase("energyPhrase", silent) == "silence"
+    assert await phrase("moodPhrase", silent) == "silence"
+    assert await phrase("energyPhrase", quiet) == "energy 0.00"
+    assert await phrase("moodPhrase", quiet) == "mood Relaxed 40%"
+    assert await phrase("energyPhrase", None) == "no energy"
+    assert await phrase("moodPhrase", None) == "no mood"

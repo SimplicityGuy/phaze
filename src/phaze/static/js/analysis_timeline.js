@@ -141,6 +141,7 @@
 
     function coarseDescription(window) {
         if (!window) return "Coarse: no measured window";
+        if (window.silent) return `Coarse ${range(window)}: silence, no analysable signal`;
         const values = [];
         if (window.mood) values.push(`mood ${window.mood}`);
         if (window.style) values.push(`style ${window.style}`);
@@ -169,12 +170,14 @@
     }
 
     function moodPhrase(coarse) {
+        if (coarse && coarse.silent) return "silence";
         const top = coarse && coarse.mood_top;
         if (!top) return "no mood";
         return `mood ${top.label} ${Math.round(top.share * 100)}%`;
     }
 
     function energyPhrase(coarse) {
+        if (coarse && coarse.silent) return "silence";
         if (!coarse || coarse.energy === null || coarse.energy === undefined) return "no energy";
         return `energy ${Number(coarse.energy).toFixed(2)}`;
     }
@@ -650,7 +653,7 @@
         if (scope && scope.querySelectorAll) scope.querySelectorAll(SELECTOR).forEach(initialize);
     }
 
-    window.PhazeAnalysisTimeline = { initialize: initializeWithin, measuredWindow, segmentAt, keyRunAt };
+    window.PhazeAnalysisTimeline = { initialize: initializeWithin, measuredWindow, segmentAt, keyRunAt, energyPhrase, moodPhrase };
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => initializeWithin(document), { once: true });
     else initializeWithin(document);
     document.body.addEventListener("htmx:afterSwap", (event) => initializeWithin(event.detail && event.detail.target));

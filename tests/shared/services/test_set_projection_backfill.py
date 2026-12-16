@@ -179,3 +179,47 @@ async def test_run_backfill_logs_progress_at_the_configured_cadence(session: Asy
     complete_events = [entry for entry in logs if entry["event"] == "set_projection_backfill_complete"]
     assert len(complete_events) == 1
     assert complete_events[0]["files_projected"] == 1
+
+
+async def _seed_coarse(
+    session: AsyncSession, file_id: uuid.UUID, *, features: dict, energy: float | None = None, mood_scores: dict | None = None
+) -> None:
+    session.add(
+        AnalysisWindow(
+            id=uuid.uuid4(),
+            file_id=file_id,
+            tier="coarse",
+            window_index=0,
+            start_sec=0.0,
+            end_sec=180.0,
+            features=features,
+            energy=energy,
+            mood_scores=mood_scores,
+        )
+    )
+    await session.flush()
+
+
+_SILENT = {"mood_happy": {}, "genre": {"predictions": []}}
+_AUDIBLE = {"mood_happy": {"v": [{"label": "happy", "prediction": 0.8}]}, "genre": {"predictions": [{"label": "g", "confidence": 0.9}]}}
+
+
+async def test_silent_only_selects_just_files_with_a_silent_window_not_yet_stored_as_silence(session: AsyncSession) -> None:
+    """Legacy silent shape (energy 0.0, all-null mood dict) is selected; audible and already-silent are not."""
+    agent_id = await _seed_agent(session)
+    legacy = await _seed_file(session, agent_id=agent_id, sha256_hash="a" * 64)
+    audible = await _seed_file(session, agent_id=agent_id, sha256_hash="b" * 64)
+    done = await _seed_file(session, agent_id=agent_id, sha256_hash="c" * 64)
+    await _seed_coarse(session, legacy, features=_SILENT, energy=0.0, mood_scores={"mood_happy": None})
+    await _seed_coarse(session, audible, features=_AUDIBLE, energy=0.3, mood_scores={"mood_happy": 0.8})
+    await _seed_coarse(session, done, features=_SILENT, energy=0.0, mood_scores=None)
+
+    selected = set(await backfill_module.select_files_with_unprojected_silence(session))
+    assert selected == {legacy}
+
+    report = await run_backfill(session, silent_only=True)
+    assert report.files_projected == 1
+    window = (await session.execute(select(AnalysisWindow).where(AnalysisWindow.file_id == legacy))).scalar_one()
+    await session.refresh(window)
+    assert window.is_silent is True
+    assert set(await backfill_module.select_files_with_unprojected_silence(session)) == set()
