@@ -5,6 +5,10 @@ needs (phaze-09skl), so it must be runnable by someone who has essentia and no p
 numpy and essentia only, with synthetic audio it writes itself. Nothing here reads the archive,
 and no path outside a temporary directory is opened for write.
 
+A file passed with ``--audio`` must hold ONE audio stream and nothing else: essentia's ``AudioLoader`` leaks every
+packet of a stream it did not select (embedded cover art, video), once per decode pass, and that would be read here as
+the network leak. phaze itself strips such streams first (``extract_audio_track``); this script does not.
+
 WHAT IT SHOWS. Building a *gated* streaming fan-out -- one ``Trimmer`` hung straight off a
 ``MonoLoader`` (the gate), then one ``Scale`` + ``Trimmer`` branch per window into a ``Pool`` --
 and then dropping every Python reference to it does **not** release the C++ side. ``>>`` calls
