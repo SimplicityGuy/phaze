@@ -336,6 +336,40 @@ it as, not the role the test harness happens to connect as.** A test harness's s
 superuser can do. `tests/shared/test_migrations_issue_no_role_ddl.py` is the cheap tripwire for the one shape that bit;
 the restricted-role test is the check that generalises to shapes nobody has thought of yet.
 
+### 3.13 "`/usr/bin/time -l`'s maximum resident set size is the process's memory on macOS"
+
+Held in a 2026-12-13 long-webm memory verdict, where `/usr/bin/time -l` reported a maximum resident set size of 4.28 GiB for a process whose memory footprint was far larger. The belief is that the `maximum resident set size` line is the number to cite for memory use, as it is on Linux.
+
+| | |
+| --- | --- |
+| **True where** | Linux, where GNU `/usr/bin/time -v` reports the resident set of the process, and leaked memory stays resident until it is freed. The figure is the right one to cite there. |
+| **False here** | macOS. The kernel compresses and swaps pages the process no longer touches, and a page that has left physical memory is no longer counted as resident. Leaked memory therefore leaves the RSS figure while it still counts against the machine. The memory figure on macOS is `phys_footprint`, which `footprint -p` prints. |
+| **Measured** | 2026-12-13, this Mac (Darwin 27.0.0). `which -a footprint` gives `/usr/bin/footprint` (Apple's tool; `footprint --version` is rejected, so there is no version string to quote), and `/usr/bin/time` is the BSD `time` that prints `maximum resident set size` under `-l`. A process whose `maximum resident set size` read 4.28 GiB under `/usr/bin/time -l` had a `phys_footprint` of about 24 GB when read with `footprint -p <pid>` on the same run. Reproduce with `/usr/bin/time -l <cmd>` and, while it runs, `footprint -p <pid>`; compare the two figures for the same pid. The 24 GB figure is the one recorded in the verdict, not a re-run here. |
+| **How it surfaced** | the verdict's memory number disagreed with the process's own footprint, which was read to settle which figure the verdict should cite. |
+| **What it cost** | a memory figure roughly a sixth of the true footprint, which had to be corrected before the verdict could stand. No production change followed. |
+
+The general form is CLAUDE.md's rule 3 applied to a measurement tool: **the figure a tool prints is the figure
+its own platform defines, not the one the name suggests**. Read the field's definition on the platform that
+will be measured, and name the tool's implementation when quoting it.
+
+### 3.14 "A measurement that calls the analysis function on the archive file measures what production analyzes"
+
+Held in the same 2026-12-13 verdict, when a long-webm decode was measured by calling the internal analysis
+function directly on the archive file. The belief is that the function's peak memory is the peak production sees,
+since it is the code that runs in production.
+
+| | |
+| --- | --- |
+| **True where** | inputs whose production path is the same file the function receives, for example a plain audio file that production also hands to the analysis function unchanged. There the measurement and production agree. |
+| **False here** | a container with an extra video stream. Production runs `extract_audio_track` first and gives the analysis function an audio-only input. A call on the raw archive file skips that step, so the function receives the video stream as well, and the measurement covers an input production never sees. |
+| **Measured** | 2026-12-13. Local runs that fed the analysis function the raw webm, with its video stream, reached 24 to 35 GB peak. Production's path, which extracts audio first, peaked at 1.13 GiB on the production host. The two figures differ by more than an order of magnitude, and only the second is the production number. The local runs were not repeated for this entry. |
+| **How it surfaced** | the local peak was far above the production peak for the same file, and the difference was traced to the input the function received. |
+| **What it cost** | a verdict that the long-webm path was unsafe on the raw input, which had to be rewritten against the audio-only input before it could be assessed. |
+
+The general form is CLAUDE.md's rule 3 applied to an input: **a measurement's real input is the one the
+production path hands the function, not the file the function could accept**. A call that skips the input
+step measures a different program, however much of it is shared.
+
 ______________________________________________________________________
 
 ## 4. The trigger
