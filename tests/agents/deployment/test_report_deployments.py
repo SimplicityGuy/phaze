@@ -105,3 +105,59 @@ def test_collect_selects_only_phaze_containers_and_running_digest(monkeypatch: p
             "image_digest": "sha256:" + "4" * 64,
         },
     ]
+
+
+def _run_main(module: ModuleType, monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> dict[str, object]:
+    """Run ``main`` against a recording fake httpx client; return what was posted."""
+    posted: dict[str, object] = {}
+
+    class _Response:
+        status_code = 204
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _Client:
+        def __init__(self, **_kwargs: object) -> None:
+            return None
+
+        def __enter__(self) -> "_Client":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: object) -> _Response:
+            posted["url"] = url
+            posted.update(kwargs)
+            return _Response()
+
+    monkeypatch.setattr(module.httpx, "Client", _Client)
+    monkeypatch.setattr(module, "collect", lambda _working_dir: [])
+    monkeypatch.setattr(module.sys, "argv", ["report-deployments.py", "--api-url", "https://control:8000", *argv])
+    module.main()
+    return posted
+
+
+def test_reporter_sends_bearer_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _module()
+    monkeypatch.setenv("PHAZE_DEPLOYMENT_REPORT_TOKEN", " env-token \n")
+    posted = _run_main(module, monkeypatch, [])
+    assert posted["headers"] == {"Authorization": "Bearer env-token"}
+    assert posted["url"] == "https://control:8000/api/internal/deployments"
+
+
+def test_reporter_sends_bearer_from_token_file_over_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    module = _module()
+    token_file = tmp_path / "token"
+    token_file.write_text("file-token\n", encoding="utf-8")
+    monkeypatch.setenv("PHAZE_DEPLOYMENT_REPORT_TOKEN", "env-token")
+    posted = _run_main(module, monkeypatch, ["--token-file", str(token_file)])
+    assert posted["headers"] == {"Authorization": "Bearer file-token"}
+
+
+def test_reporter_refuses_to_send_without_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _module()
+    monkeypatch.delenv("PHAZE_DEPLOYMENT_REPORT_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="no reporter token"):
+        _run_main(module, monkeypatch, [])

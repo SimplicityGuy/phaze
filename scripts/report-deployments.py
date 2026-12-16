@@ -6,6 +6,7 @@ field is the immutable image ID actually running; a mutable tag is sent separate
 
 import argparse
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -86,18 +87,28 @@ def collect(working_dir: Path) -> list[dict[str, str | None]]:
     return containers
 
 
+def _read_token(token_file: Path | None) -> str:
+    """Read the reporter bearer from ``--token-file`` or ``PHAZE_DEPLOYMENT_REPORT_TOKEN``; never from argv."""
+    token = token_file.read_text(encoding="utf-8").strip() if token_file else os.environ.get("PHAZE_DEPLOYMENT_REPORT_TOKEN", "").strip()
+    if not token:
+        raise ValueError("no reporter token: set PHAZE_DEPLOYMENT_REPORT_TOKEN or pass --token-file")
+    return token
+
+
 def main() -> None:
     """Send one snapshot; schedule this script on each host for continuous observation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api-url", required=True, help="Control-plane base URL, without credentials")
     parser.add_argument("--ca-file", type=Path, help="CA certificate for the control-plane HTTPS endpoint")
+    parser.add_argument("--token-file", type=Path, help="File holding the reporter token (default: PHAZE_DEPLOYMENT_REPORT_TOKEN env var)")
     args = parser.parse_args()
     url = urlsplit(args.api_url)
     if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
         parser.error("--api-url must be an HTTP(S) base URL without credentials")
+    token = _read_token(args.token_file)
     body = {"host": socket.gethostname(), "containers": collect(Path.cwd().resolve())}
     with httpx.Client(timeout=15, verify=str(args.ca_file) if args.ca_file else True) as client:
-        response = client.post(f"{args.api_url.rstrip('/')}/api/internal/deployments", json=body)
+        response = client.post(f"{args.api_url.rstrip('/')}/api/internal/deployments", json=body, headers={"Authorization": f"Bearer {token}"})
         response.raise_for_status()
         if response.status_code != 204:
             raise RuntimeError(f"deployment report returned HTTP {response.status_code}")
