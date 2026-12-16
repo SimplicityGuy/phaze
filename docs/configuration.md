@@ -100,6 +100,13 @@ policy. Every fresh enqueue and every scheduling-ledger replay passes through
 also replaces a legacy replay carrying the retired `timeout=7200` value, so recovery cannot silently
 restore the old wall clock.
 
+The same hook pins `execute_approved_batch` to **`timeout=0`** and a fixed **`heartbeat` of 1800 s**
+(`constants.EXECUTE_JOB_HEARTBEAT_SEC`), and leaves its retries at `WORKER_MAX_RETRIES`.
+One execute job moves a chunk of up to 500 files and reads each one in full, so the 600 s role
+default capped a chunk at roughly 45 GB at 150 MB/s (arithmetic, not observed). The job touches its heartbeat while it hashes or
+copies bytes and as each proposal finishes, so only 1800 s with no progress gets it swept and
+retried. Jobs enqueued before this change keep the `timeout=600` they were stored with.
+
 ### Per-lane agent-worker concurrency
 
 Only the agent lane worker (started with `PHAZE_AGENT_LANE` set) reads these; they live on `BaseSettings` so both roles parse cleanly.
