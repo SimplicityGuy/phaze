@@ -261,7 +261,7 @@ def test_the_pure_lookups_are_exported_so_the_browser_harness_can_unit_test_them
     """
     source = _SCRIPT.read_text(encoding="utf-8")
 
-    assert "window.PhazeAnalysisTimeline = { initialize: initializeWithin, measuredWindow, segmentAt, keyRunAt };" in source
+    assert "window.PhazeAnalysisTimeline = { initialize: initializeWithin, measuredWindow, segmentAt, keyRunAt, energyPhrase, moodPhrase };" in source
     for name in ("function measuredWindow(", "function segmentAt(", "function keyRunAt("):
         assert name in source
 

@@ -1,3 +1,4 @@
+{% macro silence_marks(lane) %}{% if silence_bands %}<defs><pattern id="silence-hatch-{{ lane }}" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="currentColor" stroke-width="2" /></pattern></defs>{% for band in silence_bands %}<rect data-silence-band data-silence-start="{{ band.start_sec }}" data-silence-end="{{ band.end_sec }}" x="{{ band.x }}" y="0" width="{{ band.width }}" height="{{ lane_h }}" fill="url(#silence-hatch-{{ lane }})" class="text-gray-500 dark:text-gray-400" fill-opacity="0.55"><title>{{ band.label }}</title></rect>{% endfor %}{% endif %}{% endmacro %}
 {# The energy area's segment loop lives in `ui/set_marks.html` and is shared with
    `record/poster.svg`, which used to re-write it with only its colour literals differing
    (PR #556 review, finding 4). This template renders it with the `SCREEN` palette --
@@ -122,11 +123,12 @@
                            The peak is marked because "where does this set peak" is the first
                            question the lane exists to answer. #}
                         <div class="analysis-timeline-lane-plot" data-timeline-lane="energy">
-                            {% if energy_area %}
+                            {% if energy_area or silence_bands %}
                             <svg viewBox="0 0 {{ timeline_w }} {{ lane_h }}" preserveAspectRatio="none"
                                  width="{{ timeline_w | round | int }}" height="{{ lane_h | round | int }}" class="block w-full text-ok"
                                  role="img" aria-label="Energy from 0.0 to 1.0 over elapsed time{% if energy_peak %}, peaking at {{ energy_peak.energy }} at {{ energy_peak.label }}{% endif %}.">
                                 {{ marks.energy_area_marks(energy_area, marks.SCREEN) }}
+                                {{ silence_marks('energy') }}
                                 {% if energy_peak %}
                                 <line x1="{{ energy_peak.x }}" y1="0" x2="{{ energy_peak.x }}" y2="{{ lane_h }}"
                                       stroke="currentColor" stroke-width="1" stroke-dasharray="3 2" vector-effect="non-scaling-stroke" />
@@ -149,7 +151,7 @@
                            services.analysis_timeline.MOOD_HUES and from nowhere else -- this
                            template carries no colour of its own for a mood. #}
                         <div class="analysis-timeline-lane-plot" data-timeline-lane="mood-river">
-                            {% if mood_river and mood_river[0].polygons %}
+                            {% if (mood_river and mood_river[0].polygons) or silence_bands %}
                             <svg viewBox="0 0 {{ timeline_w }} {{ lane_h }}" preserveAspectRatio="none"
                                  width="{{ timeline_w | round | int }}" height="{{ lane_h | round | int }}" class="block w-full"
                                  role="img" {% if mood_river_resolution == 'subwindow' %}aria-label="Mood river: {{ mood_legend | map(attribute='label') | join(', ') }}, stacked as each sub-window's share of the seven mood scores over elapsed time."{% else %}aria-label="Mood river: {{ mood_legend | map(attribute='label') | join(', ') }}, stacked as each window's share of the seven mood scores over elapsed time."{% endif %}>
@@ -160,6 +162,7 @@
                                 </polygon>
                                 {% endfor %}
                                 {% endfor %}
+                                {{ silence_marks('mood') }}
                             </svg>
                             {% else %}
                             <span class="analysis-timeline-no-data">{% if has_coarse_windows %}No mood scores for this file.{% else %}No coarse windows for this file.{% endif %}</span>

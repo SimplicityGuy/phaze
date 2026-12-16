@@ -291,6 +291,7 @@ def inspection_windows(windows: Sequence[AnalysisWindow]) -> list[dict[str, obje
             "key": window.musical_key,
             "camelot": window.camelot,
             "energy": _measured_energy(window),
+            "silent": window.is_silent,
             "mood": window.mood,
             "mood_top": top_mood(window),
             "style": window.style,
@@ -467,6 +468,44 @@ def _measured_energy(window: AnalysisWindow) -> float | None:
     return min(max(float(value), 0.0), 1.0)
 
 
+def _plotted_energy(window: AnalysisWindow) -> float | None:
+    """The energy the area lane draws: a measured value, and never a silent window's stored 0.0.
+
+    Silence is drawn by :func:`silence_bands` in its own mark, so the area breaks there exactly as it
+    breaks at a gap -- a dip to the floor would read as quiet music, which silence is not.
+    """
+    if window.is_silent:
+        return None
+    return _measured_energy(window)
+
+
+def silence_bands(coarse_windows: Sequence[AnalysisWindow], total_sec: float, width: float) -> list[dict[str, object]]:
+    """One band per measured-silent coarse window, spanning the window's own time range.
+
+    Shared by the energy lane and the mood river, so both mark the same seconds the same way. A band is
+    a span (``x`` .. ``x + width``), not a midpoint: silence is a stretch of time, and a gap -- which
+    has no band -- stays visibly different from it.
+    """
+    if not math.isfinite(total_sec) or total_sec <= 0 or width <= 0:
+        return []
+    bands: list[dict[str, object]] = []
+    for window in coarse_windows:
+        if not window.is_silent or not math.isfinite(window.start_sec) or not math.isfinite(window.end_sec) or window.end_sec <= window.start_sec:
+            continue
+        left = min(max(window.start_sec / total_sec * width, 0.0), width)
+        right = min(max(window.end_sec / total_sec * width, 0.0), width)
+        bands.append(
+            {
+                "x": round(left, 2),
+                "width": round(right - left, 2),
+                "start_sec": window.start_sec,
+                "end_sec": window.end_sec,
+                "label": f"Silence {format_elapsed_time(window.start_sec)} to {format_elapsed_time(window.end_sec)}",
+            }
+        )
+    return bands
+
+
 def energy_area(coarse_windows: Sequence[AnalysisWindow], total_sec: float, width: float, height: float) -> list[dict[str, object]]:
     """One filled area per contiguous run of measured energy, so a gap is drawn as a gap.
 
@@ -477,8 +516,8 @@ def energy_area(coarse_windows: Sequence[AnalysisWindow], total_sec: float, widt
     if not math.isfinite(total_sec) or total_sec <= 0 or width <= 0 or height <= 0:
         return []
     result: list[dict[str, object]] = []
-    for run in _contiguous_runs(coarse_windows, lambda w: _measured_energy(w) is not None):
-        points = [(_midpoint_x(window, total_sec, width), height - cast("float", _measured_energy(window)) * height) for window in run]
+    for run in _contiguous_runs(coarse_windows, lambda w: _plotted_energy(w) is not None):
+        points = [(_midpoint_x(window, total_sec, width), height - cast("float", _plotted_energy(window)) * height) for window in run]
         if len(points) == 1:
             x, y = points[0]
             left, right = max(0.0, x - SINGLE_COLUMN_HALF_W), min(width, x + SINGLE_COLUMN_HALF_W)
@@ -507,7 +546,7 @@ def energy_peak(coarse_windows: Sequence[AnalysisWindow], total_sec: float, widt
         return None
     best: tuple[float, AnalysisWindow] | None = None
     for window in coarse_windows:
-        value = _measured_energy(window)
+        value = _plotted_energy(window)
         if value is None or not math.isfinite(window.start_sec) or not math.isfinite(window.end_sec):
             continue
         if best is None or value > best[0]:
@@ -1013,6 +1052,7 @@ def build_analysis_timeline_context(
         "style_ribbons": ribbons(coarse, "style", total_sec),
         "energy_area": energy_area(coarse, total_sec, timeline_w, LANE_H),
         "energy_peak": peak,
+        "silence_bands": silence_bands(coarse, total_sec, timeline_w),
         "mood_river": river,
         # phaze-jvo7i: "subwindow" when the river is drawn from the 15 s slices, "coarse" otherwise. The
         # template words its aria-label from this, so the coarse reading stays byte-identical.
