@@ -12,6 +12,16 @@ with a hard link before the source is removed.  A cross-filesystem move is copie
 to a unique sibling, fsynced, published with the same no-clobber claim, marked for
 the proposal, and only then removes the source.  Content identity alone never
 authorizes deleting a source: replay also requires proposal-specific corroboration.
+
+Sibling names (phaze-i2eqh).  The staging copy and the commit marker live in the
+destination directory, so the destination filesystem's NAME_MAX bounds them too.
+They used to be the destination name plus a ~53-byte suffix, so a legal 205-byte
+destination published its copy and then could not create its marker: the source
+was kept, the copy stayed, and every replay refused the copy as a foreign occupant.
+Both names are now built from fixed-length ids only (``SIDECAR_NAME_BYTES``), the
+replay still recognises a marker written under the old naming by a pre-deploy
+attempt, and ``check_destination_name_fits`` refuses a name the destination cannot
+hold before anything is written.
 """
 
 from __future__ import annotations
@@ -42,12 +52,27 @@ FailedAtStep = Literal["copy", "verify", "delete"]
 COPY_CHUNK_BYTES = 16 * 1024 * 1024
 COPY_TMP_SUFFIX = ".phaze-tmp"
 COMMIT_MARKER_SUFFIX = ".phaze-committed"
+# Hex digits of sha256(destination name) carried in the marker name, so the marker
+# stays specific to the destination it certifies (as the old name-prefixed marker was)
+# without its length depending on that name.
+_MARKER_DEST_DIGEST_HEX = 16
+# Byte length of the longest sibling name the engine creates beside a destination:
+# ``<32 hex>.phaze-tmp`` (42) and ``<proposal uuid>.<16 hex>.phaze-committed`` (69).
+SIDECAR_NAME_BYTES = max(32 + len(COPY_TMP_SUFFIX), 36 + 1 + _MARKER_DEST_DIGEST_HEX + len(COMMIT_MARKER_SUFFIX))
 
 # Filesystems that cannot fsync a directory fd say so with one of these; any other
 # errno is a real failure and propagates.
 _DIR_FSYNC_UNSUPPORTED_ERRNOS = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 logger = structlog.get_logger(__name__)
+
+
+class DestinationNameTooLongError(ValueError):
+    """A destination path component exceeds the destination filesystem's NAME_MAX.
+
+    Raised by the preflight before any directory, staging copy, link or marker is
+    created, so the move fails at step ``copy`` with nothing written.
+    """
 
 
 @dataclass
@@ -88,6 +113,14 @@ class FilesystemPrimitives(Protocol):
     ) -> Path: ...
 
     def committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path: ...
+
+    def legacy_committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path: ...
+
+    def commit_marker_present(self, proposed: Path, proposal_id: uuid.UUID) -> bool: ...
+
+    def remove_commit_markers(self, proposed: Path, proposal_id: uuid.UUID) -> None: ...
+
+    def check_destination_name_fits(self, proposed: Path) -> None: ...
 
     def write_commit_marker(self, marker: Path, proposal_id: uuid.UUID) -> None: ...
 
@@ -154,8 +187,77 @@ class LocalFilesystemPrimitives:
         return digest.hexdigest()
 
     def committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path:
-        """Return the per-proposal marker for a committed cross-filesystem copy."""
+        """Return the per-proposal marker for a committed cross-filesystem copy.
+
+        Fixed length (``SIDECAR_NAME_BYTES`` at most) whatever the destination name: the
+        proposal id plus a digest of the destination name's on-disk bytes, so a marker
+        still certifies one destination, never any file this proposal might occupy.
+        """
+        digest = hashlib.sha256(os.fsencode(proposed.name)).hexdigest()[:_MARKER_DEST_DIGEST_HEX]
+        return proposed.with_name(f"{proposal_id}.{digest}{COMMIT_MARKER_SUFFIX}")
+
+    def legacy_committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path:
+        """Return the marker name written before phaze-i2eqh: the destination name plus a suffix.
+
+        Only ever read or removed, never written: a pre-deploy attempt that crashed between
+        publish and source unlink left one, and its replay must still reclaim the copy.
+        """
         return proposed.with_name(f"{proposed.name}{COMMIT_MARKER_SUFFIX}.{proposal_id}")
+
+    def commit_marker_present(self, proposed: Path, proposal_id: uuid.UUID) -> bool:
+        """Return whether this proposal's commit marker for ``proposed`` exists, under either naming."""
+        # A legacy name longer than NAME_MAX cannot exist; ``Path.exists`` answers False for it.
+        return (
+            self.committed_copy_marker_path(proposed, proposal_id).exists() or self.legacy_committed_copy_marker_path(proposed, proposal_id).exists()
+        )
+
+    def remove_commit_markers(self, proposed: Path, proposal_id: uuid.UUID) -> None:
+        """Remove this proposal's commit marker for ``proposed`` under either naming, if present."""
+        for marker in (self.committed_copy_marker_path(proposed, proposal_id), self.legacy_committed_copy_marker_path(proposed, proposal_id)):
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError as exc:
+                # The legacy name of a long destination is itself too long to exist.
+                if exc.errno != errno.ENAMETOOLONG:
+                    raise
+
+    def name_max(self, directory: Path) -> int | None:
+        """Return ``directory``'s filesystem NAME_MAX in bytes, or None when it does not say."""
+        try:
+            limit = os.pathconf(directory, "PC_NAME_MAX")
+        except (OSError, ValueError):
+            return None
+        return limit if limit > 0 else None
+
+    def check_destination_name_fits(self, proposed: Path) -> None:
+        """Refuse a destination whose names the destination filesystem cannot hold.
+
+        Every path component this move would create -- the not-yet-existing folders and
+        the file name -- is measured in on-disk bytes against the NAME_MAX of the nearest
+        existing ancestor, the filesystem they would be created on.  The fixed-length
+        staging and marker names are checked too.  Nothing is written by this check.
+        A filesystem that reports no NAME_MAX is not checked here.
+        """
+        anchor = proposed.parent
+        created = [proposed.name]
+        while not anchor.exists() and anchor != anchor.parent:
+            created.append(anchor.name)
+            anchor = anchor.parent
+        limit = self.name_max(anchor)
+        if limit is None:
+            return
+        for name in reversed(created):
+            size = len(os.fsencode(name))
+            if size > limit:
+                shown = name if len(name) <= 48 else f"{name[:48]}…"
+                msg = (
+                    f"destination name too long: {size} bytes in {shown!r}, but the destination filesystem allows at most {limit} "
+                    "bytes per name (NAME_MAX); nothing was written"
+                )
+                raise DestinationNameTooLongError(msg)
+        if limit < SIDECAR_NAME_BYTES:
+            msg = f"destination filesystem NAME_MAX is {limit} bytes, too short for phaze's {SIDECAR_NAME_BYTES}-byte staging names; nothing was written"
+            raise DestinationNameTooLongError(msg)
 
     def fsync_directory(self, directory: Path) -> None:
         """Make the directory's entries (creates, links, unlinks) durable, where the filesystem can.
@@ -196,8 +298,12 @@ class LocalFilesystemPrimitives:
         self.fsync_directory(marker.parent)
 
     def unique_tmp_path(self, dst: Path) -> Path:
-        """Return a destination-sibling staging path unique to this attempt."""
-        return dst.with_name(f"{dst.name}{COPY_TMP_SUFFIX}.{os.getpid()}.{uuid.uuid4().hex}")
+        """Return a destination-sibling staging path unique to this attempt.
+
+        Fixed length whatever ``dst`` is called (phaze-i2eqh): a fresh uuid only, so a
+        destination name near NAME_MAX still has room for its staging copy.
+        """
+        return dst.with_name(f"{uuid.uuid4().hex}{COPY_TMP_SUFFIX}")
 
     def same_filesystem(self, src: Path, dst_dir: Path) -> bool:
         """Return whether source and destination directory share a device."""
@@ -282,6 +388,8 @@ class LocalExecutionFilesystemEngine:
         item = request.item
         original, owning_root = self._primitives.resolve_containment(item.source_path, request.scan_roots)
         proposed = self._primitives.resolve_destination(item, original, owning_root, request.scan_roots)
+        step.current = "copy"
+        self._primitives.check_destination_name_fits(proposed)
 
         already_moved = self._check_replay_corroborated(original, proposed, item, request.replay_corroborated)
         if already_moved and item.sha256_hash is not None:
@@ -294,7 +402,7 @@ class LocalExecutionFilesystemEngine:
             )
 
         if already_moved:
-            self._primitives.committed_copy_marker_path(proposed, item.proposal_id).unlink(missing_ok=True)
+            self._primitives.remove_commit_markers(proposed, item.proposal_id)
             return FilesystemMoveResult(proposed=proposed, committed_now=False)
 
         if item.sha256_hash is not None:
@@ -313,8 +421,7 @@ class LocalExecutionFilesystemEngine:
     ) -> bool:
         if original.exists() or not proposed.exists():
             return False
-        marker = self._primitives.committed_copy_marker_path(proposed, item.proposal_id)
-        return moved_flag_present or marker.exists()
+        return moved_flag_present or self._primitives.commit_marker_present(proposed, item.proposal_id)
 
     async def _reclaim_or_refuse_existing_destination(
         self,
@@ -325,15 +432,15 @@ class LocalExecutionFilesystemEngine:
         *,
         same_fs: bool,
     ) -> None:
-        own_marker = self._primitives.committed_copy_marker_path(proposed, item.proposal_id)
+        # A marker under either naming corroborates: a pre-deploy attempt wrote the legacy one.
         if (
             not same_fs
-            and own_marker.exists()
+            and self._primitives.commit_marker_present(proposed, item.proposal_id)
             and await asyncio.to_thread(self._primitives.destination_is_committed_copy, original, proposed, item.sha256_hash)
         ):
             step.current = "delete"
             original.unlink()
-            own_marker.unlink(missing_ok=True)
+            self._primitives.remove_commit_markers(proposed, item.proposal_id)
             return
         msg = f"destination already exists, refusing to overwrite: {proposed}"
         raise FileExistsError(msg)
