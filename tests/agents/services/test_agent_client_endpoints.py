@@ -435,3 +435,45 @@ async def test_scratch_liveness_accepts_empty_file_ids(client):  # type: ignore[
     assert sent["file_ids"] == []
     assert result.live_file_ids == []
     assert result.push_file_active is False
+
+
+@respx.mock
+async def test_claim_execution_proposal_posts_the_job_values_and_returns_on_204(client):  # type: ignore[no-untyped-def]
+    """claim_execution_proposal -> POST /api/internal/agent/proposals/{id}/claim with the job's batch and destination (phaze-hbfms)."""
+    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+
+    proposal_id = uuid.uuid4()
+    batch_id = uuid.uuid4()
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=httpx.Response(204))
+    claim = ProposalExecutionClaim(batch_id=batch_id, proposed_path="", proposed_filename="Artist - Set.mp3")
+
+    assert await client.claim_execution_proposal(proposal_id, claim) is None
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content) == {"batch_id": str(batch_id), "proposed_path": "", "proposed_filename": "Artist - Set.mp3"}
+
+
+@pytest.mark.parametrize(
+    ("response", "status_code", "detail"),
+    [
+        (httpx.Response(409, json={"detail": "proposal is approved, not executing"}), 409, "proposal is approved, not executing"),
+        (httpx.Response(404, json={"detail": "Not Found"}), 404, "Not Found"),
+        (httpx.Response(409, text="not json"), 409, None),
+        (httpx.Response(422, json=[{"loc": ["body"]}]), 422, None),
+        (httpx.Response(422, json={"detail": [{"loc": ["body", "batch_id"]}]}), 422, None),
+    ],
+    ids=["409-detail", "404-old-controller", "non-json", "non-dict", "non-str-detail"],
+)
+@respx.mock
+async def test_a_client_error_carries_its_status_and_detail(client, response, status_code, detail):  # type: ignore[no-untyped-def]
+    """The execute task tells 409 (one proposal's outcome) from 404 (fail closed) by these two attributes, never by parsing the message."""
+    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+
+    proposal_id = uuid.uuid4()
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=response)
+    with pytest.raises(AgentApiClientError) as caught:
+        await client.claim_execution_proposal(
+            proposal_id, ProposalExecutionClaim(batch_id=uuid.uuid4(), proposed_path="Clean", proposed_filename="clean.mp3")
+        )
+    assert (caught.value.status_code, caught.value.detail) == (status_code, detail)
+    assert route.call_count == 1  # a 4xx is never retried (D-12)

@@ -63,7 +63,9 @@ class ExecBatchProgressPayload(BaseModel):
     sub_batch_index: int
     proposal_id: uuid.UUID
     terminal_step: Literal["copied", "verified", "deleted", "failed"]
-    failed_at_step: Literal["copy", "verify", "delete"] | None = None
+    # "claim" (phaze-hbfms): the controller refused the pre-move claim check, so nothing was copied.
+    # ``_compute_increments`` counts it as failed and adds no implied prior step, which is the truth.
+    failed_at_step: Literal["claim", "copy", "verify", "delete"] | None = None
     sub_batch_terminal: bool = False
 
     @model_validator(mode="after")
