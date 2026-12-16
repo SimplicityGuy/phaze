@@ -1180,6 +1180,39 @@ def _chunk_stop_sec(chunks: list[list[tuple[int, float, float]]], position: int)
     return chunks[position][-1][2]
 
 
+def _resolve_srand() -> Callable[[int], None] | None:
+    """Resolve the C library's ``srand`` once, or ``None`` where it cannot be reached."""
+    try:
+        seed: Callable[[int], None] = ctypes.CDLL(None).srand
+    except (AttributeError, OSError):
+        return None
+    seed.argtypes = [ctypes.c_uint]  # type: ignore[attr-defined]
+    seed.restype = None  # type: ignore[attr-defined]
+    return seed
+
+
+_SRAND: Callable[[int], None] | None = _resolve_srand()
+
+#: The seed every beat-tracker call starts from. Any constant does; what matters is that it is the same one every call.
+_TRACKER_SEED = 1
+
+
+def _track(rhythm_extractor: Any, audio: Any) -> Any:
+    """Run ``RhythmExtractor2013`` on ``audio`` from a fixed random state, so its answer is a function of ``audio`` alone.
+
+    The extractor draws from the C library's process-global ``rand()`` stream, which every call advances. On audio the
+    tracker is sure of, the draw does not matter; on a buffer with next to nothing in it (a silent window whose edges
+    leaked a few hundred samples) it decides the result, so the same window gave bpm 101.1-144.3 and 53-70 ticks over 12
+    calls in one process, while a fresh process repeated its first answer. A new extractor per call and ``reset()`` both
+    leave the stream alone, so neither helps; seeding it before the call does. Music windows are unchanged by this (every
+    one of 6 generated click tracks, 70-174 BPM, returned byte-identical bpm, ticks and confidence seeded and not).
+    If the C library's ``srand`` cannot be reached the call is made as before, and that window stays unrepeatable.
+    """
+    if _SRAND is not None:
+        _SRAND(_TRACKER_SEED)
+    return rhythm_extractor(audio)
+
+
 def _has_analyzable_signal(audio: Any) -> bool:
     """Reject empty PCM and signal whose peak does not exceed -100 dBFS.
 
@@ -1249,7 +1282,7 @@ def _measure_fine_window(
     try:
         if not _has_analyzable_signal(buf):
             return FineWindow(window_index=idx, start_sec=start, end_sec=end, bpm=None, musical_key=None)
-        bpm, beat_ticks, confidence, _, _beats_intervals = rhythm_extractor(buf)
+        bpm, beat_ticks, confidence, _, _beats_intervals = _track(rhythm_extractor, buf)
         key, scale, _strength = key_extractor(buf)
         tick_origin = start
         beat_confidence = confidence
@@ -1257,7 +1290,7 @@ def _measure_fine_window(
             # The tick-only call has its OWN failure scope (phaze-7hcgn.5 finding B): ticks are grid data, so a raise
             # here costs this window its beats -- a recorded gap in the grid -- never its bpm and key.
             try:
-                _bpm, beat_ticks, beat_confidence, _, _ = rhythm_extractor(full)
+                _bpm, beat_ticks, beat_confidence, _, _ = _track(rhythm_extractor, full)
                 tick_origin = start - lead
             except Exception:
                 record_grid_drop("fine_ticks", f"fine window {idx} [{start}, {end}) beat ticks", exc_info=True)
