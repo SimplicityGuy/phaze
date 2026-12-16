@@ -12,6 +12,7 @@ about +8 MB per pass for an 8.5 MB art file, against about +0.02 for the same au
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -64,26 +65,48 @@ def _make_mp3_with_art(tmp_path: Path, ext: str = "mp3", codec: str = "libmp3lam
 # Run in a FRESH interpreter: ``ru_maxrss`` is a process-lifetime peak, so inside the pytest process the peak set by every earlier test
 # would hide the growth being measured.
 _CHILD = """
-import resource, sys
+import json, resource, sys
 import essentia.standard as es
 path, warmup, measured = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 def peak_mb():
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
-for _ in range(warmup):
+def current_mb():
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * resource.getpagesize() / 1048576
+    except OSError:
+        return peak_mb()
+series = []
+for i in range(warmup + measured):
     es.MonoLoader(filename=path, sampleRate=16000)()
-before = peak_mb()
-for _ in range(measured):
-    es.MonoLoader(filename=path, sampleRate=16000)()
-print(peak_mb() - before)
+    series.append([round(peak_mb(), 1), round(current_mb(), 1)])
+print(json.dumps({"growth": series[-1][0] - series[warmup - 1][0], "series": series, "essentia": es.__file__}))
 """
+
+
+def _describe(path: str) -> str:
+    """What the fixture really is, for a failure message: ffprobe's streams and the ffmpeg that built it."""
+    probe = subprocess.run(  # noqa: S603
+        ["ffprobe", "-v", "error", "-show_entries", "stream=index,codec_name,codec_type:stream_disposition=attached_pic", "-of", "compact", path],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False).stdout.splitlines()[:1]  # noqa: S607
+    return f"{os.stat(path).st_size} bytes; streams {probe}; {version}"  # noqa: PTH116
 
 
 def _growth_over_passes_mb(path: str) -> float:
     out = subprocess.run(  # noqa: S603
         [sys.executable, "-c", _CHILD, path, str(_WARMUP_PASSES), str(_MEASURED_PASSES)], check=True, capture_output=True, text=True
     )
-    return float(out.stdout.strip().splitlines()[-1])
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    _LAST_RUN[path] = f"[peak, current] MB per pass {result['series']}; {_describe(path)}"
+    return float(result["growth"])
+
+
+_LAST_RUN: dict[str, str] = {}
 
 
 async def test_the_path_analysis_decodes_does_not_grow_with_decode_passes(tmp_path: Path) -> None:
@@ -93,7 +116,9 @@ async def test_the_path_analysis_decodes_does_not_grow_with_decode_passes(tmp_pa
     source = await extract_audio_track(src, scratch_dir=tmp_path)
 
     growth = _growth_over_passes_mb(source.analysis_path)
-    assert growth < _TOLERANCE_MB, f"peak RSS grew {growth:.1f} MB over {_MEASURED_PASSES} passes: the cover art is still reaching essentia"
+    assert growth < _TOLERANCE_MB, (
+        f"peak RSS grew {growth:.1f} MB over {_MEASURED_PASSES} passes: the cover art is still reaching essentia: {_LAST_RUN[source.analysis_path]}"
+    )
 
 
 async def test_the_harness_detects_the_leak_when_art_reaches_essentia(tmp_path: Path) -> None:
@@ -102,7 +127,7 @@ async def test_the_harness_detects_the_leak_when_art_reaches_essentia(tmp_path: 
 
     growth = _growth_over_passes_mb(src)
 
-    assert growth > _TOLERANCE_MB, f"the unstripped file grew only {growth:.1f} MB: this environment no longer reproduces the leak"
+    assert growth > _TOLERANCE_MB, f"the unstripped file grew only {growth:.1f} MB: this environment no longer reproduces the leak: {_LAST_RUN[src]}"
 
 
 @pytest.mark.parametrize(("ext", "codec"), [("mp3", "libmp3lame"), ("m4a", "aac"), ("flac", "flac")])
