@@ -197,6 +197,80 @@ async def _execute_ordered(session: AsyncSession, ordered: list[tuple[str, Delet
     return counts
 
 
+class RetentionBlockedError(Exception):
+    """A cascade was refused because files in its scope carry applied or in-flight work (phaze-brsc4).
+
+    ``blockers`` maps each reason (the :func:`retention_blockers` vocabulary) to the number of
+    DISTINCT files in scope it applies to, so a caller can say how many files block and why.
+    """
+
+    def __init__(self, blockers: dict[str, int]) -> None:
+        self.blockers = blockers
+        super().__init__(describe_blockers(blockers))
+
+
+_BLOCKER_WORDS: dict[str, str] = {
+    "relocated": "already moved by an executed rename",
+    "tag_write": "has a tag write recorded or queued",
+    "dedup_resolution": "has a resolved duplicate group",
+}
+
+
+def describe_blockers(blockers: dict[str, int]) -> str:
+    """Render ``blockers`` as ``"3 files (proposal:executed), 1 file (tag_write)"`` for an operator alert."""
+    parts = [f"{count} file{'s' if count != 1 else ''} ({reason})" for reason, count in sorted(blockers.items())]
+    return ", ".join(parts)
+
+
+async def scope_retention_blockers(session: AsyncSession, file_scope: ColumnElement[bool]) -> dict[str, int]:
+    """Set-based :func:`retention_blockers` over every file ``file_scope`` selects (phaze-brsc4).
+
+    Same vocabulary and the same operator-state rules as the per-file check, minus the reasons that
+    only apply to a re-point or a watcher retirement (``cloud_job:busy``, ``tracklist``,
+    ``companion_link``): a scan or file delete has always discarded those, and still does.
+    Returns ``{reason: distinct files}``; empty means the scope carries only machine-derived state.
+    ``proposal:executing`` is the "claimed for execution" case (a queued or running move job holds
+    the row), and a QUEUED ``tag_write_log`` row is the queued tag write -- both are covered by the
+    generic reviewed-status / ``tag_write`` rules, so neither needs a bespoke query.
+    """
+    in_scope = select(FileRecord.id).where(file_scope)
+    blockers: dict[str, int] = {}
+
+    relocated = await session.scalar(
+        select(func.count()).select_from(FileRecord).where(file_scope, FileRecord.current_path != FileRecord.original_path)
+    )
+    if relocated:
+        blockers["relocated"] = relocated
+
+    proposal_rows = await session.execute(
+        select(RenameProposal.status, func.count(func.distinct(RenameProposal.file_id)))
+        .where(RenameProposal.file_id.in_(in_scope), RenameProposal.status.in_(_REVIEWED_PROPOSAL_STATUSES))
+        .group_by(RenameProposal.status)
+    )
+    for status, count in proposal_rows:
+        blockers[f"proposal:{status}"] = count
+
+    tag_writes = await session.scalar(select(func.count(func.distinct(TagWriteLog.file_id))).where(TagWriteLog.file_id.in_(in_scope)))
+    if tag_writes:
+        blockers["tag_write"] = tag_writes
+
+    dedup = await session.scalar(
+        select(func.count(func.distinct(FileRecord.id))).where(
+            file_scope,
+            exists().where((DedupResolution.file_id == FileRecord.id) | (DedupResolution.canonical_file_id == FileRecord.id)),
+        )
+    )
+    if dedup:
+        blockers["dedup_resolution"] = dedup
+    return blockers
+
+
+async def _refuse_if_retained(session: AsyncSession, file_scope: ColumnElement[bool]) -> None:
+    blockers = await scope_retention_blockers(session, file_scope)
+    if blockers:
+        raise RetentionBlockedError(blockers)
+
+
 async def delete_scan_cascade(session: AsyncSession, batch_id: uuid.UUID) -> dict[str, int]:
     """Delete ``batch_id`` and every descendant row, scoped strictly to its files.
 
@@ -206,6 +280,10 @@ async def delete_scan_cascade(session: AsyncSession, batch_id: uuid.UUID) -> dic
     BOTH of its FK columns (``file_id`` OR ``canonical_file_id``), so a canonical
     file living in another batch never leaves a dangling pointer into this one.
     Does NOT commit -- the caller owns the transaction.
+
+    Raises :class:`RetentionBlockedError` (nothing deleted) when any file of the scan has applied or
+    in-flight work: a relocated file, a reviewed proposal (approved, executing, executed, failed,
+    rejected), a tag write, or a resolved duplicate group (phaze-brsc4).
 
     Args:
         session: Active async session whose transaction the caller will commit.
@@ -282,6 +360,10 @@ async def delete_scan_cascade(session: AsyncSession, batch_id: uuid.UUID) -> dic
     # the row set cannot drift in the meantime either.
     await session.execute(files_of_batch.order_by(FileRecord.original_path).with_for_update())
 
+    # phaze-brsc4: checked AFTER the locks above so a concurrent execution report cannot land
+    # between the check and the deletes; raising rolls nothing back because nothing was written.
+    await _refuse_if_retained(session, FileRecord.batch_id == batch_id)
+
     ordered: list[tuple[str, Delete]] = [
         *_file_descendant_steps(FileRecord.batch_id == batch_id),
         (FileRecord.__tablename__, delete(FileRecord).where(FileRecord.batch_id == batch_id)),
@@ -296,16 +378,26 @@ async def delete_scan_cascade(session: AsyncSession, batch_id: uuid.UUID) -> dic
     return counts
 
 
-async def delete_file_cascade(session: AsyncSession, file_id: uuid.UUID) -> dict[str, int]:
+async def delete_file_cascade(session: AsyncSession, file_id: uuid.UUID, *, allow_retained: bool = False) -> dict[str, int]:
     """Delete ONE file row and every descendant row (phaze-oxn2m: retiring a stale watcher row).
 
     The single-file twin of :func:`delete_scan_cascade`, over the same :func:`_file_descendant_steps`
-    list. Locks the file row ``FOR UPDATE`` first for the phaze-q1ow reason documented there: a
+    list and the same :func:`scope_retention_blockers` refusal (:class:`RetentionBlockedError`). Locks the file row ``FOR UPDATE`` first for the phaze-q1ow reason documented there: a
     pipeline writer's child INSERT takes ``FOR KEY SHARE`` on the file row, so it either lands
     before this cascade starts or FK-fails cheaply after it commits. Callers decide WHETHER a row
     may be retired (:func:`retention_blockers`); this only executes the decision. Does NOT commit.
     """
     await session.execute(select(FileRecord.id).where(FileRecord.id == file_id).with_for_update())
+    # phaze-brsc4: the same refusal as the scan cascade, so the two paths cannot diverge.
+    # ``allow_retained`` is for a caller whose file is ALREADY physically gone from its path (an
+    # agent-confirmed quarantine move): refusing there would 500 every retry of the agent's report
+    # while the row it describes no longer exists on disk. The blockers are logged, not discarded silently.
+    if allow_retained:
+        blockers = await scope_retention_blockers(session, FileRecord.id == file_id)
+        if blockers:
+            logger.warning("file cascade deleting a row with retained work (allow_retained)", file_id=str(file_id), blockers=blockers)
+    else:
+        await _refuse_if_retained(session, FileRecord.id == file_id)
     ordered: list[tuple[str, Delete]] = [
         *_file_descendant_steps(FileRecord.id == file_id),
         (FileRecord.__tablename__, delete(FileRecord).where(FileRecord.id == file_id)),

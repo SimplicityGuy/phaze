@@ -33,7 +33,7 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract, 
 from phaze.routers.response_shape import RENDERABLE_ALERT_STATUS
 from phaze.runtime_config import current
 from phaze.services.pipeline import get_agent_reconciliations, get_scan_watcher_counts
-from phaze.services.scan_deletion import delete_scan_cascade
+from phaze.services.scan_deletion import RetentionBlockedError, delete_scan_cascade, describe_blockers
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
@@ -348,7 +348,11 @@ async def build_recent_scans(session: AsyncSession, sort: SortState | None = Non
     return rows
 
 
-@router.delete("/{batch_id}", response_class=HTMLResponse, description="Delete a terminal scan + all associated DB data, then re-render the table.")
+@router.delete(
+    "/{batch_id}",
+    response_class=HTMLResponse,
+    description="Delete a terminal scan and its machine-derived data (refused while any file has applied or in-flight work), then re-render the table.",
+)
 async def delete_scan(
     request: Request,
     batch_id: uuid.UUID,
@@ -370,6 +374,9 @@ async def delete_scan(
     - ``status == 'live'`` -> "cannot delete the live watcher" alert (it can NEVER be deleted).
     - non-terminal (``running``) -> "cannot delete a running scan" alert (only completed/failed
       scans are deletable).
+    - phaze-brsc4: any file of the scan with applied or in-flight work (relocated, a reviewed
+      proposal, a tag write, a resolved duplicate group) -> alert naming how many files block and
+      why; nothing is deleted.
 
     On a deletable row: run the ordered cascade, commit atomically, then return the
     re-rendered Recent Scans section for the HTMX ``outerHTML`` swap into
@@ -400,9 +407,14 @@ async def delete_scan(
     elif batch.status not in _TERMINAL_STATUSES:
         alert_message = "Cannot delete a running scan; wait for it to complete or fail."
     else:
-        counts = await delete_scan_cascade(session, batch_id)
-        await session.commit()
-        logger.info("scan deleted", batch_id=str(batch_id), **counts)
+        try:
+            counts = await delete_scan_cascade(session, batch_id)
+        except RetentionBlockedError as exc:
+            await session.rollback()
+            alert_message = f"Cannot delete this scan: {describe_blockers(exc.blockers)} carry applied or in-flight work (renames, tag writes or resolved duplicates). Nothing was deleted."
+        else:
+            await session.commit()
+            logger.info("scan deleted", batch_id=str(batch_id), **counts)
 
     polling = poll != "0"
     sort_state = RECENT_SCANS_SORT.resolve(sort=sort, order=order, view_state={} if polling else {"poll": "0"})

@@ -218,7 +218,8 @@ async def record_quarantine_result(
             )
         ).scalars()
         for file_id in list(file_ids):
-            await delete_file_cascade(session, file_id)
+            # phaze-brsc4: the agent already moved the file, so the row must go even if it carries work.
+            await delete_file_cascade(session, file_id, allow_retained=True)
             retired += 1
         logger.info(
             "junk companion quarantined",

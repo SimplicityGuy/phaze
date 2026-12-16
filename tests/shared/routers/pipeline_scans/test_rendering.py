@@ -14,7 +14,10 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from sqlalchemy import func
+
 from phaze.models.orphan_companion_diagnostic import OrphanCompanionDiagnostic
+from phaze.models.proposal import ProposalStatus, RenameProposal
 from tests.shared.routers.pipeline_scans._shared import (
     FileRecord,
     ScanBatch,
@@ -794,7 +797,8 @@ async def test_recent_scans_table_delete_control_on_terminal_rows_only(
     assert f'hx-delete="/pipeline/scans/{completed_id}?' in response.text
     assert 'hx-target="#recent-scans"' in response.text
     assert 'hx-swap="outerHTML"' in response.text
-    assert "Delete this scan and all associated data?" in response.text
+    assert "Delete this scan and its scan data" in response.text
+    assert "is refused and nothing is deleted" in response.text
     # The running row does NOT expose a delete control.
     assert f'hx-delete="/pipeline/scans/{running_id}"' not in response.text
 
@@ -822,6 +826,41 @@ async def test_delete_failed_scan_is_deletable(
     response = await ac.delete(f"/pipeline/scans/{batch_id}")
     assert response.status_code == 200, response.text
     assert (await session.execute(select(ScanBatch).where(ScanBatch.id == batch_id))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_delete_scan_with_an_in_flight_proposal_is_refused_with_an_alert_and_deletes_nothing(
+    smoke: tuple[AsyncClient, AsyncMock],
+    session: AsyncSession,
+) -> None:
+    """phaze-brsc4 (review R2 F1): a scan holding a claimed (EXECUTING) proposal answers 200 + alert and keeps every row."""
+    ac, _ = smoke
+    batch = ScanBatch(
+        id=uuid.uuid4(),
+        agent_id="test-agent",
+        scan_path="/data/music/in-flight/",
+        status=ScanStatus.COMPLETED.value,
+        total_files=1,
+        processed_files=1,
+    )
+    session.add(batch)
+    await session.flush()
+    file_row = _make_batch_file(batch.id, "child")
+    session.add(file_row)
+    await session.flush()
+    session.add(RenameProposal(id=uuid.uuid4(), file_id=file_row.id, proposed_filename="x.mp3", status=ProposalStatus.EXECUTING.value))
+    await session.commit()
+    batch_id, file_id = batch.id, file_row.id
+
+    response = await ac.delete(f"/pipeline/scans/{batch_id}")
+
+    assert response.status_code == 200, response.text
+    assert 'role="alert"' in response.text
+    assert "Cannot delete this scan: 1 file (proposal:executing)" in response.text
+    assert "Nothing was deleted" in response.text
+    assert (await session.execute(select(ScanBatch.id).where(ScanBatch.id == batch_id))).scalar_one() == batch_id
+    assert (await session.execute(select(FileRecord.id).where(FileRecord.id == file_id))).scalar_one() == file_id
+    assert (await session.execute(select(func.count()).select_from(RenameProposal).where(RenameProposal.file_id == file_id))).scalar_one() == 1
 
 
 @pytest.mark.asyncio
@@ -1141,7 +1180,7 @@ async def test_discover_workspace_mounts_the_recent_scans_table(
 
     assert 'id="recent-scans"' in body, "no served document mounts the recent-scans table"
     assert f'hx-delete="/pipeline/scans/{completed_id}' in body, "the served page carries no delete control"
-    assert "Delete this scan and all associated data?" in body
+    assert "Delete this scan and its scan data" in body
     assert ">Actions</th>" in body
     assert 'aria-label="Scan history"' in body
 
