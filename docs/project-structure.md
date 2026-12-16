@@ -29,7 +29,7 @@ a module makes the inventory fail until this page is reconciled.
 | `tasks/` | 53 | SAQ controller/agent jobs, periodic junk-review observations, and shared queue policy |
 | `telemetry/` | 12 | OpenTelemetry bootstrap, producer identity, and HTTP, DB, SAQ, and pipeline instrumentation |
 | `utils/` | 2 | Dependency-light general helpers |
-| `web/` | 4 | Static/template globals and SAQ web mounting |
+| `web/` | 5 | Static/template globals, SAQ web mounting, and the same-origin/frame-header request middleware |
 
 25 Python modules live directly under `src/phaze/`. The main process boundaries are:
 

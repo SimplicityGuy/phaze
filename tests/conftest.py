@@ -33,6 +33,7 @@ from tests import bh_test_report
 from tests._background_drain import leaked_background_tasks_message, pending_router_background_tasks
 from tests._queue_fakes import install_fake_queues
 from tests._real_models import apply_default as _apply_real_models_default
+from tests._same_origin import SAME_ORIGIN_HEADERS
 from tests.db_guard import (
     SharedTestDatabaseError,
     TestDatabaseUnreachableError,
@@ -627,7 +628,12 @@ async def client(session) -> AsyncGenerator[AsyncClient]:  # type: ignore[no-unt
     """
     app = create_app()
     app.dependency_overrides[get_session] = lambda: session
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+    # phaze-zfbb0: every state-changing request now needs same-origin browser evidence
+    # (`phaze.web.request_security`), so the client posts as the app's own page would. A test that
+    # means to send hostile or header-less evidence overrides `Origin` per request, or deletes it
+    # from `client.headers` first -- a per-request `headers={}` merges with this default, it does
+    # not remove it.
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=SAME_ORIGIN_HEADERS) as ac:
         install_fake_queues(ac)
         yield ac
 
@@ -667,7 +673,7 @@ async def authenticated_client(
     _agent, raw_token = seed_test_agent
     app = create_app()
     app.dependency_overrides[get_session] = lambda: session
-    headers = {"Authorization": f"Bearer {raw_token}"}
+    headers = {"Authorization": f"Bearer {raw_token}", **SAME_ORIGIN_HEADERS}
     async with AsyncClient(
         transport=ASGITransport(app=app),
         base_url="http://test",
