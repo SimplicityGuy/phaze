@@ -1115,7 +1115,11 @@ async def test_real_extract_audio_track_prefers_default_flagged_stream(tmp_path:
     ("streams", "expected", "why"),
     [
         ([{"codec_type": "audio", "index": 0}], True, "a bare audio file"),
-        ([_COVER_ART, {"codec_type": "audio", "index": 0}], True, "embedded cover art is a still frame, not a video track"),
+        (
+            [_COVER_ART, {"codec_type": "audio", "index": 0}],
+            False,
+            "embedded cover art is leaked by essentia once per decode pass, so the file is extracted audio-only",
+        ),
         ([_VIDEO_TRACK, {"codec_type": "audio", "index": 1}], False, "a real video track is phaze-3ea41's feature"),
         (
             [{"codec_type": "audio", "index": 0}, {"codec_type": "audio", "index": 1}],
@@ -1154,15 +1158,20 @@ async def test_extract_audio_track_skips_the_remux_for_a_plain_audio_file(make_f
     assert not [c for c in make_fake_exec.calls if c[0][0] == "ffmpeg"], "a plain audio file must not be remuxed"
 
 
-async def test_extract_audio_track_skips_the_remux_for_audio_with_cover_art(make_fake_exec: Any) -> None:
-    """Embedded artwork must not read as "video container" -- that would put the remux back in
-    front of essentially the whole corpus and leave the skip with nothing to do."""
+async def test_extract_audio_track_strips_embedded_cover_art_with_an_audio_only_stream_copy(make_fake_exec: Any, tmp_path: Path) -> None:
+    """Embedded artwork is leaked by essentia once per decode pass, so an art-bearing file is not
+    handed over as it lies: ffmpeg copies the audio stream alone into scratch (``-vn``), and the
+    scratch file -- never the archive original -- is what the caller deletes."""
     make_fake_exec([{"index": 0, "codec_name": "mp3"}], other_streams=[_COVER_ART])
 
-    result = await extract_audio_track("/music/track_with_art.mp3")
+    result = await extract_audio_track("/music/track_with_art.mp3", scratch_dir=tmp_path)
 
-    assert result.cleanup_path is None
-    assert result.analysis_path == "/music/track_with_art.mp3"
+    assert result.analysis_path != "/music/track_with_art.mp3"
+    assert result.cleanup_path == result.analysis_path
+    argv = next(c[0] for c in make_fake_exec.calls if c[0][0] == "ffmpeg")
+    assert "-vn" in argv
+    assert argv[argv.index("-c:a") + 1] == "copy"
+    assert argv[argv.index("-map") + 1] == "0:0", "only the audio stream is mapped, never the cover-art stream"
 
 
 async def test_extract_audio_track_still_extracts_a_video_container(make_fake_exec: Any) -> None:
