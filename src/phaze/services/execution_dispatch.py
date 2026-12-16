@@ -17,6 +17,8 @@ Exports:
   ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
 - :func:`release_unsent_proposals` -- the dispatcher withdrawing its own claim on
   rows whose job provably never reached the broker (``executing -> approved``).
+- :func:`list_batch_proposals` -- the proposals a batch has claimed and not yet reported on,
+  for the Execute page's in-flight card (phaze-4hhli).
 - :func:`count_revoked_skipped_proposals` -- companion counter. Returns the number
   of APPROVED proposals whose Agent is revoked, so the controller can render the
   ``"Agent X revoked; N proposals skipped"`` banner copy.
@@ -242,6 +244,37 @@ async def release_unsent_proposals(session: AsyncSession, batch_id: uuid.UUID, p
         released += cast("CursorResult[Any]", result).rowcount
     await session.commit()
     return released
+
+
+class BatchProposalRow(NamedTuple):
+    """One proposal a batch has claimed, as the Execute page names it."""
+
+    proposal_id: uuid.UUID
+    original_filename: str
+    proposed_filename: str
+
+
+_BATCH_LISTING_CAP = 50
+"""Proposals named on the in-flight batch card; the card says how many more there are."""
+
+
+async def list_batch_proposals(session: AsyncSession, batch_id: uuid.UUID, *, limit: int = _BATCH_LISTING_CAP) -> tuple[list[BatchProposalRow], int]:
+    """The proposals ``batch_id`` has claimed and the agent has not yet reported on, plus their full count.
+
+    Read-only. ``WHERE status = 'executing' AND exec_batch_id = batch_id`` is exactly the claim
+    :func:`claim_approved_proposals` made (phaze-jm3z5), so a row the agent has since reported on
+    drops out of the listing -- the card names what is still in flight, not what ever was.
+    """
+    in_batch = (RenameProposal.exec_batch_id == batch_id, RenameProposal.status == ProposalStatus.EXECUTING.value)
+    total = (await session.execute(select(func.count()).select_from(RenameProposal).where(*in_batch))).scalar_one()
+    result = await session.execute(
+        select(RenameProposal.id, FileRecord.original_filename, RenameProposal.proposed_filename)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .where(*in_batch)
+        .order_by(RenameProposal.created_at, RenameProposal.id)
+        .limit(limit)
+    )
+    return [BatchProposalRow(r.id, r.original_filename, r.proposed_filename) for r in result.all()], int(total)
 
 
 async def count_revoked_skipped_proposals(session: AsyncSession) -> int:

@@ -59,9 +59,11 @@
 {% call ws.workspace(title=page_name('apply'), subcount=subcount, actions=actions) %}
     {# Dispatch response lands here (progress.html · collision_block.html · dispatch_in_progress.html);
        empty:hidden until it fires. #}
-    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden"></div>
+    {# NOTE the sink must stay byte-empty when no batch runs (whitespace defeats empty:hidden). phaze-4hhli (review R1 F2): a batch already in flight is rendered here on page load, the same card a
+       refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch. #}
+    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, reattached = true %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
 
-    {% if not preflight.total and not preflight.conflicts and not preflight.exclusions %}
+    {% if not preflight.total and not preflight.conflicts and not preflight.exclusions and not active_batch %}
     <div class="px-6 pt-4">
         <section id="apply-blocked-reason" data-execute-empty class="rounded-xl border border-gray-200 p-4 dark:border-phaze-border">
             <h2 class="text-sm font-semibold">No approved operations ready to execute</h2>
