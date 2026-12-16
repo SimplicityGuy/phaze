@@ -27,9 +27,9 @@ line: the probe returns ``0.0`` for the ``.mka`` extraction intermediate, so
 this module — see the bead for the recorded output.
 
 **Container shapes.** The parametrisation is the set of shapes the pipeline can actually hand
-the analyzer, both branches of the extraction step included: a plain audio file and an audio
-file with embedded cover art (both SKIP extraction now), a video container and a multi-track
-container (both still EXTRACT to ``.mka``). Runtime stays proportionate — every fixture is a
+the analyzer, both branches of the extraction step included: a plain audio file (SKIPS
+extraction), an audio file with embedded cover art, a video container and a multi-track container
+(all three EXTRACT to ``.mka``; the art is stripped so essentia never holds it). Runtime stays proportionate — every fixture is a
 few seconds of generated sine, and the one test that exercises the >60-window chunk path does
 it with a short window size rather than a long file.
 """
@@ -182,7 +182,7 @@ def _make_multi_audio(tmp_path: Path) -> str:
 # (id, builder, does this shape SKIP the remux?)
 _SHAPES: list[tuple[str, Any, bool]] = [
     ("plain_audio", _make_plain_audio, True),
-    ("audio_with_cover_art", _make_audio_with_cover_art, True),
+    ("audio_with_cover_art", _make_audio_with_cover_art, False),
     ("video_container", _make_video_container, False),
     ("multi_audio", _make_multi_audio, False),
 ]
