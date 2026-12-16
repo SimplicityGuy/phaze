@@ -138,7 +138,7 @@ async def test_run_reenqueue_incomplete_analyses_exits_nonzero_when_nothing_prod
     ("args", "runner_name", "runner_kwargs"),
     [
         (["reenqueue-incomplete-analyses"], "_run_reenqueue_incomplete_analyses", {}),
-        (["set-projection"], "_run_backfill_set_projection", {}),
+        (["set-projection"], "_run_backfill_set_projection", {"silent_only": False}),
         (["recover-stranded-analyses", "--enqueue"], "_run_recover_stranded_analyses", {"enqueue": True}),
     ],
 )
