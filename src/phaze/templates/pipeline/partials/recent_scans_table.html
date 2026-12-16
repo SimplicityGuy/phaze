@@ -160,7 +160,7 @@
                                    otherwise deleting a row inside the Discover workspace would swap in a
                                    copy that starts polling, re-creating the second loop WORK-05 forbids. #}
                                 hx-delete="/pipeline/scans/{{ batch.id }}{{ ('?' ~ sort.query_params()) if sort else '' }}{{ ('&' if sort else '?') ~ 'poll=0' if not _poll else '' }}"
-                                hx-confirm="Delete this scan and all associated data? This cannot be undone."
+                                hx-confirm="Delete this scan and its scan data (files, analysis, metadata, pending proposals)? A scan with renamed, tag-written or approved files is refused and nothing is deleted. This cannot be undone."
                                 hx-target="#recent-scans"
                                 hx-swap="outerHTML"
                                 aria-label="Delete scan {{ batch.scan_path }}"

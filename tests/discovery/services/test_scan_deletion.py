@@ -38,13 +38,13 @@ from phaze.models.file import FileRecord
 from phaze.models.file_companion import FileCompanion
 from phaze.models.metadata import FileMetadata
 from phaze.models.orphan_companion_diagnostic import OrphanCompanionDiagnostic
-from phaze.models.proposal import RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.models.scheduling_ledger import SchedulingLedger
 from phaze.models.stage_skip import StageSkip
 from phaze.models.tag_write_log import TagWriteLog
 from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
-from phaze.services.scan_deletion import delete_scan_cascade
+from phaze.services.scan_deletion import RetentionBlockedError, delete_file_cascade, delete_scan_cascade
 
 
 if TYPE_CHECKING:
@@ -72,7 +72,9 @@ _EXPECTED_COUNTS = {
     "proposals": 1,
     "analysis": 1,
     "metadata": 1,
-    "tag_write_log": 1,
+    # phaze-brsc4: a tag-write row is applied work and now REFUSES a scan delete, so the default
+    # (machine-state-only) full graph carries none. Applied work is seeded by ``applied=True``.
+    "tag_write_log": 0,
     "file_companions": 1,
     # phaze-6l74: a force-skip sidecar (fk_stage_skip_file_id_files, NO ON DELETE) on the media file.
     # Before the fix this blocked the files delete with a ForeignKeyViolation (batch undeletable).
@@ -111,8 +113,11 @@ def _make_file(batch_id: uuid.UUID | None, suffix: str, file_type: str = "mp3") 
     )
 
 
-async def _seed_full_graph(session: AsyncSession) -> uuid.UUID:
+async def _seed_full_graph(session: AsyncSession, *, applied: bool = False) -> uuid.UUID:
     """Seed one batch with the full descendant FK graph; return the batch id.
+
+    ``applied=True`` adds a tag_write_log row, which is operator-applied work: a scan delete over it is
+    refused (phaze-brsc4). The default seeds machine-derived state only, which a scan delete discards.
 
     Builds: 1 ScanBatch -> 2 files (media + companion). The media file carries
     metadata + analysis + tag_write_log + a proposal (which
@@ -137,16 +142,17 @@ async def _seed_full_graph(session: AsyncSession) -> uuid.UUID:
 
     session.add(FileMetadata(id=uuid.uuid4(), file_id=media.id, artist="A", title="T"))
     session.add(AnalysisResult(id=uuid.uuid4(), file_id=media.id, bpm=128.0))
-    session.add(
-        TagWriteLog(
-            id=uuid.uuid4(),
-            file_id=media.id,
-            before_tags={"artist": "old"},
-            after_tags={"artist": "new"},
-            source="metadata",
-            status="completed",
+    if applied:
+        session.add(
+            TagWriteLog(
+                id=uuid.uuid4(),
+                file_id=media.id,
+                before_tags={"artist": "old"},
+                after_tags={"artist": "new"},
+                source="metadata",
+                status="completed",
+            )
         )
-    )
     session.add(FileCompanion(id=uuid.uuid4(), companion_id=companion.id, media_id=media.id))
     # phaze-osy6j: the companion's content-features sidecar (FK ON DELETE CASCADE, deleted explicitly).
     session.add(
@@ -296,14 +302,13 @@ async def test_cross_batch_companion_join_dies_but_other_file_survives(session: 
 
 
 @pytest.mark.asyncio
-async def test_cascade_removes_dedup_resolution_and_cloud_job_sidecars(session: AsyncSession) -> None:
-    """delete_scan_cascade removes the dedup_resolution + cloud_job sidecar rows (CR-01 / WR-01).
+async def test_cascade_removes_cloud_job_sidecar(session: AsyncSession) -> None:
+    """delete_scan_cascade removes the cloud_job sidecar row (CR-01 / WR-01).
 
-    Both tables carry bare ``ForeignKey("files.id")`` (no ``ondelete``); before the
-    fix, deleting a batch containing such a file raised an IntegrityError (500).
-    Also exercises the cross-batch ``canonical_file_id`` case: a dedup_resolution
-    row whose ``file_id`` is in a DIFFERENT batch but whose ``canonical_file_id``
-    points into the deleted batch must also be removed.
+    ``cloud_job`` carries a bare ``ForeignKey("files.id")`` (no ``ondelete``); before the fix,
+    deleting a batch containing such a file raised an IntegrityError (500). phaze-brsc4: this test
+    used to seed a ``dedup_resolution`` too, but a resolved duplicate group is operator work and now
+    REFUSES the delete -- see ``test_scan_delete_refuses_resolved_duplicate_group`` for that.
     """
     batch_a = ScanBatch(id=uuid.uuid4(), agent_id="test-fileserver", scan_path="/a", status=ScanStatus.COMPLETED.value)
     batch_b = ScanBatch(id=uuid.uuid4(), agent_id="test-fileserver", scan_path="/b", status=ScanStatus.COMPLETED.value)
@@ -315,27 +320,16 @@ async def test_cascade_removes_dedup_resolution_and_cloud_job_sidecars(session: 
     session.add_all([file_a, file_b])
     await session.flush()
 
-    # Sidecars on the batch-A file: a resolved-duplicate marker + a cloud_job row.
-    session.add(DedupResolution(id=uuid.uuid4(), file_id=file_a.id))
     session.add(CloudJob(id=uuid.uuid4(), file_id=file_a.id, status=CloudJobStatus.AWAITING.value))
-    # Cross-batch: a dedup_resolution OWNED by batch B (file_id=file_b) whose
-    # canonical_file_id points into batch A. Deleting A must remove this row so
-    # file_a can be deleted without a dangling canonical pointer.
-    cross = DedupResolution(id=uuid.uuid4(), file_id=file_b.id, canonical_file_id=file_a.id)
-    session.add(cross)
     await session.flush()
 
-    file_a_id, file_b_id, cross_id, batch_b_id = file_a.id, file_b.id, cross.id, batch_b.id
+    file_a_id, file_b_id, batch_b_id = file_a.id, file_b.id, batch_b.id
 
     counts = await delete_scan_cascade(session, batch_a.id)
     session.expire_all()
 
-    # Both dedup_resolution rows removed (file_a's own + the cross-batch canonical ref).
-    assert counts["dedup_resolution"] == 2
     assert counts["cloud_job"] == 1
     assert await _count(session, CloudJob) == 0
-    assert await _count(session, DedupResolution) == 0
-    assert await session.get(DedupResolution, cross_id) is None
     # The batch-A file is gone; the batch-B file (and its batch) survive.
     assert await session.get(FileRecord, file_a_id) is None
     assert await session.get(FileRecord, file_b_id) is not None
@@ -487,3 +481,176 @@ async def test_cascade_purges_scheduling_ledger_rows_for_its_files(session: Asyn
     assert await session.get(FileRecord, file_a_id) is None
     assert await session.get(FileRecord, file_b_id) is not None
     assert await session.get(ScanBatch, batch_b_id) is not None
+
+
+# phaze-brsc4 -------------------------------------------------------------------------------------
+# A scan delete over applied or in-flight work is REFUSED and deletes nothing. Row counts across every
+# table the cascade would have touched are compared before and after, so a refusal that deleted a
+# prefix of the steps before raising would fail here.
+
+_COUNTED_MODELS = (ExecutionLog, RenameProposal, TagWriteLog, FileRecord, FileMetadata, AnalysisResult, DedupResolution, Tracklist, ScanBatch)
+
+
+async def _snapshot(session: AsyncSession) -> dict[str, int]:
+    return {model.__name__: await _count(session, model) for model in _COUNTED_MODELS}
+
+
+async def _batch_with_one_file(session: AsyncSession, *, status: str = ScanStatus.COMPLETED.value) -> tuple[ScanBatch, FileRecord]:
+    batch = ScanBatch(id=uuid.uuid4(), agent_id="test-fileserver", scan_path=f"/data/music/{uuid.uuid4().hex}", status=status)
+    session.add(batch)
+    await session.flush()
+    record = _make_file(batch.id, "one")
+    session.add(record)
+    await session.flush()
+    return batch, record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [s.value for s in ProposalStatus if s is not ProposalStatus.PENDING])
+async def test_scan_delete_refuses_every_non_pending_proposal_status(session: AsyncSession, status: str) -> None:
+    """Approved, executing (claimed for a queued move), executed, failed and rejected proposals all block."""
+    batch, record = await _batch_with_one_file(session)
+    proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+    session.add(proposal)
+    await session.flush()
+    session.add(
+        ExecutionLog(
+            id=uuid.uuid4(),
+            proposal_id=proposal.id,
+            operation="move",
+            source_path=record.original_path,
+            destination_path="/data/music/better.mp3",
+            sha256_verified=True,
+            status="completed",
+        )
+    )
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch.id)
+
+    assert excinfo.value.blockers == {f"proposal:{status}": 1}
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tag_status", ["queued", "completed", "failed"])
+async def test_scan_delete_refuses_a_tag_write_row_including_a_queued_one(session: AsyncSession, tag_status: str) -> None:
+    batch, record = await _batch_with_one_file(session)
+    session.add(TagWriteLog(id=uuid.uuid4(), file_id=record.id, before_tags={}, after_tags={}, source="metadata", status=tag_status))
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch.id)
+
+    assert excinfo.value.blockers == {"tag_write": 1}
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+async def test_scan_delete_refuses_a_relocated_file(session: AsyncSession) -> None:
+    batch, record = await _batch_with_one_file(session)
+    record.current_path = record.original_path + ".moved-by-execution"
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch.id)
+
+    assert excinfo.value.blockers == {"relocated": 1}
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+async def test_scan_delete_refuses_resolved_duplicate_group_including_a_canonical_in_another_batch(session: AsyncSession) -> None:
+    """A file chosen as another batch's keeper blocks too: deleting it would dangle that pointer."""
+    batch_a, file_a = await _batch_with_one_file(session)
+    _batch_b, file_b = await _batch_with_one_file(session)
+    session.add(DedupResolution(id=uuid.uuid4(), file_id=file_b.id, canonical_file_id=file_a.id))
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch_a.id)
+
+    assert excinfo.value.blockers == {"dedup_resolution": 1}
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+async def test_scan_delete_counts_blocked_files_not_rows(session: AsyncSession) -> None:
+    """Two files, one with two blocking proposals: the alert counts files, per reason."""
+    batch, first = await _batch_with_one_file(session)
+    second = _make_file(batch.id, "two")
+    session.add(second)
+    await session.flush()
+    session.add_all(
+        [
+            RenameProposal(id=uuid.uuid4(), file_id=first.id, proposed_filename="a.mp3", status=ProposalStatus.EXECUTED.value),
+            RenameProposal(id=uuid.uuid4(), file_id=first.id, proposed_filename="b.mp3", status=ProposalStatus.EXECUTED.value),
+            RenameProposal(id=uuid.uuid4(), file_id=second.id, proposed_filename="c.mp3", status=ProposalStatus.EXECUTED.value),
+            TagWriteLog(id=uuid.uuid4(), file_id=second.id, before_tags={}, after_tags={}, source="metadata", status="completed"),
+        ]
+    )
+    await session.flush()
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch.id)
+
+    assert excinfo.value.blockers == {"proposal:executed": 2, "tag_write": 1}
+
+
+@pytest.mark.asyncio
+async def test_file_cascade_refuses_the_same_things(session: AsyncSession) -> None:
+    """delete_file_cascade shares the check, so the two paths cannot diverge."""
+    _batch, record = await _batch_with_one_file(session)
+    session.add(RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="x.mp3", status=ProposalStatus.EXECUTING.value))
+    await session.flush()
+    before = await _snapshot(session)
+
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_file_cascade(session, record.id)
+
+    assert excinfo.value.blockers == {"proposal:executing": 1}
+    assert await _snapshot(session) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_status", [ScanStatus.FAILED.value, ScanStatus.COMPLETED.value])
+async def test_a_failed_or_half_ingested_scan_with_only_pending_work_still_deletes(session: AsyncSession, batch_status: str) -> None:
+    """Pending proposals, metadata, analysis, a stage skip and a cloud job are machine state and go with the scan."""
+    batch, record = await _batch_with_one_file(session, status=batch_status)
+    batch_id, record_id = batch.id, record.id
+    half = _make_file(batch.id, "half")  # half-ingested: no metadata, no analysis
+    session.add_all(
+        [
+            half,
+            FileMetadata(id=uuid.uuid4(), file_id=record_id, artist="A", title="T"),
+            AnalysisResult(id=uuid.uuid4(), file_id=record_id, bpm=128.0),
+            RenameProposal(id=uuid.uuid4(), file_id=record_id, proposed_filename="p.mp3", status=ProposalStatus.PENDING.value),
+        ]
+    )
+    await session.flush()
+
+    counts = await delete_scan_cascade(session, batch_id)
+
+    session.expire_all()
+    assert counts["files"] == 2
+    assert counts["proposals"] == 1
+    assert await session.get(ScanBatch, batch_id) is None
+
+
+@pytest.mark.asyncio
+async def test_file_cascade_allow_retained_deletes_for_an_already_moved_file(session: AsyncSession) -> None:
+    """The quarantine report path: the file is gone from disk, so the row is retired despite retained work."""
+    _batch, record = await _batch_with_one_file(session)
+    record_id = record.id
+    session.add(RenameProposal(id=uuid.uuid4(), file_id=record_id, proposed_filename="x.mp3", status=ProposalStatus.EXECUTED.value))
+    await session.flush()
+
+    counts = await delete_file_cascade(session, record_id, allow_retained=True)
+
+    assert counts["files"] == 1
+    assert counts["proposals"] == 1
