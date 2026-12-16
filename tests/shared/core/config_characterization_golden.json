@@ -548,6 +548,7 @@
     "db_pool_size": 5,
     "db_pool_timeout": 10,
     "debug": false,
+    "deployment_report_token": null,
     "dev_agent_token": null,
     "dev_seed_agent": false,
     "discogs_match_concurrency": 5,
@@ -711,6 +712,10 @@
     "debug": [
       "debug"
     ],
+    "deployment_report_token": [
+      "PHAZE_DEPLOYMENT_REPORT_TOKEN",
+      "deployment_report_token"
+    ],
     "dev_agent_token": [
       "PHAZE_DEV_AGENT_TOKEN",
       "dev_agent_token"
@@ -861,6 +866,10 @@
       "DATABASE_URL_FILE",
       "DATABASE_URL_FILE"
     ],
+    "deployment_report_token": [
+      "PHAZE_DEPLOYMENT_REPORT_TOKEN_FILE",
+      "DEPLOYMENT_REPORT_TOKEN_FILE"
+    ],
     "openai_api_key": [
       "OPENAI_API_KEY_FILE"
     ],
@@ -878,6 +887,7 @@
   "ControlSettings_SECRET_FILE_FIELDS": [
     "anthropic_api_key",
     "database_url",
+    "deployment_report_token",
     "openai_api_key",
     "queue_url",
     "redis_url"
@@ -959,6 +969,8 @@
     "DB_POOL_TIMEOUT_FILE",
     "DEBUG",
     "DEBUG_FILE",
+    "DEPLOYMENT_REPORT_TOKEN",
+    "DEPLOYMENT_REPORT_TOKEN_FILE",
     "DEV_AGENT_TOKEN",
     "DEV_AGENT_TOKEN_FILE",
     "DEV_SEED_AGENT",
@@ -1066,6 +1078,8 @@
     "PHAZE_DB_POOL_SIZE_FILE",
     "PHAZE_DB_POOL_TIMEOUT",
     "PHAZE_DB_POOL_TIMEOUT_FILE",
+    "PHAZE_DEPLOYMENT_REPORT_TOKEN",
+    "PHAZE_DEPLOYMENT_REPORT_TOKEN_FILE",
     "PHAZE_DEV_AGENT_TOKEN",
     "PHAZE_DEV_AGENT_TOKEN_FILE",
     "PHAZE_DEV_SEED_AGENT",

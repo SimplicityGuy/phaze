@@ -82,6 +82,7 @@ class ControlSettings(BaseSettings):
     SECRET_FILE_FIELDS: ClassVar[frozenset[str]] = BaseSettings.SECRET_FILE_FIELDS | {
         "openai_api_key",
         "anthropic_api_key",
+        "deployment_report_token",
     }
 
     # The registry is TOML-only. An absent file gets the implicit local backend, while an explicit
@@ -186,6 +187,13 @@ class ControlSettings(BaseSettings):
         default="dev",
         validation_alias=AliasChoices("PHAZE_CONTROL_ENV", "control_env"),
         description="Deployment mode. Production refuses passwordless Redis URLs.",
+    )
+
+    # Bearer for POST /api/internal/deployments (host inventory reporter). Unset = every report is refused.
+    deployment_report_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PHAZE_DEPLOYMENT_REPORT_TOKEN", "deployment_report_token"),
+        description="Dedicated bearer the host reporter sends to POST /api/internal/deployments. Unset refuses every report.",
     )
 
     # LLM API keys + config
