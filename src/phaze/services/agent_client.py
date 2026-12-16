@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from phaze.schemas.agent_junk_quarantine import JunkQuarantineResultPayload, JunkQuarantineResultResponse
     from phaze.schemas.agent_metadata import MetadataFailurePayload, MetadataFailureResponse, MetadataWriteRequest, MetadataWriteResponse
     from phaze.schemas.agent_proposals import (
+        ProposalExecutionClaim,
         ProposalStatePatch,
         ProposalStateResponse,
     )
@@ -107,7 +108,29 @@ class AgentApiAuthError(AgentApiError):
 
 
 class AgentApiClientError(AgentApiError):
-    """Any 4xx that is not auth. NEVER retried (D-12)."""
+    """Any 4xx that is not auth. NEVER retried (D-12).
+
+    ``status_code`` and ``detail`` (the FastAPI ``{"detail": ...}`` string, when the body carries one)
+    let a caller tell one 4xx from another -- the execute task needs a 409 ("this proposal is no
+    longer claimed for the batch", one proposal's outcome) apart from a 404 ("this controller has no
+    such route", fail the whole job closed), phaze-hbfms. Both default to ``None`` so the existing
+    one-argument construction everywhere keeps working.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _response_detail(response: httpx.Response) -> str | None:
+    """The ``detail`` string of a FastAPI error body, or ``None`` when the body has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) else None
 
 
 class AgentApiServerError(AgentApiError):
@@ -290,7 +313,11 @@ class PhazeAgentClient:
             if status_code in (401, 403):
                 raise AgentApiAuthError(f"{method} {path} -> {status_code}") from e
             if 400 <= status_code < 500:
-                raise AgentApiClientError(f"{method} {path} -> {status_code}: {e.response.text}") from e
+                raise AgentApiClientError(
+                    f"{method} {path} -> {status_code}: {e.response.text}",
+                    status_code=status_code,
+                    detail=_response_detail(e.response),
+                ) from e
             raise AgentApiServerError(f"{method} {path} -> {status_code} after retries") from e
         except httpx.TransportError as e:
             # Every transport-level failure (connect/read/write/pool timeout + connect/network
@@ -682,6 +709,21 @@ class PhazeAgentClient:
             json=payload.model_dump(mode="json", exclude_unset=True),
         )
         return ProposalStateResponse.model_validate(response.json())
+
+    async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: ProposalExecutionClaim) -> None:
+        """POST /api/internal/agent/proposals/{id}/claim -- is this proposal still claimed for this batch? (phaze-hbfms).
+
+        Asked by ``tasks/execution._execute_one`` immediately before it touches the proposal's file.
+        Returns ``None`` on 204. Every refusal raises through the ``_request`` funnel, and the caller
+        reads :attr:`AgentApiClientError.status_code` to decide: 409 is that one proposal's outcome
+        (released, re-reviewed, or claimed by another batch), anything else -- a 404 from a
+        controller older than this route above all -- fails the job closed with nothing moved.
+        """
+        await self._request(
+            "POST",
+            f"/api/internal/agent/proposals/{proposal_id}/claim",
+            json=payload.model_dump(mode="json"),
+        )
 
     async def patch_scan_batch(
         self,

@@ -1,4 +1,8 @@
-"""PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status transition (Phase 26 D-28; Phase 86 SIDECAR-03 cutover).
+"""Agent proposal endpoints: the pre-move claim check, and the proposal-status transition.
+
+POST /api/internal/agent/proposals/{proposal_id}/claim (phaze-hbfms) -- see :func:`claim_proposal_for_execution`.
+
+PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status transition (Phase 26 D-28; Phase 86 SIDECAR-03 cutover).
 
 Allowed transitions (derived from ``phaze.models.proposal.TRANSITIONS``, the single source of truth):
   ProposalStatus.EXECUTING -> {EXECUTED, FAILED}   (a row claimed at dispatch, phaze-jm3z5)
@@ -27,7 +31,7 @@ can resolve `Annotated[AsyncSession, Depends(get_session)]` at app-build time
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
@@ -35,7 +39,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_proposals import ProposalStatePatch, ProposalStateResponse
+from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
 from phaze.services.pg_text import sanitize_pg_text
 
 
@@ -58,6 +62,63 @@ _PROPOSAL_TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
 # `tests/shared/schemas/test_wire_bounds_contract.py` registers this exact field as a deliberate
 # exception), so this is the DoS-via-huge-string guard, not a column-width echo.
 _ERROR_MESSAGE_MAX = 2000
+
+
+@router.post(
+    "/{proposal_id}/claim",
+    status_code=status.HTTP_204_NO_CONTENT,
+    description="204 when the proposal is still claimed for this batch with this reviewed destination; 409 otherwise.",
+)
+async def claim_proposal_for_execution(
+    proposal_id: uuid.UUID,
+    body: ProposalExecutionClaim,
+    agent: Annotated[Agent, Depends(get_authenticated_agent)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Answer the agent's last question before it touches a file: is this proposal still mine to move? (phaze-hbfms).
+
+    Review R1 F1, agent half. The execute job is frozen at dispatch, and the agent's only report used
+    to come AFTER the move, so a proposal the controller no longer wanted moved was moved anyway and
+    the 409 arrived too late to stop anything. ``tasks/execution._execute_one`` now asks here first.
+
+    204 only when the row is ``executing``, its ``exec_batch_id`` is the job's batch, and its reviewed
+    ``proposed_filename`` and ``proposed_path`` (NULL folded to ``""``, as dispatch folds it) equal
+    what the job is about to write. Every other answer is a 409 whose detail names the reason -- the
+    agent records it on the proposal's audit row and moves on to the next proposal:
+
+    * the row is gone (404 would be indistinguishable from a controller that predates this route,
+      which the agent must treat as "fail the job closed", so a missing row is a 409 instead);
+    * the row is not ``executing`` -- released back to ``approved`` and perhaps re-reviewed, or
+      already terminal;
+    * the row is claimed by a different batch (released and re-dispatched);
+    * the destination differs from the job's.
+
+    403, before any state is read, when the proposal's file belongs to another agent -- the same
+    cross-tenant guard as the state PATCH below, so a leaked id cannot be probed by 409 detail.
+
+    This is a read: it changes nothing, so asking twice is harmless. It holds no lock, because the
+    answer only has to stay true until the move, and :data:`phaze.models.proposal.TRANSITIONS` lets
+    nothing but this same job's own report take a row out of ``executing``. A later edge that
+    releases an ``executing`` row while its job may still run (phaze-o63kv) is what this check
+    then catches: the job's next proposal is refused here instead of moved.
+    """
+    # populate_existing: the verdict is about the row as committed NOW, never an identity-map copy a
+    # longer-lived session loaded before a dispatch, release or re-review changed it.
+    proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
+    if proposal is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposal no longer exists")
+    file_record = await session.get(FileRecord, proposal.file_id)
+    if file_record is None or file_record.agent_id != agent.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="proposal does not belong to authenticated agent")
+    if proposal.status != ProposalStatus.EXECUTING.value:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"proposal is {proposal.status}, not executing")
+    if proposal.exec_batch_id != body.batch_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposal is claimed by a different batch")
+    if proposal.proposed_filename != body.proposed_filename:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposed filename changed since dispatch")
+    if (proposal.proposed_path or "") != body.proposed_path:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposed path changed since dispatch")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.patch(

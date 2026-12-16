@@ -10,6 +10,13 @@ the database layer, or SQLAlchemy (D-23 and the agent import-boundary guard).
 Filesystem failures remain isolated per proposal. A committed move's inventory
 report must succeed before its progress acknowledgement; either lost report or
 lost ``sub_batch_terminal`` event raises for replay.
+
+Before touching a proposal's file the task asks the controller whether that
+proposal is still claimed for this batch with this destination (phaze-hbfms,
+:func:`_claim_refusal`). A 409 is that one proposal's outcome -- recorded with its
+reason, nothing moved, the job carries on with the next proposal. Any other
+answer, a 404 from a controller older than the check above all, fails the job
+closed before the file is touched.
 """
 
 from __future__ import annotations
@@ -26,8 +33,9 @@ from phaze.config import AgentSettings, get_settings
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
-from phaze.schemas.agent_proposals import ProposalStatePatch
+from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
+from phaze.services.agent_client import AgentApiClientError
 from phaze.services.containment import resolve_contained_twin as _resolve_and_check_containment
 from phaze.tasks import execution_filesystem as _filesystem
 
@@ -54,6 +62,11 @@ _COMMIT_MARKER_SUFFIX = _filesystem.COMMIT_MARKER_SUFFIX
 
 _MOVED_FLAG_PREFIX = "moved:"
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
+_CLAIM_REFUSED_PREFIX = "claim_refused:"
+
+# The progress event's ``failed_at_step`` for a proposal the controller refused before any file
+# operation. Not a ``FailedAtStep``: those name steps of a move, and this proposal never began one.
+_CLAIM_STEP: Literal["claim"] = "claim"
 
 
 class ExecCommittedReportError(RuntimeError):
@@ -66,6 +79,17 @@ class ExecOutcomePersistenceError(RuntimeError):
 
 class ExecBatchTerminalReportError(RuntimeError):
     """The sub-batch completion event could not be delivered, so SAQ must replay."""
+
+
+class ExecClaimUnavailableError(RuntimeError):
+    """The controller gave no claim verdict (404, auth, 5xx, transport), so nothing may move (phaze-hbfms).
+
+    A 404 means a controller older than the claim route: the agent was deployed first. Moving
+    anyway would reopen review R1 F1; failing that one proposal terminally would strand an
+    operator's approval over a rollout-order mistake. So the job fails before the file is touched,
+    and SAQ's retry or dead letter costs availability, never integrity -- the same trade the
+    ``source_path`` wire rename makes (``schemas/agent_tasks.ExecuteBatchProposalItem``).
+    """
 
 
 class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
@@ -310,7 +334,7 @@ async def _post_exec_batch_progress_terminal(
     ctx: _ReportContext,
     *,
     terminal_step: Literal["deleted", "failed"],
-    failed_at_step: FailedAtStep | None = None,
+    failed_at_step: FailedAtStep | Literal["claim"] | None = None,
 ) -> None:
     try:
         await ctx.api.post_exec_batch_progress(
@@ -379,6 +403,72 @@ async def _report_failure(
     except Exception as report_exc:
         logger.error("execute_approved_batch: failed to report failure for %s: %s", ctx.item.proposal_id, report_exc)
     await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=failed_step)
+
+
+async def _report_claim_refused(ctx: _ReportContext, reason: str) -> None:
+    """Record a refused claim: an audit row with the reason, and a failed progress event -- never a proposal state.
+
+    The proposal's state is deliberately NOT patched. The controller refused because the row is no
+    longer this job's -- released to ``approved``, re-reviewed, or claimed by another batch -- and a
+    ``failed`` report would either 409 or, on a row released back to ``approved``, turn the
+    operator's live approval into a terminal FAILED that nothing can leave.
+    """
+    await _finalize_execution_log(
+        ctx,
+        ExecutionLogPatch(status=ExecutionStatus.FAILED, error_message=reason),
+        start_logged=False,
+        terminal_label="refused",
+    )
+    await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=_CLAIM_STEP)
+
+
+async def _claim_refusal(
+    api: PhazeAgentClient,
+    item: ExecuteBatchProposalItem,
+    payload: ExecuteApprovedBatchPayload,
+    job: Any | None,
+) -> str | None:
+    """Ask the controller whether ``item`` is still this batch's to move; ``None`` means yes, a string is the refusal.
+
+    Review R1 F1, agent half: the job is frozen at dispatch, and the controller's only answer used to
+    come in reply to the post-move report, after the file had already moved.
+
+    Replay never re-asks for a proposal whose file work began. A proposal whose ``moved:`` or ``move_intent_hash:`` key
+    is in the job's metadata passed this check on an earlier attempt and may already be on disk at
+    its destination; its proposal row stays ``executing`` until this job reports, so re-asking could
+    only refuse a move that has already happened and leave it unreported. The same holds for a
+    ``failed_step:`` key, whose failure report is replayed as it was recorded. A refusal is persisted
+    under ``claim_refused:`` and replayed from there, so a refused proposal is asked once. A proposal
+    with none of these keys never reached its first file operation, so it is asked again -- the check
+    is a read, and a fresh answer before the first write is the safer one.
+    """
+    job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
+    refused_key = f"{_CLAIM_REFUSED_PREFIX}{item.proposal_id}"
+    if refused_key in job_meta:
+        return str(job_meta[refused_key])
+    for prefix in (_MOVED_FLAG_PREFIX, _MOVE_INTENT_PREFIX, "failed_step:"):
+        if f"{prefix}{item.proposal_id}" in job_meta:
+            return None
+    claim = ProposalExecutionClaim(batch_id=payload.batch_id, proposed_path=item.proposed_path, proposed_filename=item.proposed_filename)
+    try:
+        await api.claim_execution_proposal(item.proposal_id, claim)
+    except AgentApiClientError as exc:
+        if exc.status_code != 409:
+            raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
+        reason = f"claim: refused by the controller, nothing was moved: {exc.detail or 'no longer claimed for this batch'}"[:500]
+    except Exception as exc:
+        raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
+    else:
+        return None
+    logger.warning("execute_approved_batch: proposal %s not moved: %s", item.proposal_id, reason)
+    if job is not None:
+        updated_job_meta = dict(getattr(job, "meta", None) or {})
+        updated_job_meta[refused_key] = reason
+        try:
+            await job.update(meta=updated_job_meta)
+        except Exception as persist_exc:
+            raise ExecOutcomePersistenceError("claim refusal metadata was not acknowledged") from persist_exc
+    return reason
 
 
 async def _compute_proposed(
@@ -464,6 +554,12 @@ async def _execute_one(
         status=ExecutionStatus.IN_PROGRESS,
     )
     report_ctx = _ReportContext(api, item, execution_log_id, progress_request_id, payload, is_last, start_log)
+    # phaze-hbfms: the claim check precedes every write, the audit row included, so a controller that
+    # gives no verdict leaves nothing behind but the job's failure.
+    refusal = await _claim_refusal(api, item, payload, job)
+    if refusal is not None:
+        await _report_claim_refused(report_ctx, refusal)
+        return False
     start_logged = True
     try:
         await api.post_execution_log(start_log)

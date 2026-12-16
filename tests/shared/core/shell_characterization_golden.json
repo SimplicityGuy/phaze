@@ -89,6 +89,7 @@
     "POST /api/internal/agent/files/{file_id}/presign-download",
     "POST /api/internal/agent/heartbeat",
     "POST /api/internal/agent/metadata/{file_id}/failed",
+    "POST /api/internal/agent/proposals/{proposal_id}/claim",
     "POST /api/internal/agent/push/{file_id}/failed",
     "POST /api/internal/agent/push/{file_id}/mismatch",
     "POST /api/internal/agent/push/{file_id}/pushed",

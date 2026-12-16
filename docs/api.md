@@ -374,6 +374,7 @@ The server stores only `sha256(token)` (in `agents.token_hash`) and verifies eac
 | PUT    | `/api/internal/agent/analysis/{file_id}`              | Idempotent analysis/window upsert; also derives and stores the migration-`063` set projection |
 | POST   | `/api/internal/agent/analysis/{file_id}/progress`     | Counter-only mid-flight progress upsert (fine-window counts; no completion side effects) |
 | POST   | `/api/internal/agent/analysis/{file_id}/failed`       | Record terminal analysis failure in `analysis.failed_at` (derived stage status)                |
+| POST   | `/api/internal/agent/proposals/{proposal_id}/claim`   | Pre-move check the execute job makes before touching each file: 204 only while the proposal is `executing` for the job's batch with the job's `proposed_filename`/`proposed_path`; 409 with the reason otherwise (the agent records it and moves on to the next proposal); 403 for another agent's proposal. A read: it changes nothing. An agent that gets 404 here (a controller older than the route) fails the job with nothing moved |
 | PATCH  | `/api/internal/agent/proposals/{proposal_id}/state`   | Proposal-status transition and optional `FileRecord.current_path` update in one transaction; no stored file-state cascade            |
 | POST   | `/api/internal/agent/execution-log`                   | Create an execution-log (audit-trail) row; agent supplies the row `id`      |
 | PATCH  | `/api/internal/agent/execution-log/{execution_log_id}`| Update an existing execution-log row                                        |

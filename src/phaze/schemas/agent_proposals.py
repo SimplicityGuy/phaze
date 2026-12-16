@@ -93,3 +93,29 @@ class ProposalStateResponse(BaseModel):
     proposal_state: str
     file_state: str | None = None
     current_path: str | None = None
+
+
+class ProposalExecutionClaim(BaseModel):
+    """Body of the agent's pre-move check: the batch and reviewed destination one queued execute job carries."""
+
+    # phaze-hbfms (review R1 F1). The execute job's payload is frozen at dispatch (D-23: the agent
+    # reads no state back mid-job), so before the agent touches a file it asks the controller whether
+    # the proposal is STILL claimed for this batch with this destination. The controller answers 204
+    # only when the row is ``executing``, its ``exec_batch_id`` is ``batch_id``, and its reviewed
+    # ``proposed_filename`` and ``proposed_path`` equal what the job is about to write; anything else
+    # is 409, and the agent moves nothing for that proposal.
+    #
+    # ``proposed_path`` is sent exactly as the job carries it: dispatch folds a NULL column to ``""``
+    # (``execution_dispatch.get_approved_proposals_grouped_by_agent``), and the controller folds the
+    # same way before comparing.
+    #
+    # Neither string carries a ``max_length``: both are compared with unbounded ``Text`` columns
+    # (wire-bounds rule 2), and a cap would turn one over-long stored name into a 422 that fails the
+    # whole job closed, where today that name fails only its own proposal at step ``copy``
+    # (``check_destination_name_fits``).
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: uuid.UUID
+    proposed_path: str
+    proposed_filename: str
