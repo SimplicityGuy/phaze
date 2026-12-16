@@ -264,19 +264,20 @@ def test_main_backfill_set_projection_dispatches_to_the_async_runner(monkeypatch
     """``main(["backfill", "set-projection"])`` reaches the async runner and returns its exit code."""
     calls: list[bool] = []
 
-    async def _fake_runner() -> int:
-        calls.append(True)
+    async def _fake_runner(*, silent_only: bool = False) -> int:
+        calls.append(silent_only)
         return 0
 
     monkeypatch.setattr(cli, "_run_backfill_set_projection", _fake_runner)
     monkeypatch.setattr(cli, "configure_logging", lambda: None)
 
     assert cli.main(["backfill", "set-projection"]) == 0
-    assert calls == [True]
+    assert cli.main(["backfill", "set-projection", "--silent-only"]) == 0
+    assert calls == [False, True]
 
 
 def test_main_backfill_set_projection_propagates_nonzero_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def _fake_runner() -> int:
+    async def _fake_runner(*, silent_only: bool = False) -> int:
         return 1
 
     monkeypatch.setattr(cli, "_run_backfill_set_projection", _fake_runner)
