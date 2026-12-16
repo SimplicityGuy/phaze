@@ -99,6 +99,9 @@ class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
     def unique_tmp_path(self, dst: Path) -> Path:
         return _unique_tmp_path(dst)
 
+    def check_destination_name_fits(self, proposed: Path) -> None:
+        _check_destination_name_fits(proposed)
+
     def same_filesystem(self, src: Path, dst_dir: Path) -> bool:
         return _same_filesystem(src, dst_dir)
 
@@ -169,6 +172,14 @@ def _committed_copy_marker_path(proposed: Path, proposal_id: uuid.UUID) -> Path:
 
 def _unique_tmp_path(dst: Path) -> Path:
     return _filesystem.LocalFilesystemPrimitives.unique_tmp_path(_FACADE_FILESYSTEM_PRIMITIVES, dst)
+
+
+def _commit_marker_present(proposed: Path, proposal_id: uuid.UUID) -> bool:
+    return _filesystem.LocalFilesystemPrimitives.commit_marker_present(_FACADE_FILESYSTEM_PRIMITIVES, proposed, proposal_id)
+
+
+def _check_destination_name_fits(proposed: Path) -> None:
+    _filesystem.LocalFilesystemPrimitives.check_destination_name_fits(_FACADE_FILESYSTEM_PRIMITIVES, proposed)
 
 
 def _moved_flag_key(proposal_id: uuid.UUID) -> str:
@@ -387,7 +398,10 @@ async def _compute_proposed(
         # moved:* persistence must still identify THIS proposal's destination.
         source, root = _resolve_and_check_containment(item.source_path, scan_roots)
         destination = _resolve_destination(item, source, root, scan_roots)
-        legacy_marker = not source.exists() and _committed_copy_marker_path(destination, item.proposal_id).exists()
+        # phaze-i2eqh: refuse a name the destination cannot hold before hashing the source,
+        # so the failure is attributed to step "copy" and costs no read of a multi-GB set.
+        _check_destination_name_fits(destination)
+        legacy_marker = not source.exists() and _commit_marker_present(destination, item.proposal_id)
         if not legacy_marker:
             step.current = "verify"
             intent_hash = await asyncio.to_thread(_hash_move_source, source)
