@@ -96,6 +96,23 @@ class TagSaveError(OSError):
     """A mutagen save was attempted; its on-disk result may be partial."""
 
 
+def _save_kwargs_for(fmt: TagFormat, audio: Any) -> dict[str, Any]:
+    """The ``audio.save()`` arguments that keep an ID3 tag at the version the file already has (phaze-fcxjq).
+
+    Only the ID3 family has a version choice (MP3, and WAV/AIFF through their ID3 containers).
+    A file whose ID3 tag is v2.3 is saved as v2.3, with ``v23_sep="/"`` so a multi-value genre is
+    joined the way v2.3 expects. Every other case keeps mutagen's default (v2.4), including a
+    file with no tag yet, which ``write_tags`` has just created with ``add_tags()``. Must be
+    called before the writer runs.
+    """
+    if fmt is not TagFormat.ID3:
+        return {}
+    version = getattr(audio.tags, "version", None)
+    if version is not None and version[:2] == (2, 3):
+        return {"v2_version": 3, "v23_sep": _ID3_V23_SEPARATOR}
+    return {}
+
+
 def write_tags(file_path: str, tags: dict[str, str | int | list[str] | None]) -> None:
     """Write tags to an audio file using format-aware mutagen methods.
 
@@ -133,11 +150,16 @@ def write_tags(file_path: str, tags: dict[str, str | int | list[str] | None]) ->
     if audio.tags is None:
         audio.add_tags()
 
-    writer = _WRITERS[resolve_tag_format(audio, audio.tags)]
+    fmt = resolve_tag_format(audio, audio.tags)
+    # phaze-fcxjq: read the ID3 version the file already carries BEFORE the write. mutagen's
+    # default save is v2.4 for every container, so an unconditional save() silently converts a
+    # v2.3 file, and older DJ hardware reads only v2.3.
+    save_kwargs = _save_kwargs_for(fmt, audio)
+    writer = _WRITERS[fmt]
     writer(audio, tags)
 
     try:
-        audio.save()
+        audio.save(**save_kwargs)
     except Exception as exc:
         # ID3.save writes v2 bytes before its v1 tail operation. A save exception cannot
         # prove no mutation, unlike failures loading the file or preparing in-memory tags.
@@ -247,6 +269,11 @@ def _write_mp4(audio: Any, tags: dict[str, str | int | list[str] | None]) -> Non
             audio[mp4_key] = [str(value)]
 
 
+# The separator ID3v2.3 uses between the values of one multi-value text frame (phaze-fcxjq). mutagen
+# joins with it on save (``v23_sep``) and reads a v2.3 frame back as ONE string, so the verifier
+# must compare against the joined form. Shared by both sides so they cannot drift apart.
+_ID3_V23_SEPARATOR = "/"
+
 # The one dispatch table ``write_tags`` uses (phaze-wt9vw). Keyed by TagFormat, which has no
 # UNKNOWN member, so every entry is a real writer and a container that resolves to no format never
 # reaches this map -- ``resolve_tag_format`` has already raised. Replacing the old if/elif/else
@@ -281,18 +308,40 @@ def _verify_deleted_field(actual_val: Any) -> dict[str, str | None] | None:
     return {"expected": None, "actual": unicodedata.normalize("NFC", str(actual_val))}
 
 
-def _verify_genre_list_field(expected_val: list[str], actual_tags: Any) -> dict[str, str | None] | None:
-    """One field of :func:`verify_write`'s multi-value ``genre`` branch (phaze-z2u08).
+def _id3_is_v23(file_path: str) -> bool:
+    """Whether the file's ID3 tag, as it now sits on disk, is v2.3 (phaze-fcxjq).
+
+    Only consulted on a genre mismatch, so the extra open costs nothing on the common path.
+    """
+    audio = mutagen.File(file_path)
+    version = getattr(getattr(audio, "tags", None), "version", None)
+    return version is not None and version[:2] == (2, 3)
+
+
+def _verify_genre_list_field(expected_val: list[str], actual_tags: Any, file_path: str) -> dict[str, str | None] | None:
+    """One field of :func:`verify_write`'s multi-value ``genre`` branch (phaze-z2u08, phaze-fcxjq).
 
     Compared against the re-read file's OWN raw multi-value list (``ExtractedTags.raw_genre``),
     not the single-value normalized ``genre`` field -- the latter is always just the first entry,
     which would report every multi-value write as a false discrepancy.
+
+    phaze-fcxjq: an ID3v2.3 frame holds its values as ONE ``/``-joined string, which mutagen reads
+    back as a single value. A list written to a v2.3 file is therefore correct when that single
+    string is the join of the list. This is accepted only when the file really is v2.3: on a v2.4
+    file the same single string means the write failed to split the values, and must be reported.
     """
     actual_raw = actual_tags.raw_genre
     actual_list = actual_raw if isinstance(actual_raw, list) else ([actual_raw] if actual_raw is not None else [])
     expected_norm_list = [unicodedata.normalize("NFC", str(item)) for item in expected_val]
     actual_norm_list = [unicodedata.normalize("NFC", str(item)) for item in actual_list]
     if expected_norm_list == actual_norm_list:
+        return None
+    if (
+        len(expected_norm_list) > 1
+        and len(actual_norm_list) == 1
+        and actual_norm_list[0] == _ID3_V23_SEPARATOR.join(expected_norm_list)
+        and _id3_is_v23(file_path)
+    ):
         return None
     return {
         "expected": "; ".join(expected_norm_list),
@@ -356,7 +405,7 @@ def verify_write(file_path: str, expected: dict[str, str | int | list[str] | Non
         if expected_val is None:
             entry = _verify_deleted_field(actual_val)
         elif field == "genre" and isinstance(expected_val, list):
-            entry = _verify_genre_list_field(expected_val, actual_tags)
+            entry = _verify_genre_list_field(expected_val, actual_tags, file_path)
         elif normalizer is not None:
             entry = _verify_semantic_field(normalizer, expected_val, actual_val)
         else:

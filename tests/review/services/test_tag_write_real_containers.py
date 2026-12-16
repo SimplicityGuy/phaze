@@ -71,10 +71,11 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import mutagen
-from mutagen.id3 import ID3
+from mutagen.id3 import ID3, TCON, TIT2
 from mutagen.mp4 import MP4
 import pytest
 
+from phaze.enums.tag_write import TagWriteStatus
 from phaze.services import tag_write_disk
 from phaze.services.metadata import extract_tags
 from phaze.services.metadata_parsing import _ASF_MAP, _ID3_MAP, _MP4_MAP, _READERS, _VORBIS_MAP
@@ -668,3 +669,148 @@ def test_a_wrong_write_is_now_caught_by_the_verifier(tmp_path: Path) -> None:
     assert all(entry["actual"] is None for entry in discrepancies.values()), (
         f"a format-correct reader sees nothing at those keys, so every 'actual' should be None; got {discrepancies!r}"
     )
+
+
+# phaze-fcxjq -- an ID3v2.3 tag stays v2.3. mutagen saves v2.4 unless told otherwise, and older DJ
+# hardware reads only v2.3. Every file below is a REAL container made by ffmpeg or, for the WAV and
+# AIFF ID3 containers that ffmpeg cannot tag at v2.3, by mutagen's own writer at v2.3. Nothing here
+# is mocked, and the version is read back from the file with mutagen after each step.
+
+_SEED_TITLE = "Seed Title"
+
+
+def _id3_version(path: Path) -> tuple[int, int, int]:
+    """The ID3 version the file carries on disk right now, read back with mutagen."""
+    audio = mutagen.File(str(path))
+    assert audio is not None
+    assert audio.tags is not None, "fixture has no ID3 tag"
+    return tuple(audio.tags.version)  # type: ignore[return-value]
+
+
+def _make_id3_fixture(tmp_path: Path, ext: str, id3_version: int) -> Path:
+    """A real, one-second container with ONE ID3 tag at ``id3_version`` and a known title."""
+    if ext == "mp3":
+        if not _encoder_present("libmp3lame"):  # pragma: no cover - depends on the runner's ffmpeg build
+            pytest.skip("this ffmpeg build cannot encode 'libmp3lame'")
+        dest = tmp_path / f"seed-v{id3_version}.mp3"
+        _run_ffmpeg(
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-c:a",
+            "libmp3lame",
+            "-id3v2_version",
+            str(id3_version),
+            "-metadata",
+            f"title={_SEED_TITLE}",
+            str(dest),
+        )
+        return dest
+    # WAV and AIFF: ffmpeg does not expose the ID3 version for these containers, so mutagen writes
+    # the tag at the requested version. The WAVE/AIFF classes are the ones phaze reads and writes.
+    path = _make_container(tmp_path, ext)
+    audio = mutagen.File(str(path))
+    assert audio is not None
+    audio.add_tags()
+    audio.tags.add(TIT2(encoding=3, text=[_SEED_TITLE]))
+    audio.save(v2_version=id3_version)
+    return path
+
+
+@pytest.mark.parametrize("ext", ["mp3", "wav", "aiff"])
+def test_a_v23_tag_stays_v23_through_write_and_undo(tmp_path: Path, ext: str) -> None:
+    """Acceptance 1 (phaze-fcxjq): write AND undo both leave a real v2.3 file at (2, 3, 0).
+
+    The undo is the exact path a user takes: the snapshot captured by the write is re-applied by
+    ``write_and_verify_sync``. The title is checked after undo too, so the test fails if the file
+    came back at v2.3 but with the wrong content.
+    """
+    path = _make_id3_fixture(tmp_path, ext, id3_version=3)
+    assert _id3_version(path) == (2, 3, 0), f".{ext} fixture is not v2.3 before the write"
+
+    status, discrepancies, error, before = tag_write_disk.write_and_verify_sync(str(path), dict(_TAGS))
+
+    assert status is TagWriteStatus.COMPLETED, f".{ext} write: {status} {discrepancies} {error}"
+    assert _id3_version(path) == (2, 3, 0), f".{ext} write converted the tag to {_id3_version(path)}"
+    assert before["title"] == _SEED_TITLE, f".{ext} the undo snapshot lost the seed title: {before!r}"
+
+    undo_status, undo_discrepancies, undo_error, _ = tag_write_disk.write_and_verify_sync(str(path), before)
+
+    assert undo_status is TagWriteStatus.COMPLETED, f".{ext} undo: {undo_status} {undo_discrepancies} {undo_error}"
+    assert _id3_version(path) == (2, 3, 0), f".{ext} undo left the tag at {_id3_version(path)}"
+    assert extract_tags(str(path)).title == _SEED_TITLE, f".{ext} undo did not restore the title"
+
+
+@pytest.mark.parametrize("ext", ["mp3", "wav", "aiff"])
+def test_a_multi_value_genre_on_a_v23_file_passes_verify_write(tmp_path: Path, ext: str) -> None:
+    """Acceptance 2 (phaze-fcxjq): a two-value genre written to a v2.3 file verifies clean.
+
+    v2.3 holds the two values as one ``/``-joined frame, which mutagen reads back as ONE string.
+    The discrepancy this guards against is a false one, reported on every multi-genre write to a
+    v2.3 file. The write-side assertion pins the stored form, so the verifier is not just
+    accepting whatever it reads.
+    """
+    path = _make_id3_fixture(tmp_path, ext, id3_version=3)
+    tags = {**_TAGS, "genre": ["Rock", "Jazz"]}
+
+    write_tags(str(path), tags)
+
+    assert _id3_version(path) == (2, 3, 0), f".{ext} write converted the tag to {_id3_version(path)}"
+    audio = mutagen.File(str(path))
+    assert list(audio.tags.getall("TCON")[0].text) == ["Rock/Jazz"], f".{ext} v2.3 should store the joined form"
+    assert verify_write(str(path), tags) == {}, f".{ext} a correct v2.3 multi-genre write was reported as a discrepancy"
+
+
+def test_a_v24_file_stays_v24_through_write_and_undo(tmp_path: Path) -> None:
+    """Acceptance 3 (phaze-fcxjq): a v2.4 file is not changed to v2.3 by the fix.
+
+    Also checks that a two-value genre on v2.4 is still stored as two frames, the shape the
+    verifier has always compared, so the v2.3 accommodation cannot leak into the v2.4 path.
+    """
+    path = _make_id3_fixture(tmp_path, "mp3", id3_version=4)
+    assert _id3_version(path) == (2, 4, 0)
+    tags = {**_TAGS, "genre": ["Rock", "Jazz"]}
+
+    status, discrepancies, error, before = tag_write_disk.write_and_verify_sync(str(path), tags)
+
+    assert status is TagWriteStatus.COMPLETED, f"write: {status} {discrepancies} {error}"
+    assert _id3_version(path) == (2, 4, 0), f"a v2.4 file was written as {_id3_version(path)}"
+    assert list(mutagen.File(str(path)).tags.getall("TCON")[0].text) == ["Rock", "Jazz"]
+
+    undo_status, undo_discrepancies, undo_error, _ = tag_write_disk.write_and_verify_sync(str(path), before)
+
+    assert undo_status is TagWriteStatus.COMPLETED, f"undo: {undo_status} {undo_discrepancies} {undo_error}"
+    assert _id3_version(path) == (2, 4, 0), f"undo left a v2.4 file at {_id3_version(path)}"
+
+
+@pytest.mark.parametrize(
+    ("id3_version", "on_disk", "expected"),
+    [
+        # The same single frame, "Rock/Jazz", is the right answer on v2.3 and a failed split on v2.4.
+        (4, ["Rock/Jazz"], ["Rock", "Jazz"]),
+        # A v2.3 file whose joined value is a DIFFERENT genre must still be reported.
+        (3, ["Rock/Pop"], ["Rock", "Jazz"]),
+    ],
+)
+def test_the_v23_join_is_accepted_only_where_it_is_the_format(tmp_path: Path, id3_version: int, on_disk: list[str], expected: list[str]) -> None:
+    """Negative controls for the phaze-fcxjq accommodation in ``_verify_genre_list_field``.
+
+    The v2.3 join rule must not turn the verifier into one that passes anything. A joined string
+    on a v2.4 file is a write that did not split the values, and a v2.3 file holding the wrong
+    values is a real discrepancy. Both must still be reported.
+    """
+    path = _make_id3_fixture(tmp_path, "mp3", id3_version=id3_version)
+    audio = mutagen.File(str(path))
+    audio.tags.delall("TCON")
+    audio.tags.add(TCON(encoding=3, text=on_disk))
+    audio.save(v2_version=id3_version)
+    assert _id3_version(path) == (2, id3_version, 0)
+
+    discrepancies = verify_write(str(path), {"genre": expected})
+
+    assert set(discrepancies) == {"genre"}, f"v2.{id3_version} with genre {on_disk!r} should be reported; got {discrepancies!r}"
