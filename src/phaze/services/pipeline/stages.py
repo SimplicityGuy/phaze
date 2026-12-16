@@ -267,7 +267,11 @@ async def get_stage_progress(
         .join(FileRecord, FileRecord.id == RenameProposal.file_id)
         .where(*convergence_clauses)
     )
-    execute_total_stmt = select(func.count(distinct(RenameProposal.file_id))).where(RenameProposal.status == ProposalStatus.APPROVED)
+    # phaze-jm3z5: a file whose proposal a running batch has claimed (EXECUTING) is still approved work
+    # the Execute stage has not finished, so it stays in the total rather than vanishing at dispatch.
+    execute_total_stmt = select(func.count(distinct(RenameProposal.file_id))).where(
+        RenameProposal.status.in_((ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value))
+    )
 
     # match.done: distinct tracklist_id reachable from a discogs_link, walked
     # discogs_links -> tracklist_tracks -> tracklist_versions (discogs_links carries

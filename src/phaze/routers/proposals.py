@@ -126,11 +126,15 @@ _V7_ROW_FACETS: dict[str, str] = {
 
 # phaze-3tj4: map a proposal's real status to the v7 diff-row lifecycle string so a mutation route
 # renders the row's actual affordances instead of hardcoding "pending". The reject route names its
-# state "skipped" (see reject_proposal above), so REJECTED maps there.
+# state "skipped" (see reject_proposal above), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
+# own row state, which renders no Undo/Edit/Skip (the routes refuse it). The map is total over the
+# enum and read with [] below, never .get(..., default): a status missing here is a KeyError, not a
+# row silently rendered with "pending" affordances.
 _ROW_STATE_FOR_STATUS: dict[ProposalStatus, str] = {
     ProposalStatus.PENDING: "pending",
     ProposalStatus.APPROVED: "approved",
     ProposalStatus.REJECTED: "skipped",
+    ProposalStatus.EXECUTING: "executing",
     ProposalStatus.EXECUTED: "executed",
     ProposalStatus.FAILED: "failed",
 }
@@ -552,7 +556,7 @@ async def edit_proposal(
     # never re-rendered with pending affordances it no longer has.
     row_id_prefix, facet = _row_target(request, proposal_id)
     return _diff_row_response(
-        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS.get(ProposalStatus(proposal.status), "pending"), threshold=threshold
+        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
     )
 
 

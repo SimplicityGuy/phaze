@@ -2155,6 +2155,11 @@
       [
         "button",
         "",
+        "{\"hx-get\": \"/s/propose?status=executing&q=&page=1&page_size=25&sort=confidence&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#propose-workspace-list\"}"
+      ],
+      [
+        "button",
+        "",
         "{\"hx-get\": \"/s/propose?status=failed&q=&page=1&page_size=25&sort=confidence&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#propose-workspace-list\"}"
       ],
       [

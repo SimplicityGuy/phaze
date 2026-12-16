@@ -29,6 +29,12 @@ bead references before reordering anything -- every one of them is a shipped inc
    release the sentinel while a phantom sub-job is still moving files.
 4. **Undispatched proposals are rolled into per-agent counters** (phaze-1h6j) as well as the
    batch-level one, so each affected agent's row can reach a terminal pill.
+5. **Claimed rows whose job provably never left are released** (phaze-jm3z5). The caller claims
+   the rows (``approved -> executing``) and commits BEFORE entering here; this module tracks which
+   claimed proposal ids reached the broker -- or MAY have (an ambiguous or interrupted chunk) -- and
+   on EVERY exit hands the rest to the caller's ``release_unsent`` callback: a refused claim, a
+   seed or claim fault, a chunk whose enqueue failed, the chunks a crash never reached. The
+   callback is how the database write stays out of this module.
 
 What this module deliberately does NOT own: the ``running`` / ``waiting`` semantics (untouched
 here -- this seam does not repoint either field), the audit routes, and ``execution_progress``.
@@ -58,7 +64,7 @@ from phaze.services.execution_dispatch import chunk_proposals
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from redis.asyncio import Redis
     from redis.commands.core import AsyncScript
@@ -70,6 +76,7 @@ if TYPE_CHECKING:
     RedisValue = bytes | bytearray | memoryview[int] | str | int | float
     RedisFieldMapping = Mapping[RedisValue, RedisValue]
     ChunkPlan = dict[str, list[list[ExecuteBatchProposalItem]]]
+    ReleaseUnsent = Callable[[frozenset[uuid.UUID]], Awaitable[object]]
 
 
 logger = structlog.get_logger(__name__)
@@ -320,9 +327,11 @@ async def _claim_active_sentinel(
 ) -> int:
     """Claim ``execdispatch:active`` for ``batch_id``. Returns 0 (refused), 1 (claimed), 2 (reconciled).
 
-    phaze-fa2p: approved proposals stay APPROVED throughout dispatch -- the SAQ worker only flips
-    them to 'executed' much later -- so a second concurrent or repeated POST re-selects the SAME
-    rows and enqueues a duplicate move job for every one of them. The sentinel is what stops that.
+    phaze-fa2p: approved proposals used to stay APPROVED throughout dispatch -- the SAQ worker only
+    flipped them to 'executed' much later -- so a second concurrent or repeated POST re-selected the
+    SAME rows and enqueued a duplicate move job for every one of them. Since phaze-jm3z5 the caller
+    claims its rows (APPROVED -> EXECUTING) before this runs, so a second POST claims none of them;
+    the sentinel stays as the one-batch-at-a-time guard and as what a repeat click re-attaches to.
 
     phaze-j7u8: the claim goes through the claim-or-reconcile Lua rather than a bare SET NX, so
     the same call that claims also reconciles a sentinel left behind by a dispatch that can no
@@ -466,11 +475,17 @@ async def _enqueue_one_chunk(
     return True
 
 
+def _mark_sent(unsent: set[uuid.UUID], pending: PendingChunk) -> None:
+    """Drop a chunk's proposals from ``unsent``: its job reached the broker, or may have (phaze-jm3z5)."""
+    unsent.difference_update(item.proposal_id for item in pending.chunk)
+
+
 async def _enqueue_all_chunks(
     *,
     deps: DispatchDeps,
     batch_id: uuid.UUID,
     pending: list[PendingChunk],
+    unsent: set[uuid.UUID],
 ) -> EnqueueResult:
     """Drive the whole per-(agent, chunk) enqueue plan. Returns the landed/undispatched counts.
 
@@ -488,6 +503,10 @@ async def _enqueue_all_chunks(
     chunks enqueued; settle it on the way out. ``BaseException`` (not ``Exception``) so a
     ``CancelledError`` settles too, and the settle itself is shielded so a cancellation already in
     flight cannot abort it half-done.
+
+    phaze-jm3z5: ``unsent`` starts as every claimed proposal id and loses a chunk's ids the moment
+    that chunk counts as landed -- the SAME moment ``enqueued_ok`` counts it, ambiguous and
+    interrupted chunks included -- so what is left is exactly what the caller may release.
     """
     enqueued_ok = 0
     undispatched_by_agent: dict[str, int] = {}
@@ -496,6 +515,7 @@ async def _enqueue_all_chunks(
         for item in pending:
             if await _enqueue_one_chunk(deps.task_router, batch_id, item):
                 enqueued_ok += 1
+                _mark_sent(unsent, item)
             else:
                 undispatched_by_agent[item.agent_id] = undispatched_by_agent.get(item.agent_id, 0) + len(item.chunk)
             attempted += 1
@@ -521,6 +541,7 @@ async def _enqueue_all_chunks(
                 batch_id,
             )
             enqueued_ok += 1
+            _mark_sent(unsent, in_flight)
             attempted += 1
         for item in pending[attempted:]:
             undispatched_by_agent[item.agent_id] = undispatched_by_agent.get(item.agent_id, 0) + len(item.chunk)
@@ -536,6 +557,8 @@ async def dispatch_approved_batch(
     groups: dict[str, list[ExecuteBatchProposalItem]],
     agent_names: dict[str, str],
     scripts: DispatchScripts,
+    batch_id: uuid.UUID | None = None,
+    release_unsent: ReleaseUnsent | None = None,
 ) -> DispatchOutcome:
     """Seed, claim, enqueue and reconcile one Execute Approved dispatch. No database, by design.
 
@@ -556,9 +579,36 @@ async def dispatch_approved_batch(
     :class:`PendingChunk` and :class:`EnqueueResult`) instead of the loose primitives that used to
     fan out through the whole module -- that internal fan-out is where this file's
     `primitive_obsession` findings actually lived.
+
+    phaze-jm3z5: ``batch_id`` is the id the caller already stamped on the rows it claimed for this
+    dispatch (``exec_batch_id``); omitted, a fresh one is minted, as before. ``release_unsent``
+    receives, exactly once and shielded, the claimed proposal ids whose job provably never reached
+    the broker, on EVERY exit from this function -- returned or raised. It is not called when there
+    is nothing to release. An ambiguous or interrupted chunk is never in that set: its job may exist.
     """
     deps = DispatchDeps(redis_client=redis_client, task_router=task_router, scripts=scripts)
-    batch_id = uuid.uuid4()
+    batch_id = batch_id or uuid.uuid4()
+    unsent = {item.proposal_id for items in groups.values() for item in items}
+    try:
+        return await _seed_claim_enqueue(deps, batch_id=batch_id, groups=groups, agent_names=agent_names, unsent=unsent)
+    finally:
+        if unsent and release_unsent is not None:
+            await asyncio.shield(release_unsent(frozenset(unsent)))
+
+
+async def _seed_claim_enqueue(
+    deps: DispatchDeps,
+    *,
+    batch_id: uuid.UUID,
+    groups: dict[str, list[ExecuteBatchProposalItem]],
+    agent_names: dict[str, str],
+    unsent: set[uuid.UUID],
+) -> DispatchOutcome:
+    """The protocol body of :func:`dispatch_approved_batch`: seed -> claim -> enqueue -> reconcile.
+
+    Split out so the release of ``unsent`` (phaze-jm3z5) wraps every exit in one ``finally``. Every
+    proposal id stays in ``unsent`` until the enqueue loop counts its chunk as landed.
+    """
     total = sum(len(items) for items in groups.values())
     if not groups:
         empty_tally = DispatchTally(batch_id=batch_id, total=total, subjobs_expected=0, n_agents=0)
@@ -591,7 +641,7 @@ async def dispatch_approved_batch(
             batch_id,
         )
 
-    result = await _enqueue_all_chunks(deps=deps, batch_id=batch_id, pending=_pending_chunks(plan))
+    result = await _enqueue_all_chunks(deps=deps, batch_id=batch_id, pending=_pending_chunks(plan), unsent=unsent)
 
     if not result.total_undispatched:
         return _dispatched(DispatchOutcomeKind.STARTED, tally)

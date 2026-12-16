@@ -797,7 +797,7 @@ async def _read_summary_context(app_state: Any, session: AsyncSession) -> dict[s
                 _read_in_own_session(
                     fanout,
                     get_proposal_stats,
-                    ProposalStats(total=0, pending=0, approved=0, executed=0, rejected=0, failed=0, avg_confidence=None),
+                    ProposalStats(total=0, pending=0, approved=0, executing=0, executed=0, rejected=0, failed=0, avg_confidence=None),
                 ),
             ),
             _read_in_own_session(fanout, get_analysis_stalled_count, 0),

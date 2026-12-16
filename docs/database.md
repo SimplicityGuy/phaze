@@ -250,10 +250,10 @@ just show-db-history         # Show migration history (alembic history)
 `src/phaze/models/__init__.py` so Alembic can discover them. New migrations now build on top
 of the `039` baseline rather than the retired `001`-`039` chain.
 
-### Post-baseline chain (040-102)
+### Post-baseline chain (040-103)
 
-`alembic/versions/` holds **64** files: the `039` baseline plus a linear chain to the current
-head, **`102`**.
+`alembic/versions/` holds **65** files: the `039` baseline plus a linear chain to the current
+head, **`103`**.
 
 | Rev | Change |
 |-----|--------|
@@ -319,7 +319,8 @@ head, **`102`**.
 | `099` | Create `analysis_embedding` (one float16 `bytea` EffNet embedding per coarse window, key `(file_id, model, window_index)`, `ON DELETE CASCADE`); starts empty, existing tables untouched |
 | `100` | Add `ix_provider_observations_cue`, a partial index on `provider_source_observations (id) WHERE payload ->> 'source_format' = 'cue'`, built `CONCURRENTLY`: the CUE test the cloud staging walk applies per candidate is answered from the index instead of detoasting every observation's `payload` |
 | `101` | Add nullable `analysis.decodable_duration_sec`: the seconds of audio that decode, set only when an mp3's stream turns undecodable before its header-estimated duration (the window totals are then counted over it); `NULL` for every file that decodes to its end and for every existing row. `metadata.duration` keeps the estimate |
-| `102` | Add `cloud_job.reanalysis`, a `NOT NULL` boolean defaulting to `false`: `true` on a cloud hold that `phaze backfill reanalyze-completed` wrote, so its `--cancel` releases exactly its own holds; `false` for every other writer and every existing row — **head** |
+| `102` | Add `cloud_job.reanalysis`, a `NOT NULL` boolean defaulting to `false`: `true` on a cloud hold that `phaze backfill reanalyze-completed` wrote, so its `--cancel` releases exactly its own holds; `false` for every other writer and every existing row |
+| `103` | Add nullable `proposals.exec_batch_id` (the Execute batch that claimed the row when `POST /execution/start` moved it `approved -> executing`) and `ix_proposals_exec_batch_id`, built `CONCURRENTLY` with the INVALID-leftover self-heal; the column is added `IF NOT EXISTS` so a re-run after an interrupted build reaches that self-heal. `NULL` on every existing row. The `executing` status itself needs no DDL (`proposals.status` is a bare `String(20)`) — **head** |
 
 **Five migrations in this chain (`048`, `050`, `058`, `081`, `097`) build an index `CREATE INDEX
 CONCURRENTLY` on an autocommit connection rather than an ordinary `op.create_index`; each shares

@@ -5,12 +5,18 @@ calls that convert ``ProposalStatus.APPROVED`` rows into the per-agent,
 per-chunk ``ExecuteApprovedBatchPayload`` payloads that flow through
 ``AgentTaskRouter.enqueue_for_agent``.
 
-Three exports:
+Exports:
 
 - :func:`get_approved_proposals_grouped_by_agent` -- SELECT + GROUP BY
   ``FileRecord.agent_id``, dropping any proposal whose Agent has
   ``revoked_at IS NOT NULL`` (D-09 step 2). Returns
-  ``dict[str, list[ExecuteBatchProposalItem]]``.
+  ``dict[str, list[ExecuteBatchProposalItem]]``. Read-only: the Execute preflight's
+  view of what the next dispatch would claim.
+- :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
+  ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
+  ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
+- :func:`release_unsent_proposals` -- the dispatcher withdrawing its own claim on
+  rows whose job provably never reached the broker (``executing -> approved``).
 - :func:`count_revoked_skipped_proposals` -- companion counter. Returns the number
   of APPROVED proposals whose Agent is revoked, so the controller can render the
   ``"Agent X revoked; N proposals skipped"`` banner copy.
@@ -30,17 +36,20 @@ not unique, so without it a tied block orders arbitrarily (heap order).
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, func, select, update
 
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+    import uuid
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -90,12 +99,35 @@ async def get_approved_proposals_grouped_by_agent(
         .order_by(FileRecord.agent_id, RenameProposal.created_at, RenameProposal.id)
     )
     result = await session.execute(stmt)
+    return _group_items(
+        _DispatchRow(proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash)
+        for proposal, file in result.all()
+    )
 
+
+class _DispatchRow(NamedTuple):
+    """The seven values one wire item is built from, whether they came from the read or from the claim's RETURNING."""
+
+    proposal_id: uuid.UUID
+    proposed_path: str | None
+    proposed_filename: str
+    file_id: uuid.UUID
+    agent_id: str
+    current_path: str
+    sha256_hash: str
+
+
+def _group_items(rows: Iterable[_DispatchRow]) -> dict[str, list[ExecuteBatchProposalItem]]:
+    """Build the per-agent wire items, in ``rows`` order.
+
+    Shared by :func:`get_approved_proposals_grouped_by_agent` and :func:`claim_approved_proposals`
+    so the read and the claim can never build two different payloads for one proposal.
+    """
     groups: dict[str, list[ExecuteBatchProposalItem]] = defaultdict(list)
-    for proposal, file_record in result.all():
+    for row in rows:
         item = ExecuteBatchProposalItem(
-            proposal_id=proposal.id,
-            file_id=file_record.id,
+            proposal_id=row.proposal_id,
+            file_id=row.file_id,
             # phaze-shzdj: the move SOURCE is FileRecord.CURRENT_path -- where the file is
             # NOW -- and never FileRecord.original_path, which is written once at ingest and
             # never again, so shipping it made the SECOND execution of an already-renamed
@@ -112,19 +144,104 @@ async def get_approved_proposals_grouped_by_agent(
             # is what tasks/execution.py reads and what an agent implementor codes against.
             # It is pinned end to end by
             # test_the_wire_key_the_dispatcher_produces_is_the_one_the_executor_moves_from.
-            source_path=file_record.current_path,
+            source_path=row.current_path,
             # proposed_path is the RELATIVE destination directory; '' (null ->
             # '') tells the executor to rename in place. proposed_filename is
             # always present (non-nullable column) and is what the executor
             # appends under the owning scan_root to build the real destination.
-            proposed_path=proposal.proposed_path or "",
-            proposed_filename=proposal.proposed_filename,
-            sha256_hash=file_record.sha256_hash,
+            proposed_path=row.proposed_path or "",
+            proposed_filename=row.proposed_filename,
+            sha256_hash=row.sha256_hash,
         )
-        groups[file_record.agent_id].append(item)
+        groups[row.agent_id].append(item)
     # Convert defaultdict -> plain dict so callers cannot accidentally mutate
     # by simply reading missing keys.
     return dict(groups)
+
+
+async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -> dict[str, list[ExecuteBatchProposalItem]]:
+    """Claim every dispatchable APPROVED proposal for ``batch_id``; returns the claimed rows grouped by agent. Does NOT commit.
+
+    phaze-jm3z5 (review R1 F1): a dispatched proposal used to stay APPROVED until its agent reported,
+    so undo, edit and reject all still succeeded while ``saq_jobs`` held a job carrying the OLD
+    source, destination and filename -- and the agent then moved the file anyway. The claim gives a
+    dispatched row its own status, ``executing``, which none of those operator transitions accept.
+
+    ONE conditional ``UPDATE ... FROM files, agents ... RETURNING``: the status guard sits in the
+    ``WHERE``, so a row an operator undid a moment earlier is simply not claimed, and two concurrent
+    dispatches can never claim one row (READ COMMITTED re-checks the guard against the row a
+    concurrent claim just committed). The population is exactly
+    :func:`get_approved_proposals_grouped_by_agent`'s -- APPROVED, on a non-revoked agent -- and the
+    returned groups are ordered the same way, ``(agent_id, created_at, id)``, so chunk boundaries do
+    not depend on which of the two built them.
+
+    The caller commits the claim BEFORE any Redis or broker I/O (the agent's report must find the
+    row ``executing``), and owns releasing whatever never reaches the broker
+    (:func:`release_unsent_proposals`).
+    """
+    stmt = (
+        update(RenameProposal)
+        .where(
+            RenameProposal.file_id == FileRecord.id,
+            FileRecord.agent_id == Agent.id,
+            Agent.revoked_at.is_(None),
+            RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
+        )
+        .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, updated_at=func.now())
+        .returning(
+            RenameProposal.id,
+            RenameProposal.created_at,
+            RenameProposal.proposed_path,
+            RenameProposal.proposed_filename,
+            FileRecord.id.label("file_id"),
+            FileRecord.agent_id,
+            FileRecord.current_path,
+            FileRecord.sha256_hash,
+        )
+    )
+    claimed = sorted((await session.execute(stmt)).all(), key=lambda row: (row.agent_id, row.created_at, row.id))
+    return _group_items(
+        _DispatchRow(row.id, row.proposed_path, row.proposed_filename, row.file_id, row.agent_id, row.current_path, row.sha256_hash)
+        for row in claimed
+    )
+
+
+_RELEASE_PAGE = 1_000
+"""Proposal ids per ``IN`` list in :func:`release_unsent_proposals`: one bind each, far under asyncpg's 32,767 cap."""
+
+
+async def release_unsent_proposals(session: AsyncSession, batch_id: uuid.UUID, proposal_ids: Collection[uuid.UUID]) -> int:
+    """Withdraw ``batch_id``'s claim on rows whose job provably never reached the broker. COMMITS. Returns how many moved.
+
+    ``executing -> approved``, ``exec_batch_id`` cleared, so the operator's approval stands and the
+    next Execute dispatches the row again. This is the dispatcher withdrawing its own claim, NOT a
+    review transition, which is why it is not an edge in :data:`~phaze.models.proposal.TRANSITIONS`
+    (see the comment there). The guard is the caller's knowledge that no job for these rows exists
+    -- a refused start, a chunk whose enqueue failed before the broker connection was live, or a
+    chunk the loop never reached. An AMBIGUOUS enqueue is never passed here: its job may exist.
+
+    ``WHERE status = 'executing' AND exec_batch_id = batch_id`` keeps a row the agent already
+    reported on, or a row another batch has since claimed, untouched. The session is rolled back
+    first: this runs on the dispatch's failure paths too, where the caller's transaction state is
+    not known.
+    """
+    await session.rollback()
+    ids = list(proposal_ids)
+    released = 0
+    for start in range(0, len(ids), _RELEASE_PAGE):
+        result = await session.execute(
+            update(RenameProposal)
+            .where(
+                RenameProposal.id.in_(ids[start : start + _RELEASE_PAGE]),
+                RenameProposal.status == ProposalStatus.EXECUTING.value,
+                RenameProposal.exec_batch_id == batch_id,
+            )
+            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, updated_at=func.now())
+        )
+        # An UPDATE's rowcount is the rows it changed (asyncpg reports the command tag), so nothing is fetched.
+        released += cast("CursorResult[Any]", result).rowcount
+    await session.commit()
+    return released
 
 
 async def count_revoked_skipped_proposals(session: AsyncSession) -> int:

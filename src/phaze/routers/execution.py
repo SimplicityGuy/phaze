@@ -34,7 +34,7 @@ import json
 from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-import uuid  # noqa: TC003 -- FastAPI resolves ``batch_id: uuid.UUID`` path params at app-build time
+import uuid  # used at runtime: uuid.uuid4() mints the batch id, and FastAPI resolves ``batch_id: uuid.UUID`` path params
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -58,8 +58,9 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
 from phaze.services.execution_dispatch import (
+    claim_approved_proposals,
     count_revoked_skipped_proposals,
-    get_approved_proposals_grouped_by_agent,
+    release_unsent_proposals,
 )
 from phaze.services.execution_dispatch_protocol import (
     DispatchOutcome,
@@ -298,8 +299,8 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
     """Dispatch approved proposals as per-agent SAQ sub-jobs (Phase 28 D-09).
 
     This handler owns the DATABASE and TRANSPORT halves only: the collision pre-check, the
-    grouping + revoked-agent reads, the per-agent display-name query, the explicit pre-dispatch
-    commit, and the response selection. The stateful Redis/enqueue protocol that follows the
+    claim + revoked-agent read, the per-agent display-name query, the explicit pre-dispatch
+    commit, the release of claimed rows that never reached the broker, and the response selection. The stateful Redis/enqueue protocol that follows the
     commit lives in :mod:`phaze.services.execution_dispatch_protocol` (phaze-1i0h6.5) -- seed,
     claim, enqueue, reconcile, in that order, for the incident reasons documented there.
 
@@ -308,14 +309,21 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
          collision key is already agent-scoped (``FileRecord.agent_id`` is the
          first component of ``_dest_key_columns``) and ``detect_collisions``
          excludes revoked-agent proposals, matching step 2's population exactly.
-      2. SELECT + GROUP BY ``FileRecord.agent_id``, filter revoked agents
-         (services/execution_dispatch.py).
+      2. CLAIM (phaze-jm3z5): one conditional UPDATE moves every APPROVED proposal on a
+         non-revoked agent to EXECUTING and stamps ``exec_batch_id`` with this dispatch's batch id,
+         returning the claimed rows grouped by ``FileRecord.agent_id``
+         (services/execution_dispatch.py). Undo, edit and reject refuse an EXECUTING row, so the
+         payload frozen into the queued job can no longer diverge from the row (review R1 F1).
       3. Resolve per-agent display names (so the table + dispatch_summary render the
          human-readable name, not just the slug). We re-query Agent rows because the
          grouping service returns wire-format items only.
-      4. Commit, releasing the read-only transaction before any Redis/broker I/O.
+      4. Commit the claim, before any Redis/broker I/O: the agent's report must find the row
+         EXECUTING, and no transaction may sit open across the enqueue loop.
       5. Run the dispatch protocol (which emits the D-11 dispatch log); render from its
-         typed outcome.
+         typed outcome. The protocol hands back, through ``release_unsent``, every claimed row
+         whose job provably never reached the broker -- a refused start, a failed or never-reached
+         chunk -- and those go back to APPROVED with ``exec_batch_id`` cleared. A chunk whose
+         enqueue was ambiguous stays EXECUTING: its job may exist.
     """
     # 1. Pre-check collision -- collision_block short-circuits dispatch. Revoked-agent proposals
     # are excluded here too (phaze-p46n4), so this gate's population matches step 2's exactly.
@@ -327,8 +335,9 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
             context={"request": request, "collisions": collisions},
         )
 
-    # 2. Group + filter revoked.
-    groups = await get_approved_proposals_grouped_by_agent(session)
+    # 2. Claim + group (revoked agents are not claimed), and count what the revoked filter left behind.
+    batch_id = uuid.uuid4()
+    groups = await claim_approved_proposals(session, batch_id)
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     # 3. Per-agent display names.
@@ -337,15 +346,20 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         result = await session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(groups.keys())))
         agent_names = {row.id: row.name for row in result.all()}
 
-    # 4. phaze-266lc: nothing below this point reads or writes ``session`` again -- the rest of the
-    # handler is Redis (seed/claim) and the per-(agent, chunk) SAQ enqueue loop, which spans many
-    # suspension points and real wall time on a large approved set. Commit here to release the
-    # read-only transaction the reads above autobegan (READ COMMITTED, no row locks, nothing
-    # written) BEFORE that loop, rather than sitting idle-in-transaction across it -- the same
-    # phaze-1v37 pool-drain class fixed at the other request-scoped-session sites (agent_analysis.py
-    # phaze-7jfgi, tags.py phaze-7bjjj). The dispatch protocol below takes no session at all, which
-    # is what keeps this property structural rather than a comment.
+    # 4. phaze-266lc: commit BEFORE the Redis (seed/claim) work and the per-(agent, chunk) SAQ
+    # enqueue loop, which spans many suspension points and real wall time on a large approved set,
+    # rather than sitting idle-in-transaction across it -- the same phaze-1v37 pool-drain class fixed
+    # at the other request-scoped-session sites (agent_analysis.py phaze-7jfgi, tags.py phaze-7bjjj).
+    # phaze-jm3z5: this commit is now also what makes the claim durable before any job exists. The
+    # dispatch protocol takes no session at all; the only database write after this point is the
+    # release callback, which runs in its own short transaction.
     await session.commit()
+
+    async def _release(proposal_ids: frozenset[uuid.UUID]) -> None:
+        released = await release_unsent_proposals(session, batch_id, proposal_ids)
+        logger.warning(
+            "dispatch: released %d of %d claimed proposals whose job never reached the broker batch_id=%s", released, len(proposal_ids), batch_id
+        )
 
     # 5. Seed -> claim -> enqueue -> reconcile, then pick the response shape from the outcome.
     redis_client = request.app.state.redis
@@ -355,10 +369,21 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         groups=groups,
         agent_names=agent_names,
         scripts=_dispatch_scripts(),
+        batch_id=batch_id,
+        release_unsent=_release,
     )
     if outcome.kind is DispatchOutcomeKind.REFUSED:
         reattached = await _reattach_active_progress(request, redis_client)
         return reattached if reattached is not None else _render_dispatch_refused(request)
+    if outcome.kind is DispatchOutcomeKind.EMPTY:
+        # phaze-jm3z5: a repeat click while a batch runs used to re-select that batch's still-APPROVED
+        # rows and be REFUSED by the sentinel, which re-attached to the live card (phaze-2tsw9). Those
+        # rows are now EXECUTING, so the repeat claims nothing and lands here instead -- and the empty
+        # card would evict the running batch's only sse-connect mount, the exact incident phaze-2tsw9
+        # fixed. Re-attach first; the empty card is right only when no batch is running.
+        reattached = await _reattach_active_progress(request, redis_client)
+        if reattached is not None:
+            return reattached
 
     # The D-11 dispatch INFO line is NOT emitted here: dispatch logging moved with the protocol
     # (phaze-1i0h6.5), so it comes from ``phaze.services.execution_dispatch_protocol`` and fires
