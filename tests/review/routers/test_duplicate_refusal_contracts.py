@@ -21,6 +21,7 @@ from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.dedup_review_plan import DedupReviewPlan
 from phaze.models.file import FileRecord
 from phaze.routers import duplicates
+from tests._same_origin import SAME_ORIGIN_HEADERS
 
 
 @pytest_asyncio.fixture
@@ -55,7 +56,7 @@ async def committed_duplicates(async_engine: AsyncEngine) -> AsyncIterator[tuple
     app = create_app()
     app.dependency_overrides[get_session] = route_session
     try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=SAME_ORIGIN_HEADERS) as client:
             yield client, factory, files
     finally:
         async with factory() as cleanup:

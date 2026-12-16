@@ -79,6 +79,7 @@ from phaze.telemetry.db import instrument_engine
 from phaze.telemetry.http import TelemetryMiddleware
 from phaze.utils import raise_if_cancel_requested
 from phaze.version import APP_VERSION
+from phaze.web.request_security import RequestSecurityMiddleware
 from phaze.web.saq_mount import build_saq_app
 from phaze.web.static import STATIC_DIR, STATIC_VERSION, RevalidatingStaticFiles
 
@@ -373,6 +374,11 @@ _ROUTERS: tuple[APIRouter, ...] = (
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(title="Phaze", version=APP_VERSION, lifespan=lifespan)
+    # phaze-zfbb0: refuse cross-site state-changing requests before routing, for every route at
+    # once (including the /saq mount added in lifespan), and send frame/sniffing headers on every
+    # response. Added FIRST so it sits INSIDE telemetry: Starlette wraps the last-added middleware
+    # outermost, and the refused 403s must still be counted.
+    app.add_middleware(RequestSecurityMiddleware)
     # Install before routers so all requests use bounded-cardinality route labels.
     app.add_middleware(TelemetryMiddleware)
     for router in _ROUTERS:
