@@ -217,9 +217,14 @@
            `stats.executed` below is that missing term, and the ADR now records the split.
 
            phaze-5uh4u adds `stats.failed` (operator vocabulary: Blocked) below, the last missing
-           term -- the five status numbers now sum to Total unconditionally. #}
+           term -- the five status numbers now sum to Total unconditionally.
+
+           phaze-jm3z5 adds `stats.executing`: rows a running batch has claimed and not yet reported
+           on. They have left Approved ("still to dispatch") and not reached Executed, so without
+           their own number the strip would stop summing to Total for as long as a batch runs. #}
             {{ ui.metric("Needs Review", stats.pending, tone="attention") }}
             {{ ui.metric("Approved", stats.approved, tone="success") }}
+            {{ ui.metric("Executing", stats.executing) }}
             {{ ui.metric("Executed", stats.executed) }}
             {{ ui.metric("Blocked", stats.failed, tone="danger" if stats.failed else "neutral") }}
             {{ ui.metric("Rejected by review", stats.rejected) }}

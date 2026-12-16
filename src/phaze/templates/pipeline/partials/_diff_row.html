@@ -38,7 +38,8 @@
                          works from either row state; rename/move pass none and stay defaulted patch.
      * edit_facet     -- "filename" or "path"; posted as the hidden `facet` field on SAVE EDIT.
      * row_state      -- "pending" (default) shows Approve/Edit/Skip; "approved"/"applied" show the
-                         emerald lifecycle word + a neutral UNDO (Pattern 6). get_pending_proposal_rows
+                         emerald lifecycle word + a neutral UNDO (Pattern 6); "executing"
+                         (phaze-jm3z5) and "queued" show a neutral word and no UNDO. get_pending_proposal_rows
                          returns only PENDING rows, so the workspaces render the pending branch.
                          (phaze-7tiqp removed the `oob` parameter this partial used to accept. Its
                          one producer was the bulk-approve-high-confidence response, which marked
@@ -119,8 +120,11 @@
            perform it) but no on-disk outcome has been reported yet. Neutral-gray like 'skipped', and
            it deliberately carries NO undo control: there is nothing on disk to revert, and the
            before-tags snapshot an undo needs does not exist until the agent reports it. #}
-        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('blocked ✕' if row_state == 'blocked' else 'approved'))))) %}
-        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued') else 'text-ok ') %}
+        {# phaze-jm3z5: 'executing' is a rename/move claimed by a running Execute batch. Same shape as
+           'queued': neutral word, NO undo -- the job already carries this row's source, destination and
+           filename, so the undo/edit/skip routes refuse it until the agent reports. #}
+        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
+        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued', 'executing') else 'text-ok ') %}
         <div class="flex items-center gap-1.5 shrink-0 ml-4">
             <span class="font-jura text-[11px] font-medium uppercase tracking-wider {{ _life_tint }}">{{ _life_word }}</span>
             {% if row_state in ('applied', 'approved', 'skipped') or (row_state == 'blocked' and show_undo|default(false)) %}

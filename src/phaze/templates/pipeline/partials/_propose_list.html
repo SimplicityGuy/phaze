@@ -123,6 +123,9 @@
 {% elif propose_view.status == "approved" %}
     {% set empty_heading = "Nothing approved yet" %}
     {% set empty_body = "Approved proposals will appear here once you review the pending queue." %}
+{% elif propose_view.status == "executing" %}
+    {% set empty_heading = "Nothing executing" %}
+    {% set empty_body = "Proposals a running Execute batch has claimed appear here until their agent reports the outcome." %}
 {% elif propose_view.status == "rejected" %}
     {% set empty_heading = "Nothing rejected" %}
     {% set empty_body = "Rejected proposals will appear here." %}

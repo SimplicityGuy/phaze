@@ -1,7 +1,8 @@
 """PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status transition (Phase 26 D-28; Phase 86 SIDECAR-03 cutover).
 
-Allowed transitions (single source of truth):
-  ProposalStatus.APPROVED -> {EXECUTED, FAILED}
+Allowed transitions (derived from ``phaze.models.proposal.TRANSITIONS``, the single source of truth):
+  ProposalStatus.EXECUTING -> {EXECUTED, FAILED}   (a row claimed at dispatch, phaze-jm3z5)
+  ProposalStatus.APPROVED  -> {EXECUTED, FAILED}   (a job queued before EXECUTING existed)
 
 Side effect on the FileRecord (when body.file_state is provided):
   EXECUTED + file_state="moved"     -> FileRecord.current_path=body.current_path (the real move destination)
@@ -32,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from phaze.database import get_session
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_proposals import ProposalStatePatch, ProposalStateResponse
 from phaze.services.pg_text import sanitize_pg_text
@@ -41,9 +42,14 @@ from phaze.services.pg_text import sanitize_pg_text
 router = APIRouter(prefix="/api/internal/agent/proposals", tags=["agent-internal"])
 
 
-# D-28 allowed transitions. Single source of truth -- exhaustive over from-states.
+# D-28 allowed transitions: the agent may only REPORT an outcome, so the targets are the two terminal
+# statuses, and each target's from-states come from the model's TRANSITIONS table (phaze-jm3z5) --
+# EXECUTING for a row claimed at dispatch, and APPROVED for a job queued before that claim existed
+# (the deploy-boundary case the epic's design keeps landing). Nothing else reaches either target.
 _PROPOSAL_TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
-    ProposalStatus.APPROVED: frozenset({ProposalStatus.EXECUTED, ProposalStatus.FAILED}),
+    source: frozenset(target for target in (ProposalStatus.EXECUTED, ProposalStatus.FAILED) if source in allowed_from(target))
+    for source in ProposalStatus
+    if source in allowed_from(ProposalStatus.EXECUTED) | allowed_from(ProposalStatus.FAILED)
 }
 
 # phaze-d55hu: bound the persisted failure detail to the same wire bound the sibling failure
@@ -71,7 +77,7 @@ async def patch_proposal_state(
     #
     # phaze-jlu6: take a row lock (SELECT ... FOR UPDATE) so the read-check-write transition guard
     # is atomic. Without it two concurrent PATCHes (the phaze-fa2p double-dispatch: one job reports
-    # EXECUTED, the other FAILED) both read cur=APPROVED, both pass the APPROVED->{EXECUTED,FAILED}
+    # EXECUTED, the other FAILED) both read cur=EXECUTING, both pass the EXECUTING->{EXECUTED,FAILED}
     # guard, and the last committer silently overwrites the winner -- a FAILED row whose file has
     # actually moved. Locking the proposal row serializes the two: the loser blocks until the winner
     # commits, then re-reads status=EXECUTED/FAILED, and its now-terminal from-state fails the guard

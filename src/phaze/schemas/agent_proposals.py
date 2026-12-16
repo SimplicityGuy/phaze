@@ -2,8 +2,10 @@
 
 Per D-28: joint Proposal + FileRecord state transition in one transaction
 with server-side state-machine validation. Allowed transitions:
-- ProposalStatus.APPROVED -> EXECUTED  (file_state is optional; typically MOVED)
-- ProposalStatus.APPROVED -> FAILED    (file_state is optional; typically UNCHANGED or omitted)
+- ProposalStatus.EXECUTING -> EXECUTED  (file_state is optional; typically MOVED)
+- ProposalStatus.EXECUTING -> FAILED    (file_state is optional; typically UNCHANGED or omitted)
+- ProposalStatus.APPROVED -> EXECUTED / FAILED, for a job queued before dispatch claimed rows
+  as EXECUTING (phaze-jm3z5)
 - Same-state PATCH (e.g., EXECUTED -> EXECUTED) is 200 idempotent no-op.
 - Any other transition (e.g., EXECUTED -> FAILED, REJECTED -> EXECUTED) is 409.
 

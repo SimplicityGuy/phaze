@@ -16,6 +16,14 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
+# phaze-jm3z5: a row claimed by a running Execute batch (EXECUTING) still owns its destination until
+# the agent reports -- its job may be moving a file there right now -- so every collision population
+# that counts APPROVED rows counts EXECUTING rows too. Leaving them out would let a newly approved row
+# targeting the same destination pass the dispatch gate and race the in-flight move.
+_RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value)
+_REVIEW_RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.PENDING.value, *_RESERVING_STATUSES)
+
+
 def _owning_root_expr() -> ScalarSelect[str]:
     """Scalar subquery: the owning scan_root of a file's ``original_path``.
 
@@ -100,7 +108,7 @@ class TreeNode:
 
 
 async def detect_collisions(session: AsyncSession) -> list[tuple[str, int]]:
-    """Find approved proposals that would collide at the same destination.
+    """Find approved (or executing, phaze-jm3z5) proposals that would collide at the same destination.
 
     Returns list of (dest_path, count) tuples where count > 1. Two proposals
     collide only when they share the same agent, the same owning scan_root, AND
@@ -124,7 +132,7 @@ async def detect_collisions(session: AsyncSession) -> list[tuple[str, int]]:
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
         .where(
-            RenameProposal.status == ProposalStatus.APPROVED,
+            RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
         )
         .group_by(agent_id, owning_root, dest_path)
@@ -154,7 +162,7 @@ async def get_collision_ids(session: AsyncSession) -> set[str]:
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
         .where(
-            RenameProposal.status == ProposalStatus.APPROVED,
+            RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
         )
         .subquery()
@@ -165,7 +173,7 @@ async def get_collision_ids(session: AsyncSession) -> set[str]:
 
 
 async def get_review_collision_ids(session: AsyncSession) -> set[str]:
-    """Return pending/approved proposals whose execution destinations collide.
+    """Return pending/approved/executing proposals whose execution destinations collide.
 
     This is the review-time sibling of :func:`get_collision_ids`: it deliberately includes pending
     rows so pending-pending and pending-approved conflicts are blocked before authorization.
@@ -178,7 +186,7 @@ async def get_review_collision_ids(session: AsyncSession) -> set[str]:
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
         .where(
-            RenameProposal.status.in_((ProposalStatus.PENDING.value, ProposalStatus.APPROVED.value)),
+            RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
         )
         .subquery()

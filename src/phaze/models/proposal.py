@@ -18,20 +18,48 @@ if TYPE_CHECKING:
 
 
 class ProposalStatus(enum.StrEnum):
-    """Status of a rename proposal.
+    """Status of a rename proposal. :data:`TRANSITIONS` is the whole state machine.
 
-    D-28 extends this enum with EXECUTED and FAILED to support the
-    state-machine transitions emitted by PATCH /api/internal/agent/proposals/{id}/state.
-    Transitions: APPROVED -> EXECUTED or APPROVED -> FAILED (terminal).
-    Re-PATCHing the same terminal state is a 200 idempotent no-op; other
-    transitions return 409.
+    D-28 extended this enum with EXECUTED and FAILED, the terminal outcomes the agent reports
+    through PATCH /api/internal/agent/proposals/{id}/state.
+
+    phaze-jm3z5 adds EXECUTING: the row is claimed by an Execute batch (``exec_batch_id`` names it)
+    and a job carrying its source, destination and filename may be queued or running on the agent.
+    Undo, edit and reject cannot leave it -- the job was frozen at dispatch, so a change made after
+    it would be ignored by the move and then contradicted by the agent's report (review R1 F1).
     """
 
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
+    EXECUTING = "executing"
     EXECUTED = "executed"
     FAILED = "failed"
+
+
+TERMINAL_STATUSES: frozenset[ProposalStatus] = frozenset({ProposalStatus.EXECUTED, ProposalStatus.FAILED})
+"""Statuses no transition leaves: the authoritative record that a rename was (or was not) applied."""
+
+TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
+    ProposalStatus.PENDING: frozenset({ProposalStatus.APPROVED, ProposalStatus.REJECTED}),
+    # Undo (operator), the dispatch claim (POST /execution/start), and the agent's report for a job
+    # queued before EXECUTING existed (phaze-jm3z5 keeps those landing after the deploy).
+    ProposalStatus.APPROVED: frozenset({ProposalStatus.PENDING, ProposalStatus.EXECUTING, ProposalStatus.EXECUTED, ProposalStatus.FAILED}),
+    ProposalStatus.REJECTED: frozenset({ProposalStatus.PENDING}),
+    # Only the agent's report leaves EXECUTING. The dispatcher withdrawing a claim whose job provably
+    # never reached the broker (``execution_dispatch.release_unsent_proposals``) is deliberately NOT
+    # an edge here: as an edge it would be reachable from an operator route, which could pull a row
+    # out from under a LIVE job and let it be dispatched twice (the junk-review rule, enums/junk_review.py).
+    ProposalStatus.EXECUTING: frozenset({ProposalStatus.EXECUTED, ProposalStatus.FAILED}),
+    ProposalStatus.EXECUTED: frozenset(),
+    ProposalStatus.FAILED: frozenset(),
+}
+"""Allowed ``from -> {to}`` moves. Terminal statuses map to the empty set, so nothing leaves them."""
+
+
+def allowed_from(target: ProposalStatus) -> frozenset[ProposalStatus]:
+    """Every status a row may move to ``target`` from."""
+    return frozenset(source for source, targets in TRANSITIONS.items() if target in targets)
 
 
 # The review-UI state machine (phaze-uu17), stated ONCE next to the enum it constrains.
@@ -46,8 +74,11 @@ class ProposalStatus(enum.StrEnum):
 
 # Terminal EXECUTED/FAILED rows are the authoritative record that a rename was applied and must
 # never be flipped back by the UI, so PENDING is the only legal from-state for approve/reject.
-APPROVE_REJECT_FROM = frozenset({ProposalStatus.PENDING})
-UNDO_FROM = frozenset({ProposalStatus.PENDING, ProposalStatus.APPROVED, ProposalStatus.REJECTED})
+# Both sets are DERIVED from TRANSITIONS (phaze-jm3z5), so a status added there is excluded here
+# unless an edge says otherwise: EXECUTING reaches neither, which is what refuses undo, edit and
+# reject on a claimed row. Undo also accepts PENDING itself (a no-op re-click, not an edge).
+APPROVE_REJECT_FROM = allowed_from(ProposalStatus.APPROVED) & allowed_from(ProposalStatus.REJECTED)
+UNDO_FROM = allowed_from(ProposalStatus.PENDING) | {ProposalStatus.PENDING}
 
 
 class RenameProposal(TimestampMixin, Base):
@@ -63,6 +94,11 @@ class RenameProposal(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=ProposalStatus.PENDING)
     context_used: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # phaze-jm3z5 (migration 103): the Execute batch (the ``exec:{batch_id}`` id) that claimed this
+    # row at dispatch. Stamped with the APPROVED -> EXECUTING claim, cleared when the dispatcher
+    # releases a row whose job never reached the broker, and KEPT on the terminal row as the record of
+    # which batch moved it. NULL on every row no dispatch has claimed.
+    exec_batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     file: Mapped[FileRecord] = relationship(lazy="raise")
 
@@ -73,4 +109,5 @@ class RenameProposal(TimestampMixin, Base):
     __table_args__ = (
         Index("ix_proposals_status", "status"),
         Index("uq_proposals_file_id_pending", "file_id", unique=True, postgresql_where=text("status = 'pending'")),
+        Index("ix_proposals_exec_batch_id", "exec_batch_id"),
     )
