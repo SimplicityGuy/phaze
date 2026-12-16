@@ -62,8 +62,10 @@ def _make_mp3_with_art(tmp_path: Path, ext: str = "mp3", codec: str = "libmp3lam
     return str(dest)
 
 
-# Run in a FRESH interpreter: ``ru_maxrss`` is a process-lifetime peak, so inside the pytest process the peak set by every earlier test
-# would hide the growth being measured.
+# Run in a FRESH interpreter, and measure CURRENT RSS where /proc has it (Linux), peak RSS elsewhere (macOS has no /proc). ``ru_maxrss`` is a
+# process-lifetime peak and is NOT reliable on Linux: on the CI runner it read a constant ~995 MB on every pass (an inherited or import-time high-water
+# mark far above the working set), hiding +8 MB/pass of real growth that /proc/self/statm showed in the same run. The leaked packets are live memory,
+# so current RSS is the right quantity.
 _CHILD = """
 import json, resource, sys
 import essentia.standard as es
@@ -81,7 +83,7 @@ series = []
 for i in range(warmup + measured):
     es.MonoLoader(filename=path, sampleRate=16000)()
     series.append([round(peak_mb(), 1), round(current_mb(), 1)])
-print(json.dumps({"growth": series[-1][0] - series[warmup - 1][0], "series": series, "essentia": es.__file__}))
+print(json.dumps({"growth": series[-1][1] - series[warmup - 1][1], "series": series, "essentia": es.__file__}))
 """
 
 
@@ -117,7 +119,7 @@ async def test_the_path_analysis_decodes_does_not_grow_with_decode_passes(tmp_pa
 
     growth = _growth_over_passes_mb(source.analysis_path)
     assert growth < _TOLERANCE_MB, (
-        f"peak RSS grew {growth:.1f} MB over {_MEASURED_PASSES} passes: the cover art is still reaching essentia: {_LAST_RUN[source.analysis_path]}"
+        f"RSS grew {growth:.1f} MB over {_MEASURED_PASSES} passes: the cover art is still reaching essentia: {_LAST_RUN[source.analysis_path]}"
     )
 
 
