@@ -65,8 +65,11 @@ def _ascii_name(total_bytes: int) -> str:
 
 
 def _cjk_name_204_bytes() -> str:
-    """68 CJK characters, 3 UTF-8 bytes each: the review's 204-byte example, as a base name with no extension."""
-    name = "漢" * 68
+    """The review's 204-byte example: 66 CJK characters (3 UTF-8 bytes each), two ASCII letters and ``.mkv``.
+
+    It keeps the source's ``.mkv``: since phaze-vecbf the agent refuses a name that drops the extension.
+    """
+    name = "漢" * 66 + "ab.mkv"
     assert len(name.encode()) == 204
     return name
 

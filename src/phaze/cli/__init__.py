@@ -18,6 +18,7 @@ Command groups:
     phaze backfill junk-review [--apply]
     phaze backfill companion-links [--apply]
     phaze junk quarantine [--apply]
+    phaze proposals audit-destinations
 
 `agents add` mints a per-agent bearer token, inserts an `agents` row, and prints
 the cleartext token exactly once (it is NOT recoverable afterwards -- only the
@@ -74,6 +75,13 @@ transaction. That is the dry run, and the default. With `--apply` it dispatches 
 to `executing` and one meta-lane `quarantine_companion` job goes to its owning agent, which re-checks
 the file and moves it (phaze-lwuf6, `phaze.services.junk_quarantine`). Only rows in the `approved`
 status are ever listed or moved.
+
+`proposals audit-destinations` (phaze-vecbf) counts the live proposals (pending, approved, rejected,
+executing) whose stored destination breaks the name or folder rules of
+`phaze.services.destination_validation` -- a changed extension, a slash, too many bytes, a
+reserved folder and the rest -- by status and by rule, in a READ ONLY transaction. It never writes:
+those rows stay stored, and approval and dispatch refuse them until they are edited (operator
+decision "Block at approve", asked 2026-12-14, recorded on epic phaze-9sftf). Logic lives in `phaze.services.destination_audit`.
 
 `backfill companion-links` is the phaze-spd83 one-off that links the companions ingested while
 association ran only when the operator asked for it (phaze-bniuk): it runs the same unit the
@@ -151,6 +159,7 @@ from phaze.services.cloud_attempts_reset import ResetScope, apply_reset, preview
 from phaze.services.companion_autolink import agent_association_lock, run_agent_association
 from phaze.services.companion_content import count_backfill, select_backfill_page
 from phaze.services.companion_junk_review import detect_junk_reviews
+from phaze.services.destination_audit import audit_destinations
 from phaze.services.junk_quarantine import enqueue_quarantine, plan_quarantine
 from phaze.services.live_sentinel import ensure_live_sentinel
 from phaze.services.queue_introspection import ActiveJobBreakdown, summarize_active_jobs
@@ -560,6 +569,13 @@ def _build_parser() -> argparse.ArgumentParser:
     quarantine_mode.add_argument("--dry-run", dest="apply", action="store_false", help="List only, read-only (the default).")
     quarantine_mode.add_argument("--apply", dest="apply", action="store_true", help="Dispatch the moves. Without it nothing is moved.")
     quarantine.set_defaults(apply=False)
+    # phaze-vecbf: count the stored proposals the destination rules now block.
+    proposals_grp = subcommands.add_parser("proposals", help="Rename-proposal diagnostics.")
+    proposals_sub = proposals_grp.add_subparsers(dest="proposals_command", required=True)
+    proposals_sub.add_parser(
+        "audit-destinations",
+        help="Count live proposals whose destination breaks the name or folder rules, by status and rule. Read only.",
+    )
     return parser
 
 
@@ -595,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
         return _main_backfill(args)
     if args.group == "junk":
         return asyncio.run(_run_junk_quarantine(apply=args.apply))
+    if args.group == "proposals":
+        return asyncio.run(_run_audit_destinations())
     return _main_agents_add(args)
 
 
@@ -965,6 +983,18 @@ async def _run_junk_quarantine(*, apply: bool) -> int:
         enqueued = await enqueue_quarantine(session, [item.review_id for item in plan])
     print(f"APPLIED: {enqueued} of {len(plan)} moves dispatched; each row turns quarantined or failed as its agent reports.")
     return 0 if enqueued == len(plan) else 1
+
+
+async def _run_audit_destinations() -> int:
+    """Run ``phaze proposals audit-destinations`` (phaze-vecbf): READ ONLY, rolled back, counts printed. Exit 0."""
+    async with async_session() as session:
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        audit = await audit_destinations(session)
+        await session.rollback()
+    for line in audit.as_lines():
+        print(line)
+    print("READ ONLY: nothing was changed. Approval and dispatch refuse the violating rows until they are edited.")
+    return 0
 
 
 async def _run_companion_links(*, apply: bool) -> int:

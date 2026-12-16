@@ -322,7 +322,7 @@
                 <div class="flex items-start gap-3 border-b border-gray-200 px-4 pt-3 dark:border-phaze-border">
                     <input type="checkbox" value="{{ p.review_token }}" name="review_tokens"
                            :checked="selected.includes('{{ p.id }}')" @change="$event.target.checked ? selected.push('{{ p.id }}') : selected = selected.filter(id => id !== '{{ p.id }}'); sync()"
-                           {% if p.status != "needs_review" or p.conflicts %}disabled{% endif %}
+                           {% if p.status != "needs_review" or p.conflicts or p.violations %}disabled{% endif %}
                            class="mt-1 rounded border-gray-300 focus:ring-2 focus:ring-blue-500 disabled:opacity-40 dark:border-phaze-border"
                            aria-label="Select {{ p.filename }}" aria-describedby="changes-eligibility-{{ p.id }}">
                     <div class="min-w-0 flex-1 -mx-4 -mt-3">
@@ -334,9 +334,9 @@
                              approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), skip_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                             undo_url="/proposals/" ~ p.id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), edit_url="/proposals/" ~ p.id ~ "/edit" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                              edit_facet="filename", row_state=("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("skipped" if p.status == "rejected" else p.status))))),
-                             updated_at=p.updated_at, confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts,
+                             updated_at=p.updated_at, confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
                              live_bulk_eligibility=true, bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
-                             show_approve=not p.conflicts,
+                             show_approve=not (p.conflicts or p.violations),
                             consequences=("Rename in place on the owning file server." if not p.proposed_path else "Rename and move on the owning file server; execution remains separately gated."),
                             eligibility_reason=("Eligible for selected bulk approval." if p.bulk_eligible else ("Individual approval only: confidence is below " ~ (changes_threshold | default(90)) ~ "% or unavailable." if p.status == "needs_review" else "Disabled: this decision is already resolved.")) %}
                         {% include "pipeline/partials/_diff_row.html" %}

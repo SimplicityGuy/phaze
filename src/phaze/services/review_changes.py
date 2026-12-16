@@ -9,7 +9,8 @@ from sqlalchemy.orm import selectinload
 import structlog
 
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
+from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_queries import Pagination, ProposalStats
 
 
@@ -128,6 +129,19 @@ def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, i
     return warnings
 
 
+def destination_violation_messages(proposal: RenameProposal) -> list[str]:
+    """Each name or folder rule a live proposal breaks, as the sentence its row shows (phaze-vecbf).
+
+    Operator decision "Block at approve" (2026-12-14, epic phaze-9sftf): a stored row that breaks a rule stays, shows why, and
+    cannot be approved, singly or in bulk, until it is edited. A terminal row is a record of what
+    happened and is not judged. Needs ``proposal.file`` loaded.
+    """
+    if ProposalStatus(proposal.status) in TERMINAL_STATUSES:
+        return []
+    violations = validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
+    return [violation.message for violation in violations]
+
+
 def _build_changes_review_row(
     proposal: RenameProposal,
     collision_ids: set[str],
@@ -138,6 +152,7 @@ def _build_changes_review_row(
     raw_status = ProposalStatus(proposal.status)
     review_status = _REVIEW_STATUS_FOR[raw_status]
     conflicts = ["Destination collides with another pending or approved operation; approval is blocked."] if str(proposal.id) in collision_ids else []
+    violations = destination_violation_messages(proposal)
     return {
         "id": proposal.id,
         "file_id": proposal.file_id,
@@ -151,8 +166,13 @@ def _build_changes_review_row(
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
         "other_warnings": _changes_review_warnings(proposal, threshold=threshold, include_confidence=False),
         "conflicts": conflicts,
+        "violations": violations,
         "bulk_eligible": (
-            raw_status == ProposalStatus.PENDING and proposal.confidence is not None and proposal.confidence >= threshold / 100 and not conflicts
+            raw_status == ProposalStatus.PENDING
+            and proposal.confidence is not None
+            and proposal.confidence >= threshold / 100
+            and not conflicts
+            and not violations
         ),
         "updated_at": proposal.updated_at,
         "review_token": f"{proposal.id}|{proposal.updated_at.isoformat()}|{proposal_review_digest(proposal)}",

@@ -546,20 +546,20 @@ async def test_same_fs_move_completes_a_crashed_link_claim_rather_than_no_op_ren
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
     api = _make_api_client_mock()
-    orig = tmp_path / "orig" / "<track-05>.mp3"
+    orig = tmp_path / "orig" / "track-05.mp3"
     orig.parent.mkdir(parents=True, exist_ok=True)
     orig.write_bytes(b"already claimed")
     dest_dir = tmp_path / "moved"
     dest_dir.mkdir(parents=True, exist_ok=True)
     # The residue of a crashed claim: dst is a hard link to the still-present source.
-    execmod.os.link(orig, dest_dir / "<track-05>.mp3")
+    execmod.os.link(orig, dest_dir / "track-05.mp3")
     assert orig.stat().st_nlink == 2
 
-    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "moved", "<track-05>.mp3")])
+    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "moved", "track-05.mp3")])
     result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
-    assert (dest_dir / "<track-05>.mp3").read_bytes() == b"already claimed"
+    assert (dest_dir / "track-05.mp3").read_bytes() == b"already claimed"
     assert not orig.exists(), "the crashed claim must be completed forward, not left dangling"
 
 
