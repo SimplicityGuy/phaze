@@ -19,7 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.168.0",
+    "fastapi>=0.168.3",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -75,8 +75,8 @@ dependencies = [
     # heavy binary wheel that must build for every platform in the essentia/TF matrix)
     # and its channel keeps its own retry state across a shutdown, which is exactly the
     # blocking-at-exit shape phaze-m1drf.2 §2 has to bound for a k8s analyze Job.
-    "opentelemetry-api>=1.46.1",
-    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-api>=1.46.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
     "opentelemetry-sdk>=1.46.1",
 
     "psycopg[binary]>=3.3.10",
@@ -86,18 +86,18 @@ dependencies = [
     # secret resolution. Already installed transitively via pydantic-settings' env_file
     # support; declared explicitly so the direct import is not a transitive accident.
     "python-dotenv>=1.2.4",
-    "python-multipart>=0.0.34",
+    "python-multipart>=0.0.37",
 
     # Phase 70 (MKUE-01): kube_staging parses inline kubeconfig YAML content into a dict for the
     # per-backend kr8s client. Already resolved transitively via the pinned kr8s -- declared
     # explicitly (hygiene) so a future kr8s dropping PyYAML cannot silently break the kubeconfig
     # parse. Floor at the currently-resolved 6.0.4.
     "PyYAML>=6.0.4",
-    "rapidfuzz>=3.14.7",
+    "rapidfuzz>=4.0.1",
     # Direct dep since Phase 36: dropping `saq[redis]` removes the transitive `redis`,
     # but `redis.asyncio` is imported directly across the codebase (cache_redis handle,
     # pipeline counters). Declared explicitly so the import is not a transitive accident.
-    "redis>=8.2.0,<9.0",
+    "redis>=8.2.1,<9.0",
 
     # Phase 36: postgres extra pulls psycopg[pool]>=3.3.4 for the PostgresQueue broker.
     # phaze-mvq8z.10: capped to the 0.26 minor line. phaze.tasks._shared.live_worker hooks SAQ's
@@ -109,10 +109,10 @@ dependencies = [
     # bridge raises ImportError without it; patchright used to pull it in transitively and its removal
     # (phaze-7muoo) left the api image without it, because the dev-group pin never reaches the image.
     "sqlalchemy[asyncio]>=2.1.10",
-    "sse-starlette>=3.8.0",
+    "sse-starlette>=4.0.1",
     "structlog>=26.1.0",
     "tenacity>=9.2.1",
-    "uvicorn>=0.56.0",
+    "uvicorn>=0.58.0",
     "watchdog>=7.1.1",
 ]
 
@@ -416,7 +416,7 @@ constraint-dependencies = [
 
 [dependency-groups]
 browser = [
-    "playwright==1.66.0",
+    "playwright==1.66.1",
 ]
 dev = [
     "bandit>=1.9.4",
@@ -459,7 +459,7 @@ dev = [
     # is incompatible with moto's in-process `mock_aws`, so the SDK must talk real HTTP to a
     # wire-compatible moto server (this is what makes presigned-URL round-trips testable).
     "moto[server]>=5.2.7",
-    "mypy>=2.4.1",
+    "mypy>=2.5.0",
     "pip-audit>=2.10.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
@@ -467,7 +467,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.9.0",
     "respx>=0.23.1",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
     "types-defusedxml>=0.7.0.20260504",
     "vulture>=2.16",
 ]
