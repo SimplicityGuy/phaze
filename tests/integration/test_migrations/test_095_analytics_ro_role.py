@@ -27,6 +27,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from tests.analytics_role import set_analytics_role_password
+
 from .analytics_contract import EXPECTED_COLUMNS
 from .conftest import MIGRATIONS_TEST_DATABASE_URL, _build_alembic_config, _reset_schema, downgrade_to, upgrade_to
 
@@ -144,8 +146,7 @@ async def seeded() -> AsyncGenerator[tuple[AsyncEngine, AsyncEngine, dict[str, u
     owner = create_async_engine(MIGRATIONS_TEST_DATABASE_URL)
     ro = create_async_engine(_ro_url())
     try:
-        async with owner.begin() as conn:
-            await conn.execute(text(f"ALTER ROLE {_ROLE} PASSWORD '{_TEST_ONLY_PASSWORD}'"))
+        await set_analytics_role_password(MIGRATIONS_TEST_DATABASE_URL, _TEST_ONLY_PASSWORD)
         yield owner, ro, await _seed(owner)
     finally:
         await ro.dispose()
