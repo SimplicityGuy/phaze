@@ -1045,11 +1045,16 @@ class TestModeFiveBIsNotRepaired:
 # The litellm minor line every verdict in this module was measured against -- originally 1.97
 # (``phaze-02v1s``), re-measured at 1.98 on 2026-08-23 (``phaze-o6wg7``), re-measured at 1.100 on
 # 2026-09-11 (``phaze-dkqor``, all 48 verdict tests re-run unmodified against real litellm 1.100.1
-# and found identical); see the module docstring's version note. **This is THIS FILE'S OWN
+# and found identical), re-measured at 1.101 on 2026-12-23 (PR #856, the CVE-2026-89032 raise: all 51
+# verdict tests re-run unmodified against real litellm 1.101.3 and found identical; mode 4 re-checked
+# at the frame -- the deepest frame is still litellm's ``exception_mapping_utils.py`` with
+# ``acompletion`` on the stack -- and ``get_optional_params`` still returns the forced
+# ``json_tool_call`` for ANTHROPIC_TOOL_CALL_MODEL and ``output_format`` with no tool for
+# CONFIGURED_DEFAULT_MODEL); see the module docstring's version note. **This is THIS FILE'S OWN
 # provenance, not a copy of pyproject's pin string.** Editing it is the act of claiming a
 # re-measurement, which is why it is a hand-maintained literal and why it is not derived from
 # anything. Never "fix" a failure below by bumping it without re-running the verdicts.
-MEASURED_LITELLM_MINOR = (1, 100)
+MEASURED_LITELLM_MINOR = (1, 101)
 
 # The compromised litellm releases (March 2026 supply-chain attack; CLAUDE.md, and the comment on the
 # pin in pyproject.toml). The floor must stay clear of these forever.

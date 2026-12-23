@@ -52,6 +52,12 @@ dependencies = [
     # deliberate step. Vetted at this raise: pip-audit clean on the moved pins, osv-scanner no
     # issues on the 181-package lock, full suite green (see the bead comment for the run).
     #
+    # Raised 1.100.x -> 1.101.x on 2026-12-23 to clear CVE-2026-89032 (semantic-cache tenant
+    # isolation bypass, fixed in 1.101.0), which failed pip-audit on every branch (Dependabot
+    # security PR #856). Vetted at this raise: 1.101.3 was published 2026-09-29 and is not yanked,
+    # pip-audit clean, osv-scanner no issues on the 184-package lock, the wire-shape verdicts
+    # re-measured unchanged (MEASURED_LITELLM_MINOR), full suite green in the PR's CI.
+    #
     # WHEN YOU RAISE THIS CAP, the raise is not complete until the guard moves with it.
     # tests/review/capabilities/proposal_provider/test_wire_shapes.py measures the LLM->pydantic seam
     # against whatever litellm is pinned here and records that minor in MEASURED_LITELLM_MINOR.
