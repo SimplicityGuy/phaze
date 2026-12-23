@@ -184,7 +184,7 @@ class StageBucketSnapshot:
     available: bool
 
 
-def _stage_bucket_stmt(stage: Stage) -> Select[Any]:
+def _stage_bucket_stmt(stage: Stage) -> Select[*tuple[Any, ...]]:
     status_subq = select(display_status_case(stage).label("status")).where(FileRecord.file_type.in_(MUSIC_VIDEO_TYPES)).subquery()
     return select(status_subq.c.status, func.count()).group_by(status_subq.c.status)
 
@@ -214,6 +214,6 @@ async def _safe_bucket_snapshot(session: AsyncSession, stage: Stage) -> StageBuc
     return StageBucketSnapshot(counts=out, available=True)
 
 
-def _metadata_status_stmt() -> Select[Any]:
+def _metadata_status_stmt() -> Select[*tuple[Any, ...]]:
     """Build the canonical metadata status aggregation used by the workspace metrics."""
     return _stage_bucket_stmt(Stage.METADATA)

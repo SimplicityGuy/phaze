@@ -256,7 +256,8 @@ async def _run_analysis_with_progress(
 
     def _progress(fine_analyzed: int, fine_total: int, coarse_analyzed: int, coarse_total: int) -> None:
         nonlocal last_post, last_count, last_posted
-        count = (fine_analyzed, fine_total, coarse_analyzed, coarse_total, coarse_work_percent, *(coarse_work_steps or (None, None)))
+        work_done, work_total = coarse_work_steps or (None, None)
+        count = (fine_analyzed, fine_total, coarse_analyzed, coarse_total, coarse_work_percent, work_done, work_total)
         last_count = count
         now = time.monotonic()
         if interval_sec > 0.0 and last_post is not None and (now - last_post) < interval_sec:
