@@ -6,7 +6,7 @@ file for every fine, coarse and re-track chunk (``MonoLoader`` cannot seek), so 
 duration-linear. These tests run REAL essentia (never a mock: a mocked loader has no packets to leak) over the
 path ``extract_audio_track`` hands analysis, and assert the whole-process peak stays flat across passes.
 
-Synthetic audio only. Measured without the fix on macOS (essentia 2.1b6.dev1438) and in the deployed Linux image:
+Synthetic audio only. Measured without the fix on macOS (essentia 2.1b6.dev1438, phys_footprint) and in the deployed Linux image:
 about +8 MB per pass for an 8.5 MB art file, against about +0.02 for the same audio without art.
 """
 
@@ -62,23 +62,33 @@ def _make_mp3_with_art(tmp_path: Path, ext: str = "mp3", codec: str = "libmp3lam
     return str(dest)
 
 
-# Run in a FRESH interpreter, and measure CURRENT RSS where /proc has it (Linux), peak RSS elsewhere (macOS has no /proc). ``ru_maxrss`` is a
-# process-lifetime peak and is NOT reliable on Linux: on the CI runner it read a constant ~995 MB on every pass (an inherited or import-time high-water
-# mark far above the working set), hiding +8 MB/pass of real growth that /proc/self/statm showed in the same run. The leaked packets are live memory,
-# so current RSS is the right quantity.
+# Run in a FRESH interpreter, and measure the process's CURRENT footprint, never a lifetime peak. ``ru_maxrss`` is a high-water mark and is NOT
+# reliable: on the Linux CI runner it read a constant ~995 MB on every pass, and on macOS it pinned at ~243 MB (set by import-time/first-pass transients)
+# for the first ~9 passes, hiding +8 MB/pass of real growth. The leaked packets are live memory, so the current figure is the right quantity:
+# Linux reads /proc/self/statm; macOS reads ``ri_phys_footprint`` from ``proc_pid_rusage`` (what Activity Monitor calls "Memory"; measured +8.1 MB/pass
+# on the unstripped file and +0.1 flat on the stripped one). macOS ``ri_resident_size`` is NOT used: it swings by tens of MB as the VM compresses/swaps.
 _CHILD = """
-import json, resource, sys
+import json, os, resource, sys
 import essentia.standard as es
 path, warmup, measured = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 def peak_mb():
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024
+def darwin_footprint_mb():
+    import ctypes, ctypes.util
+    class RU(ctypes.Structure):
+        _fields_ = [("ri_uuid", ctypes.c_ubyte * 16)] + [(n, ctypes.c_uint64) for n in (
+            "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups", "ri_pageins", "ri_wired_size",
+            "ri_resident_size", "ri_phys_footprint", "ri_proc_start_abstime", "ri_proc_exit_abstime")]
+    info = RU()
+    if ctypes.CDLL(ctypes.util.find_library("proc")).proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) != 0:
+        raise OSError("proc_pid_rusage failed")
+    return info.ri_phys_footprint / 1048576
 def current_mb():
-    try:
-        with open("/proc/self/statm") as f:
-            return int(f.read().split()[1]) * resource.getpagesize() / 1048576
-    except OSError:
-        return peak_mb()
+    if sys.platform == "darwin":
+        return darwin_footprint_mb()
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * resource.getpagesize() / 1048576
 series = []
 for i in range(warmup + measured):
     es.MonoLoader(filename=path, sampleRate=16000)()
