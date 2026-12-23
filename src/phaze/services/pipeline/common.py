@@ -107,7 +107,7 @@ _ACTIVE_CLOUD_STATUSES: tuple[str, ...] = (
 )
 
 
-async def _safe_count(session: AsyncSession, stmt: Select[Any], *, node: str) -> int:
+async def _safe_count(session: AsyncSession, stmt: Select[*tuple[Any, ...]], *, node: str) -> int:
     """Run a single-scalar COUNT statement, degrading to 0 on any failure.
 
     Per-source failure isolation mirroring :func:`get_queue_activity`: a bad source

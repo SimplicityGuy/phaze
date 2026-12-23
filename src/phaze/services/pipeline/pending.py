@@ -123,7 +123,7 @@ async def get_metadata_pending_files(session: AsyncSession) -> list[FileRecord]:
     return list(result.scalars().all())
 
 
-def _pending_page_stmt(stage: Stage, *, page: int, page_size: int, sort: SortState | None = None) -> Select[Any]:
+def _pending_page_stmt(stage: Stage, *, page: int, page_size: int, sort: SortState | None = None) -> Select[*tuple[Any, ...]]:
     """Build the bounded pending-set page SELECT for an enrich workspace's pending set.
 
     The SAME membership predicate the unbounded enqueue reader uses
@@ -250,7 +250,7 @@ def _metadata_activity_stmt(cutoff: datetime) -> Select[int, datetime | None]:
     )
 
 
-def _metadata_pending_stmt() -> Select[Any]:
+def _metadata_pending_stmt() -> Select[*tuple[Any, ...]]:
     """Build the canonical metadata bulk-extraction selection."""
     return select(FileRecord).where(
         FileRecord.file_type.in_(MUSIC_VIDEO_TYPES),

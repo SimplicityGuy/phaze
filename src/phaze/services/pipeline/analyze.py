@@ -118,7 +118,7 @@ class AnalyzeFilesPage:
     status: str | None = None
 
 
-def _analyze_files_select() -> Select[Any]:
+def _analyze_files_select() -> Select[*tuple[Any, ...]]:
     """The shared analyze-file SELECT: the 11 display columns + the three degrade-safe LEFT joins.
 
     Extracted so the working-set, completions-window, and paged reads all project the IDENTICAL row
@@ -128,7 +128,7 @@ def _analyze_files_select() -> Select[Any]:
     (duration). No WHERE / ORDER here -- each caller composes its own bounded predicate + order.
     """
     stmt = type_cast(
-        "Select[Any]",
+        "Select[*tuple[Any, ...]]",
         (
             select(
                 FileRecord.id,

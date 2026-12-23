@@ -96,13 +96,13 @@ class Page[T]:
 
 
 def paged_stmt(
-    stmt: Select[Any],
+    stmt: Select[*tuple[Any, ...]],
     *,
     page: int,
     page_size: int,
     order_by: Sequence[Any],
     tiebreaker: Sequence[Any],
-) -> Select[Any]:
+) -> Select[*tuple[Any, ...]]:
     """Apply the contract's ORDER BY + OFFSET + ``page_size + 1`` sentinel LIMIT to ``stmt``.
 
     ``order_by`` is the display order (may be empty, and may tie). ``tiebreaker`` is the REQUIRED
