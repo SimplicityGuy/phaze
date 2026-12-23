@@ -119,7 +119,7 @@ async def get_existing_cue_page(session: AsyncSession, *, page: int = 1, page_si
     companion = aliased(FileRecord)
     stmt = paged_stmt(
         cast(
-            "Select[Any]",
+            "Select[*tuple[Any, ...]]",
             select(
                 FileRecord.id.label("media_id"),
                 FileRecord.original_filename.label("media_filename"),

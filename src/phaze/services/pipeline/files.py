@@ -174,7 +174,7 @@ def _scan_root(path: str, roots: list[str], batch_root: str | None) -> str:
 
 def _files_page_stmt(
     *, page: int, page_size: int, stage: Stage | None, bucket: str | None, sort: SortState | None = None, media_only: bool = False
-) -> Select[Any]:
+) -> Select[*tuple[Any, ...]]:
     """Build the bounded per-page derivation SELECT (extracted so the EXPLAIN test can probe it directly).
 
     A materialized ID-only CTE owns filtering, ordering and the ``page_size + 1`` sentinel LIMIT.
@@ -246,7 +246,7 @@ def _files_page_stmt(
     cols: list[ColumnElement[Any]] = [display_status_case(s) for s in _FILES_PAGE_STAGES]
     # Exactly one additional selectinload for the bounded page, including its sentinel; never N+1.
     return cast(
-        "Select[Any]",
+        "Select[*tuple[Any, ...]]",
         select(FileRecord, *cols, *_stage_history_columns(), Agent.scan_roots, ScanBatch.configured_root)
         .join(members, members.c.id == FileRecord.id)
         .outerjoin(Agent, Agent.id == FileRecord.agent_id)

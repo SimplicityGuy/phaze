@@ -102,7 +102,7 @@ async def get_match_pending_recording_sources(session: AsyncSession) -> list[dic
 # NOT ever point a bulk trigger at a ``*_page`` reader.
 
 
-def _tracklist_sets_page_stmt(*, page: int, page_size: int, sort: SortState | None = None) -> Select[Any]:
+def _tracklist_sets_page_stmt(*, page: int, page_size: int, sort: SortState | None = None) -> Select[*tuple[Any, ...]]:
     """Build the BOUNDED per-set Tracklist page SELECT (phaze-1wvb).
 
     Extracted so the LIMIT is assertable in the EMITTED SQL, not merely inferred from the length of the returned list. Newest-first with the

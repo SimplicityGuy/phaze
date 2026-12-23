@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import time
 from typing import TYPE_CHECKING
 
-from sqlalchemy import distinct, or_, select
+from sqlalchemy import and_, distinct, func, or_, select
 import structlog
 
 from phaze.models.analysis import AnalysisWindow
@@ -79,6 +79,29 @@ async def select_files_needing_projection(session: AsyncSession) -> Sequence[uui
     return (await session.execute(stmt)).scalars().all()
 
 
+async def select_files_with_unprojected_silence(session: AsyncSession) -> Sequence[uuid.UUID]:
+    """Every ``file_id`` holding a coarse window the analysis gated as silent that is not yet stored as silence.
+
+    The targeted alternative to :func:`select_files_needing_projection` for a change that only moves
+    silent windows. A silent window carries ``features.genre.predictions == []`` (the shape the
+    analysis gate writes, :func:`~phaze.services.set_projection_writer.is_silent_features`); it is
+    still to be re-derived while its stored pair is not yet ``energy == 0.0`` with NULL
+    ``mood_scores``. Once re-projected the file drops out of this selection, so a second run is a
+    no-op. The writer, not this predicate, decides what is silent: a selected file whose window
+    turns out not to be silent is simply projected unchanged.
+    """
+    # A NULL ``mood_scores`` is stored as SQL NULL OR as a JSON null depending on how the row was written
+    # (an explicit ``None`` on a JSONB attribute is a JSON null); both mean "no mood scores".
+    no_mood_scores = or_(AnalysisWindow.mood_scores.is_(None), func.jsonb_typeof(AnalysisWindow.mood_scores) == "null")
+    stored_as_silence = and_(AnalysisWindow.energy == 0.0, no_mood_scores)
+    stmt = select(distinct(AnalysisWindow.file_id)).where(
+        AnalysisWindow.tier == "coarse",
+        AnalysisWindow.features["genre"]["predictions"].as_json() == [],
+        ~stored_as_silence,
+    )
+    return (await session.execute(stmt)).scalars().all()
+
+
 async def backfill_one_file(session: AsyncSession, file_id: uuid.UUID) -> bool:
     """Project one file's already-stored windows. Returns ``False`` (a no-op) when it has none.
 
@@ -98,17 +121,20 @@ async def backfill_one_file(session: AsyncSession, file_id: uuid.UUID) -> bool:
     return True
 
 
-async def run_backfill(session: AsyncSession, *, progress_every: int = PROGRESS_LOG_EVERY) -> BackfillReport:
+async def run_backfill(session: AsyncSession, *, progress_every: int = PROGRESS_LOG_EVERY, silent_only: bool = False) -> BackfillReport:
     """Walk every file :func:`select_files_needing_projection` names, one transaction per file.
 
     A single file's failure is caught, logged and counted rather than aborting the run -- at
     corpus scale a batch job that dies on the first malformed row would leave every later file
     unbackfilled for no reason connected to them; ``session.rollback()`` clears the failed file's
     half-applied transaction state before moving on so its failure cannot poison the next file's.
+
+    ``silent_only`` narrows the walk to :func:`select_files_with_unprojected_silence`; each selected
+    file is still projected whole, by the same per-file path as the full walk.
     """
     report = BackfillReport()
     start = time.monotonic()
-    file_ids = await select_files_needing_projection(session)
+    file_ids = await (select_files_with_unprojected_silence(session) if silent_only else select_files_needing_projection(session))
     total = len(file_ids)
     for file_id in file_ids:
         report.files_scanned += 1
@@ -148,4 +174,5 @@ __all__ = [
     "backfill_one_file",
     "run_backfill",
     "select_files_needing_projection",
+    "select_files_with_unprojected_silence",
 ]

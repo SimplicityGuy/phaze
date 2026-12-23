@@ -362,13 +362,13 @@ collect_postgres_evidence() {
 seat_is_redis_live() {
   local index="$1" live
   live="$2"
-  printf '%s\n' "$live" | grep -qxF "$index"
+  grep -qxF "$index" <<<"$live"
 }
 
 seat_is_postgres_live() {
   local name="$1" live
   live="$2"
-  printf '%s\n' "$live" | grep -qxF -e "phaze_${name}_test" -e "phaze_${name}_migrations_test"
+  grep -qxF -e "phaze_${name}_test" -e "phaze_${name}_migrations_test" <<<"$live"
 }
 
 # allocate

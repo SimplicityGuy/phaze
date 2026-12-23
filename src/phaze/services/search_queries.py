@@ -118,7 +118,7 @@ class SearchFacets:
 # and separately documented about which facets it honours and why it ignores the rest.
 
 
-def _file_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[Any]:
+def _file_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[*tuple[Any, ...]]:
     """Build the ``file`` branch of the search union, with the facets files support applied.
 
     Honours every facet: ``artist``/``genre`` against FileMetadata, the date range against
@@ -141,7 +141,7 @@ def _file_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[A
         "simple",
         func.concat_ws(" ", file_display_filename, reviewed_artist, FileMetadata.title, reviewed_genre, reviewed_event),
     )
-    file_q: Select[Any] = (
+    file_q: Select[*tuple[Any, ...]] = (
         select(
             cast(FileRecord.id, String).label("id"),
             literal_column("'file'").label("result_type"),
@@ -198,7 +198,7 @@ def _file_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[A
     return file_q
 
 
-def _tracklist_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[Any]:
+def _tracklist_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[*tuple[Any, ...]]:
     """Build the ``tracklist`` branch of the search union, with the facets tracklists support.
 
     Honours ``artist`` and the date range only. ``genre`` and the BPM range have no tracklist
@@ -213,7 +213,7 @@ def _tracklist_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Sel
         "simple",
         func.concat_ws(" ", Tracklist.artist, Tracklist.event),
     )
-    tracklist_q: Select[Any] = select(
+    tracklist_q: Select[*tuple[Any, ...]] = select(
         cast(Tracklist.id, String).label("id"),
         literal_column("'tracklist'").label("result_type"),
         func.coalesce(Tracklist.event, Tracklist.artist).label("title"),
@@ -235,7 +235,7 @@ def _tracklist_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Sel
     return tracklist_q
 
 
-def _discogs_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[Any]:
+def _discogs_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Select[*tuple[Any, ...]]:
     """Build the ``discogs_release`` branch of the search union (accepted links only, per D-09).
 
     Honours ``artist`` only -- a Discogs link carries no genre, no BPM, and no date comparable to the
@@ -247,7 +247,7 @@ def _discogs_branch(ts_query: ColumnElement[Any], facets: SearchFacets) -> Selec
         "simple",
         func.concat_ws(" ", DiscogsLink.discogs_artist, DiscogsLink.discogs_title),
     )
-    discogs_q: Select[Any] = (
+    discogs_q: Select[*tuple[Any, ...]] = (
         select(
             cast(DiscogsLink.id, String).label("id"),
             literal_column("'discogs_release'").label("result_type"),

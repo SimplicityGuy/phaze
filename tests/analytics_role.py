@@ -26,16 +26,33 @@ PROVISIONING_SQL = Path(__file__).resolve().parents[1] / "deploy" / "postgres-in
 # Two seats provisioning at once must not race check-then-create. An advisory lock cannot serialize them (its key is
 # scoped to the current database), but a lock on the shared catalog pg_authid is cluster-wide. The harness user is a
 # superuser, so it may take it here; no migration does (tests/shared/test_migrations_issue_no_role_ddl.py).
-_LOCK_ROLE_CATALOG = "LOCK TABLE pg_catalog.pg_authid IN SHARE UPDATE EXCLUSIVE MODE"
+LOCK_ROLE_CATALOG = "LOCK TABLE pg_catalog.pg_authid IN SHARE UPDATE EXCLUSIVE MODE"
 
 
-async def ensure_analytics_role(superuser_url: str) -> None:
-    """Create ``analytics_ro`` on the cluster behind ``superuser_url`` if it is absent, read-only by default."""
+async def _run_locked(superuser_url: str, *statements: str) -> None:
+    """Run ``statements`` in one transaction that holds the cluster-wide role-catalog lock."""
     url = make_url(superuser_url)
     engine = create_async_engine(url.set(drivername="postgresql+asyncpg"), poolclass=NullPool)
     try:
         async with engine.begin() as conn:
-            await conn.exec_driver_sql(_LOCK_ROLE_CATALOG)
-            await conn.exec_driver_sql(PROVISIONING_SQL.read_text(encoding="utf-8"))
+            await conn.exec_driver_sql(LOCK_ROLE_CATALOG)
+            for statement in statements:
+                await conn.exec_driver_sql(statement)
     finally:
         await engine.dispose()
+
+
+async def ensure_analytics_role(superuser_url: str) -> None:
+    """Create ``analytics_ro`` on the cluster behind ``superuser_url`` if it is absent, read-only by default."""
+    await _run_locked(superuser_url, PROVISIONING_SQL.read_text(encoding="utf-8"))
+
+
+async def set_analytics_role_password(superuser_url: str, password: str) -> None:
+    """Give ``analytics_ro`` a login password, serialized with every other writer of the role on the cluster.
+
+    ``ALTER ROLE`` rewrites the role's row in the shared ``pg_authid`` catalog, and two seats doing it at once fail with
+    ``tuple concurrently updated``. A migration test that logs in as the role needs a password, so every such test sets it
+    through here and never with a bare ``ALTER ROLE``. ``password`` is a test-only literal, never a secret.
+    """
+    literal = "'" + password.replace("'", "''") + "'"
+    await _run_locked(superuser_url, f"ALTER ROLE {ANALYTICS_ROLE} PASSWORD {literal}")

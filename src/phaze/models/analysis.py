@@ -146,6 +146,19 @@ class AnalysisWindow(TimestampMixin, Base):
     mood_scores: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     @property
+    def is_silent(self) -> bool:
+        """True for a coarse window the analysis measured as silence (no analysable signal).
+
+        Stored as the pair ``energy == 0.0`` with ``mood_scores`` NULL, and that pair identifies silence
+        uniquely: the projection writer gives a window a NULL ``mood_scores`` only when it has no
+        measurement at all (``energy`` NULL too) or when it is measured silence (``energy`` exactly
+        ``SILENT_ENERGY``). A quiet but audible window always carries a mood dict. Read-time, like
+        ``camelot``: it is derived from two sibling columns of the same row, so there is nothing to
+        persist and nothing to backfill beyond the projection itself.
+        """
+        return self.tier == "coarse" and self.mood_scores is None and self.energy == 0.0
+
+    @property
     def camelot(self) -> str | None:
         """Camelot wheel position of this window's key -- "8A", "12B", at most 3 characters.
 

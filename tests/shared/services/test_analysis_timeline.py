@@ -99,6 +99,7 @@ def test_inspection_payload_preserves_every_window_and_explicit_absences() -> No
         # absences, never as a zero energy or an empty-string key -- the client renders an em
         # dash for `None` and would render "0.0" for a manufactured zero.
         "camelot": None,
+        "silent": False,
         "energy": None,
         "mood": None,
         "mood_top": None,

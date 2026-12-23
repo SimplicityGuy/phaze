@@ -395,7 +395,8 @@ def _make_progress_cb(client: Any, file_id: uuid.UUID, interval_sec: float) -> t
 
     def _cb(fine_analyzed: int, fine_total: int, coarse_analyzed: int, coarse_total: int) -> None:
         try:
-            latest[:] = [(fine_analyzed, fine_total, coarse_analyzed, coarse_total, coarse_work_percent, *(coarse_work_steps or (None, None)))]
+            work_done, work_total = coarse_work_steps or (None, None)
+            latest[:] = [(fine_analyzed, fine_total, coarse_analyzed, coarse_total, coarse_work_percent, work_done, work_total)]
             now = time.monotonic()
             # A zero-window tier is trivially done; the tier with work still gates completion.
             is_final = fine_analyzed >= fine_total and coarse_analyzed >= coarse_total

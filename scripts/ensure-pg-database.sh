@@ -23,8 +23,11 @@ container="$1"
 shift
 
 for db in "$@"; do
-  if docker exec "$container" psql -U phaze -d phaze_test -tc \
-    "SELECT 1 FROM pg_database WHERE datname = '${db}'" | grep -q 1; then
+  # Capture first, then match: piping into `grep -q` under pipefail races (SC2337) -- grep exits on
+  # the first match, psql can take SIGPIPE, and the pipeline then reports "absent" for a database
+  # that exists.
+  if exists="$(docker exec "$container" psql -U phaze -d phaze_test -tc \
+    "SELECT 1 FROM pg_database WHERE datname = '${db}'")" && grep -q 1 <<<"$exists"; then
     echo "🐘 ${db} already exists"
     continue
   fi

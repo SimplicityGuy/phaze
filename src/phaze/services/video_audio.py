@@ -73,6 +73,10 @@ logger = structlog.get_logger(__name__)
 # instead need a stereo decode for Essentia, stored as compressed FLAC rather than raw PCM.
 _EXTRACTED_AUDIO_SUFFIX = ".mka"
 _DOWNMIXED_AUDIO_SUFFIX = ".flac"
+# A cover-art strip keeps the SOURCE container where one exists: the mp3 and MP4 muxers carry the gapless trim a Matroska copy loses, so the decoded
+# samples stay identical to the original's (a ``.mka`` copy of an mp3 decodes ~25 ms longer, and of an m4a differs by its priming). ffprobe's
+# ``format_name`` is the authority, never the file's suffix.
+_COVER_STRIP_SUFFIXES = {"mp3": ".mp3", "flac": ".flac", "mov,mp4,m4a,3gp,3g2,mj2": ".m4a"}
 # A spliced MPEG stream (phaze-oap6y) keeps the original container: an .mp3 byte copy.
 _SPLICED_AUDIO_SUFFIX = ".mp3"
 _SPLICE_COPY_CHUNK = 1024 * 1024
@@ -319,30 +323,29 @@ def _is_already_plain_audio(streams: list[dict[str, Any]]) -> bool:
     reverted -- and what D-10 narrows is the implementer's every-file REMUX, not the operator's
     probe-based container acceptance; this module's docstring keeps the two apart): the
     predicate reads what the container actually holds, never the suffix or
-    ``FileRecord.file_type``. Two shapes are deliberately still EXTRACTED:
+    ``FileRecord.file_type``. Three shapes are EXTRACTED:
 
     * **More than one audio stream** -- which track essentia would pick is exactly the opacity
       this module exists to remove; :func:`_select_track` must make that choice explicitly.
-    * **Any non-audio stream that is not cover art** -- a real video track, subtitles, chapters,
+    * **Any non-audio stream** -- a real video track, subtitles, chapters,
       timed data. That is phaze-3ea41's actual feature and it keeps working unchanged.
-
-    An ``attached_pic`` "video" stream (embedded album artwork, ubiquitous in mp3/m4a) is NOT a
-    video track: it is a single still frame in the tag payload, and essentia decoded such files
-    directly for the whole life of the project before phaze-3ea41 -- every completed analysis in
-    the corpus came through that path. Treating artwork as "this is a video container" would
-    put the remux back in front of essentially the entire archive and give the skip nothing to
-    do.
+    * **Embedded cover art.** An ``attached_pic`` "video" stream (embedded album artwork, ubiquitous in mp3/m4a) is a single
+      still frame in the tag payload, not a video track -- but essentia's ``AudioLoader`` leaks every
+      packet of a stream it did not select, and each fine, coarse and re-track chunk re-opens the file,
+      so the artwork stays resident once per decode pass: peak memory grows with chunk count, i.e. with
+      duration (measured on macOS and in the deployed Linux image). An audio-only stream copy pays for
+      that once instead of once per pass.
     """
     audio = _audio_streams(streams)
     if len(audio) != 1:
         return False
-    for stream in streams:
-        if stream.get("codec_type") == "audio":
-            continue
-        if (stream.get("disposition") or {}).get("attached_pic") == 1:
-            continue
-        return False
-    return True
+    # Any non-audio stream -- cover art included (see above) -- means the file is extracted, not skipped.
+    return all(stream.get("codec_type") == "audio" for stream in streams)
+
+
+def _has_cover_art(container: list[dict[str, Any]]) -> bool:
+    """True when any stream is embedded artwork (``attached_pic``)."""
+    return any((stream.get("disposition") or {}).get("attached_pic") == 1 for stream in container)
 
 
 def _select_track(streams: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -865,7 +868,9 @@ async def extract_audio_track(
     # returned path in their own outer ``finally`` on every terminal exit (success or later
     # failure), unconditionally and independent of the pushed-original scratch copy's
     # retry-preserving cleanup (see each lane's own comment on why that copy differs).
-    dest_path = _resolve_dest_path(scratch_dir, downmix=transcode)
+    # Cover art is stripped into the source's own container where the muxer keeps decode parity; a transcode is FLAC regardless.
+    strip_suffix = _COVER_STRIP_SUFFIXES.get(format_name or "") if _has_cover_art(container) and not transcode else None
+    dest_path = _resolve_dest_path(scratch_dir, downmix=transcode, suffix=strip_suffix)
     want_progress = heartbeat_cb is not None
     argv = _build_ffmpeg_argv(
         file_path, selected["index"], dest_path, want_progress=want_progress, downmix=downmix, deep_probe=recovered_probe, transcode=transcode

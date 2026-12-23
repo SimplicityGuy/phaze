@@ -418,7 +418,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # missing or behind services.set_projection_writer.CURRENT_PROJECTION_VERSION. Idempotent and
     # resumable by that same version check: see services/set_projection_backfill.py's module
     # docstring for the full selection contract.
-    backfill_sub.add_parser(
+    set_projection = backfill_sub.add_parser(
         "set-projection",
         help="Backfill energy/camelot/mood_scores + set_profile from stored JSONB, no re-analysis.",
         description=(
@@ -428,6 +428,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "re-analysis, no agent involvement -- and reports counts. Idempotent: a second run is a "
             "no-op; a future projection_version bump re-fills only the rows that change."
         ),
+    )
+    set_projection.add_argument(
+        "--silent-only",
+        dest="silent_only",
+        action="store_true",
+        help="Only files holding a silent coarse window not yet stored as silence, instead of every file behind the current projection_version.",
     )
     stranded = backfill_sub.add_parser(
         "recover-stranded-analyses",
@@ -668,7 +674,7 @@ def _main_backfill(args: argparse.Namespace) -> int:
             )
         )
     if args.backfill_command == "set-projection":
-        return asyncio.run(_run_backfill_set_projection())
+        return asyncio.run(_run_backfill_set_projection(silent_only=args.silent_only))
     if args.backfill_command == "recover-stranded-analyses":
         return asyncio.run(_run_recover_stranded_analyses(enqueue=args.enqueue))
     if args.backfill_command == "reset-cloud-attempts":
@@ -699,7 +705,7 @@ def _main_backfill(args: argparse.Namespace) -> int:
     raise AssertionError(msg)  # pragma: no cover
 
 
-async def _run_backfill_set_projection() -> int:
+async def _run_backfill_set_projection(*, silent_only: bool = False) -> int:
     """Run ``phaze backfill set-projection`` (phaze-x1qr3.3). Returns a process exit code.
 
     Opens ONE session for the whole run (mirrors ``_run_reenqueue_incomplete_analyses``'s
@@ -708,7 +714,7 @@ async def _run_backfill_set_projection() -> int:
     failure can never roll back an earlier file's already-written projection.
     """
     async with async_session() as session:
-        report = await run_backfill(session)
+        report = await run_backfill(session, silent_only=silent_only)
     print(f"{report.files_scanned} file(s) scanned")
     print(f"{report.files_projected} file(s) projected")
     print(f"{report.files_skipped_no_windows} file(s) skipped (no windows)")

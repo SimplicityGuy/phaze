@@ -152,7 +152,11 @@ readonly BACKENDS_SQL="SELECT DISTINCT datname FROM pg_stat_activity
       WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND datname LIKE 'phaze%'"
 
 backends_on() {
-  docker exec "$pg_container" psql -U phaze -d postgres -tAc "$BACKENDS_SQL" 2>/dev/null | grep -qxF "$1"
+  # Capture, then match: `psql | grep -q` under pipefail races (SC2337) -- grep exits on the first
+  # match, psql can take SIGPIPE, and the pipeline then reports "no backends" for a live database.
+  local backends
+  backends="$(docker exec "$pg_container" psql -U phaze -d postgres -tAc "$BACKENDS_SQL" 2>/dev/null)" &&
+    grep -qxF "$1" <<<"$backends"
 }
 
 # Signal 1: the forward-derived protected set (seat -> its two database names), never the reverse.
@@ -167,7 +171,7 @@ protected_database_names() {
 }
 
 is_protected() {
-  printf '%s\n' "$protected" | grep -qxF "$1"
+  grep -qxF "$1" <<<"$protected"
 }
 
 # Signal 3: age, from `pg_stat_file`'s `modification` field on the database's own directory --
@@ -233,7 +237,7 @@ while IFS='|' read -r dbname age_seconds; do
   # databases takes real wall-clock time, and a database mid-provision or freshly re-registered
   # since classification must not be destroyed from a stale snapshot.
   fresh_protected="$(protected_database_names)"
-  if printf '%s\n' "$fresh_protected" | grep -qxF "$dbname"; then
+  if grep -qxF "$dbname" <<<"$fresh_protected"; then
     echo "🟥 left '${dbname}' alone: a seat registered it since classification. Nothing was dropped."
     kept=$((kept + 1))
     continue
