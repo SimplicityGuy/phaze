@@ -58,6 +58,7 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
 from phaze.services.cue_writer import get_recent_cue_writes
+from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, cancel_batch
 from phaze.services.execution_dispatch import (
     claim_approved_proposals,
     count_revoked_skipped_proposals,
@@ -399,6 +400,38 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
     )
 
 
+# phaze-o63kv: where a cancel lands the operator -- the Apply workspace, re-rendered fresh, so it shows no
+# running batch, the released proposals back under Approved, and a live EXECUTE APPROVED button.
+_CANCEL_LOCATION = json.dumps({"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML"})
+
+
+@router.post(
+    "/execution/batches/{batch_id}/cancel",
+    response_class=HTMLResponse,
+    description="Cancel an Execute batch: start no new file, release the lock, return unstarted proposals to Approved.",
+)
+async def cancel_execution_batch(request: Request, batch_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+    """Cancel ``batch_id`` (review R1 F3): no route used to cancel a batch, and a dead one held the lock for 24 hours.
+
+    Semantics are "start no new file": queued jobs are aborted, every proposal no job has started goes
+    back to Approved, and the lock is released so the next Execute dispatches. A file whose move has
+    already begun finishes and is reported as usual; the job's later proposals are refused by the
+    agent's claim check. :mod:`phaze.services.execution_cancel` holds the protocol and its reasons.
+
+    Idempotent: cancelling a finished or already-cancelled batch changes nothing. An htmx request is
+    sent back to the Apply workspace (``HX-Location``); the body is the outcome, for anything else.
+    The confirm dialog that posts here lives on the batch card (``execution/partials/progress.html``).
+    """
+    outcome = await cancel_batch(session=session, redis_client=request.app.state.redis, task_router=request.app.state.task_router, batch_id=batch_id)
+    headers = {"HX-Location": _CANCEL_LOCATION} if wants_fragment(request) else None
+    return templates.TemplateResponse(
+        request=request,
+        name="execution/partials/batch_cancelled.html",
+        context={"request": request, "outcome": outcome},
+        headers=headers,
+    )
+
+
 def _coerce_int(value: object, default: int = 0) -> int:
     """Best-effort int() coercion for object-typed values (dispatch_summary / Redis hash)."""
     if value is None:
@@ -684,8 +717,10 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
 
             # Terminal status: close on either complete OR complete_with_errors
             # (CONTEXT specifics line 264 widens the existing single-status check).
-            if status in {"complete", "complete_with_errors"}:
-                if failed == 0:
+            if status in TERMINAL_BATCH_STATUSES:
+                if status == "cancelled":
+                    msg = f'Batch cancelled. {completed} completed and {failed} failed before it stopped. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
+                elif failed == 0:
                     msg = f'Execution complete. All {total} files renamed successfully. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
                 else:
                     msg = f'Execution complete. {completed} succeeded, {failed} failed. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'

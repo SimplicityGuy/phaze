@@ -207,6 +207,7 @@ Only **terminal** scans (`completed` / `failed`) are deletable; the delete runs 
 | Method | Path                              | Description                          |
 |--------|-----------------------------------|--------------------------------------|
 | POST   | `/execution/start`                | Run approved guarded filesystem moves |
+| POST   | `/execution/batches/{batch_id}/cancel` | Cancel a running batch: no new file is started, a file already being moved finishes and is recorded, every proposal no job has started goes back to `approved`, and the next `/execution/start` can dispatch. Same-origin only; behind a confirm dialog on the batch card. Safe to repeat |
 | GET    | `/execution/progress/{batch_id}`  | SSE stream with real-time progress   |
 | GET    | `/execution/agents-table`         | Per-agent execution table re-sorted by a header-chosen column (`?batch_id=&sort=&order=`, HTMX partial) |
 | GET    | `/audit/`                         | Audit log (HTML, filterable)         |
@@ -374,7 +375,7 @@ The server stores only `sha256(token)` (in `agents.token_hash`) and verifies eac
 | PUT    | `/api/internal/agent/analysis/{file_id}`              | Idempotent analysis/window upsert; also derives and stores the migration-`063` set projection |
 | POST   | `/api/internal/agent/analysis/{file_id}/progress`     | Counter-only mid-flight progress upsert (fine-window counts; no completion side effects) |
 | POST   | `/api/internal/agent/analysis/{file_id}/failed`       | Record terminal analysis failure in `analysis.failed_at` (derived stage status)                |
-| POST   | `/api/internal/agent/proposals/{proposal_id}/claim`   | Pre-move check the execute job makes before touching each file: 204 only while the proposal is `executing` for the job's batch with the job's `proposed_filename`/`proposed_path`; 409 with the reason otherwise (the agent records it and moves on to the next proposal); 403 for another agent's proposal. A read: it changes nothing. An agent that gets 404 here (a controller older than the route) fails the job with nothing moved |
+| POST   | `/api/internal/agent/proposals/{proposal_id}/claim`   | Pre-move check the execute job makes before touching each file: 204 only while the proposal is `executing` for the job's batch with the job's `proposed_filename`/`proposed_path`; 409 with the reason otherwise (the agent records it and moves on to the next proposal); 403 for another agent's proposal. A 204 stamps `proposals.exec_started_at` (once; a retry from the same batch gets 204 again), which is what tells a batch cancel this file's move has begun. An agent that gets 404 here (a controller older than the route) fails the job with nothing moved |
 | PATCH  | `/api/internal/agent/proposals/{proposal_id}/state`   | Proposal-status transition and optional `FileRecord.current_path` update in one transaction; no stored file-state cascade            |
 | POST   | `/api/internal/agent/execution-log`                   | Create an execution-log (audit-trail) row; agent supplies the row `id`      |
 | PATCH  | `/api/internal/agent/execution-log/{execution_log_id}`| Update an existing execution-log row                                        |

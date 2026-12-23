@@ -400,6 +400,7 @@ def test_baseline_is_the_only_migration() -> None:
         "102_cloud_job_reanalysis_mark.py",
         "103_proposals_exec_batch_id.py",
         "104_cue_write_log.py",
+        "105_proposals_exec_started_at.py",
     ], f"unexpected chain files resurrected: {chain_files}"
 
 
@@ -431,7 +432,7 @@ async def test_alembic_version_is_head(migrated_engine: AsyncEngine) -> None:
     """A bare ``upgrade head`` lands at the current head (103: the proposals exec_batch_id claim column)."""
     async with migrated_engine.connect() as conn:
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert version == "104"
+    assert version == "105"
 
 
 @pytest.mark.asyncio
@@ -865,7 +866,7 @@ async def test_upgrade_downgrade_roundtrip() -> None:
         await asyncio.to_thread(upgrade_to, cfg, "head")
         async with engine.connect() as conn:
             version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert version == "104"
+        assert version == "105"
     finally:
         if engine is not None:
             await engine.dispose()

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime  # noqa: TC003  (SQLAlchemy resolves Mapped[] annotations at runtime)
 import enum
 from typing import TYPE_CHECKING
 import uuid
 
-from sqlalchemy import Float, ForeignKey, Index, String, Text, text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -50,6 +51,9 @@ TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
     # never reached the broker (``execution_dispatch.release_unsent_proposals``) is deliberately NOT
     # an edge here: as an edge it would be reachable from an operator route, which could pull a row
     # out from under a LIVE job and let it be dispatched twice (the junk-review rule, enums/junk_review.py).
+    # phaze-o63kv's two withdrawals are not edges either, for the same reason: cancelling a batch
+    # releases only rows no job has started (``exec_started_at IS NULL``, and the agent's claim check
+    # then refuses them), and the stranded-batch reconciler only rows whose jobs are no longer live.
     ProposalStatus.EXECUTING: frozenset({ProposalStatus.EXECUTED, ProposalStatus.FAILED}),
     ProposalStatus.EXECUTED: frozenset(),
     ProposalStatus.FAILED: frozenset(),
@@ -99,6 +103,11 @@ class RenameProposal(TimestampMixin, Base):
     # releases a row whose job never reached the broker, and KEPT on the terminal row as the record of
     # which batch moved it. NULL on every row no dispatch has claimed.
     exec_batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # phaze-o63kv (migration 105): when the agent's claim check (POST .../claim) let this row's move
+    # begin. Stamped once, by the job that owns ``exec_batch_id``; cleared whenever the claim is
+    # withdrawn. Cancelling a batch releases only rows where it is NULL: a row whose move has begun
+    # stays EXECUTING until the agent reports it, so the next Execute cannot claim it a second time.
+    exec_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     file: Mapped[FileRecord] = relationship(lazy="raise")
 

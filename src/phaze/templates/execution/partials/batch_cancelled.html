@@ -1,0 +1,12 @@
+{# The outcome of POST /execution/batches/{batch_id}/cancel. An htmx caller is sent back to the Apply
+   workspace by the route's HX-Location header and never shows this; a plain request reads it.
+
+   Context: outcome (phaze.services.execution_cancel.CancelOutcome). #}
+<section role="status" data-batch-cancelled class="rounded-xl border border-gray-200 p-4 dark:border-phaze-border">
+    <h2 class="text-sm font-semibold">Batch cancelled</h2>
+    <p class="mt-2 text-sm text-muted">
+        {{ outcome.released | thousands }} proposal{{ '' if outcome.released == 1 else 's' }} returned to Approved.
+        {% if outcome.still_moving %}{{ outcome.still_moving | thousands }} file{{ '' if outcome.still_moving == 1 else 's' }} already moving will finish and be reported.{% endif %}
+        {% if outcome.released_lock %}A new batch can be started now.{% endif %}
+    </p>
+</section>

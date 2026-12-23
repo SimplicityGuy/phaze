@@ -117,6 +117,7 @@
     "POST /duplicates/{group_hash}/resolve",
     "POST /duplicates/{group_hash}/review",
     "POST /duplicates/{group_hash}/undo",
+    "POST /execution/batches/{batch_id}/cancel",
     "POST /execution/start",
     "POST /files/{file_id}/companions/{companion_id}/refresh",
     "POST /files/{file_id}/remote-lookup/decision",

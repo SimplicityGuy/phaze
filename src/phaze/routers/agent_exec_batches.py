@@ -93,9 +93,13 @@ DISPATCH_CLAIM_TTL_SECONDS = 86400
 # ``subjobs_completed >= subjobs_expected``; overshoot is still terminal. phaze-fa2p releases the
 # sentinel only when it still names this batch. Both Lua entry points share this function so their
 # promotion predicate cannot drift.
+# phaze-o63kv: a CANCELLED batch is terminal already. Its running sub-job still reports (the file in
+# flight finishes, later ones are refused), and those counters still apply, but promotion must not
+# overwrite ``cancelled`` with ``complete``, and cancel has already released the sentinel.
 _PROMOTE_LUA_FN = """
 local function phaze_promote(key, active_key, batch_id)
   if redis.call('EXISTS', key) == 0 then return 0 end
+  if redis.call('HGET', key, 'status') == 'cancelled' then return 0 end
   local sc = tonumber(redis.call('HGET', key, 'subjobs_completed') or '0')
   local se = tonumber(redis.call('HGET', key, 'subjobs_expected') or '0')
   if sc < se then return 0 end
@@ -154,7 +158,7 @@ if redis.call('EXISTS', held_key) == 0 then
   return 2
 end
 local st = redis.call('HGET', held_key, 'status')
-if st == 'complete' or st == 'complete_with_errors' then
+if st == 'complete' or st == 'complete_with_errors' or st == 'cancelled' then
   redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
   return 2
 end
@@ -200,6 +204,42 @@ def _get_release_dispatch_script(redis_client: redis_async.Redis) -> "AsyncScrip
     if _release_dispatch_script is None:
         _release_dispatch_script = redis_client.register_script(_RELEASE_DISPATCH_LUA)
     return _release_dispatch_script
+
+
+# The ``status`` a cancelled batch's hash carries (phaze-o63kv). Terminal, like ``complete``.
+CANCELLED_STATUS = "cancelled"
+
+# phaze-o63kv: cancelling a batch, Redis half, in one atomic span. Marks the batch hash terminal
+# (only if it still exists, so a reaped hash is never resurrected without a TTL -- the phaze-pyv3
+# rule -- and only if it is not already terminal), and CAS-releases the sentinel exactly like
+# ``_RELEASE_DISPATCH_LUA``: never a newer dispatch's claim. Returns ``{marked, released}``, each 0/1.
+#
+# KEYS[1] = exec:{batch_id}; KEYS[2] = the sentinel. ARGV[1] = batch_id; ARGV[2] = cancelled_at (ISO).
+_CANCEL_BATCH_LUA = """
+local marked = 0
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  local st = redis.call('HGET', KEYS[1], 'status')
+  if st ~= 'complete' and st ~= 'complete_with_errors' and st ~= 'cancelled' then
+    redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelled_at', ARGV[2])
+    marked = 1
+  end
+end
+local released = 0
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+  released = 1
+end
+return {marked, released}
+"""
+_cancel_batch_script: "AsyncScript | None" = None
+
+
+def _get_cancel_batch_script(redis_client: redis_async.Redis) -> "AsyncScript":
+    """Return the cached mark-cancelled + CAS-release script, registering it on first call (phaze-o63kv)."""
+    global _cancel_batch_script
+    if _cancel_batch_script is None:
+        _cancel_batch_script = redis_client.register_script(_CANCEL_BATCH_LUA)
+    return _cancel_batch_script
 
 
 # phaze-gtau/phaze-a6t8: increments, request-idempotency marker, promotion, and sentinel release
