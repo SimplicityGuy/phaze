@@ -33,7 +33,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.routers.admin_agents import build_agents_pane_context
 from phaze.routers.admin_runtime_config import build_runtime_config_pane_context
-from phaze.routers.execution import build_audit_log_context
+from phaze.routers.execution import build_audit_log_context, load_active_batch_context
 from phaze.routers.pipeline import FILES_SORT, build_dashboard_context
 from phaze.routers.pipeline_scans import RECENT_SCANS_SORT, build_recent_scans
 from phaze.routers.proposal_sort import PROPOSE_SORT
@@ -481,7 +481,7 @@ async def _cue_stage_context(session: AsyncSession) -> dict[str, Any]:
     return {"cue_cards": await get_cue_review_cards(session)}
 
 
-async def _apply_stage_context(session: AsyncSession) -> dict[str, Any]:
+async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
     """Build the Apply (Execute) stage's context: aggregate proposal counts plus the full
     execution preflight manifest.
 
@@ -506,7 +506,11 @@ async def _apply_stage_context(session: AsyncSession) -> dict[str, Any]:
         dedupe_pending=await count_duplicate_groups(session),
         cue_pending=await count_cue_review_candidates(session),
     )
-    return {"stats": stats, "preflight": preflight}
+    # phaze-4hhli (review R1 F2): a batch already in flight is shown on load, not only after a click.
+    # Its claimed rows are EXECUTING, so the preflight above reads "nothing approved" while it runs.
+    redis_client = getattr(request.app.state, "redis", None)
+    active_batch = await load_active_batch_context(redis_client, session) if redis_client is not None else None
+    return {"stats": stats, "preflight": preflight, "active_batch": active_batch}
 
 
 async def _audit_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
@@ -582,7 +586,7 @@ _STAGE_CONTEXT_BUILDERS: dict[str, Callable[[Request, AsyncSession, str], Awaita
     "dedupe": lambda _request, session, _stage: _dedupe_stage_context(session),
     "junk": lambda request, session, _stage: _junk_stage_context(request, session),
     "cue": lambda _request, session, _stage: _cue_stage_context(session),
-    "apply": lambda _request, session, _stage: _apply_stage_context(session),
+    "apply": lambda request, session, _stage: _apply_stage_context(request, session),
     "audit": lambda request, session, _stage: _audit_stage_context(request, session),
     "agents": _agents_stage_context,
     # phaze-mvq8z.6: shares build_runtime_config_pane_context with GET /admin/runtime-config/_table

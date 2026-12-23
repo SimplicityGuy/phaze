@@ -1,0 +1,33 @@
+{# phaze-4hhli (review R1 F2): the card for a batch that is ALREADY running -- shown on Apply page
+   load and as the answer to a refused POST /execution/start.
+
+   Context: everything progress.html takes (with reattached=True), plus
+     - refused (bool): True when this is the answer to a start that dispatched nothing
+     - batch_proposals (list[BatchProposalRow]): proposals the batch has claimed, capped
+     - batch_proposals_total (int): how many it has claimed in all
+#}
+{% if refused %}
+<div role="alert" data-batch-refused class="bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900 rounded-lg p-4 mb-4">
+    <div class="flex items-center gap-2">
+        <span class="text-orange-600 dark:text-orange-400">&#9888;</span>
+        <h3 class="text-sm font-semibold text-orange-800 dark:text-orange-300">A batch is already running; nothing new was dispatched</h3>
+    </div>
+    <p class="text-sm text-orange-700 dark:text-orange-400 mt-1">
+        Proposals approved since it started stay approved and can be executed once it finishes.
+    </p>
+</div>
+{% endif %}
+{% include "execution/partials/progress.html" %}
+{% if batch_proposals %}
+<section data-batch-proposals class="mt-4" aria-label="Proposals in the running batch">
+    <p class="font-jura text-[11px] uppercase tracking-[0.2em] text-muted mb-2">In this batch &mdash; {{ batch_proposals_total | thousands }} proposal{{ '' if batch_proposals_total == 1 else 's' }}</p>
+    <ul class="space-y-1 text-xs">
+        {% for row in batch_proposals %}
+        <li class="break-all"><span class="font-mono text-gray-800 dark:text-gray-200">{{ row.original_filename }}</span> <span class="text-muted">&rarr;</span> <span class="font-mono text-gray-800 dark:text-gray-200">{{ row.proposed_filename }}</span></li>
+        {% endfor %}
+    </ul>
+    {% if batch_proposals_total > batch_proposals | length %}
+    <p class="mt-2 text-xs text-muted">and {{ (batch_proposals_total - batch_proposals | length) | thousands }} more</p>
+    {% endif %}
+</section>
+{% endif %}

@@ -39,7 +39,7 @@ import uuid  # used at runtime: uuid.uuid4() mints the batch id, and FastAPI res
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import select
 from sse_starlette.sse import EventSourceResponse
 import structlog
@@ -60,6 +60,7 @@ from phaze.services.collision import detect_collisions
 from phaze.services.execution_dispatch import (
     claim_approved_proposals,
     count_revoked_skipped_proposals,
+    list_batch_proposals,
     release_unsent_proposals,
 )
 from phaze.services.execution_dispatch_protocol import (
@@ -373,7 +374,7 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         release_unsent=_release,
     )
     if outcome.kind is DispatchOutcomeKind.REFUSED:
-        reattached = await _reattach_active_progress(request, redis_client)
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
         return reattached if reattached is not None else _render_dispatch_refused(request)
     if outcome.kind is DispatchOutcomeKind.EMPTY:
         # phaze-jm3z5: a repeat click while a batch runs used to re-select that batch's still-APPROVED
@@ -381,7 +382,7 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         # rows are now EXECUTING, so the repeat claims nothing and lands here instead -- and the empty
         # card would evict the running batch's only sse-connect mount, the exact incident phaze-2tsw9
         # fixed. Re-attach first; the empty card is right only when no batch is running.
-        reattached = await _reattach_active_progress(request, redis_client)
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
         if reattached is not None:
             return reattached
 
@@ -454,7 +455,70 @@ async def _hgetall_or_empty(redis_client: Redis, key: str) -> dict[str, str]:
     return data
 
 
-async def _reattach_active_progress(request: Request, redis_client: Redis) -> HTMLResponse | None:
+async def load_active_batch_context(redis_client: Redis, session: AsyncSession | None = None) -> dict[str, object] | None:
+    """The template context for the CURRENTLY RUNNING batch's card, or ``None`` if there isn't one.
+
+    Shared by every surface that shows an in-flight batch: a refused ``POST /execution/start``
+    (:func:`_reattach_active_progress`) and the Apply workspace on page load (phaze-4hhli), so the
+    two cannot disagree about whether a batch is running. Never raises on a Redis fault or a
+    reaped hash: both read as "no batch".
+
+    With a ``session`` the context also names the proposals the batch has claimed
+    (``batch_proposals``, capped, with ``batch_proposals_total``).
+    """
+    try:
+        # The shared client is wired with decode_responses=True (main.lifespan, Phase 26 D-27), so this
+        # really is str | None; redis-py's own stub types GET as the undecoded union.
+        active_batch_id: str | None = await redis_client.get(ACTIVE_DISPATCH_KEY)  # type: ignore[assignment]
+    except RedisError:
+        logger.warning("execution: could not read %s -- rendering as no active batch", ACTIVE_DISPATCH_KEY)
+        return None
+    if not active_batch_id:
+        return None
+    data = await _hgetall_or_empty(redis_client, f"{BATCH_KEY_PREFIX}{active_batch_id}")
+    if not data:
+        return None
+
+    try:
+        dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
+    except json.JSONDecodeError:
+        dispatch_summary = []
+
+    sort_state = EXEC_AGENTS_SORT.resolve(
+        sort=data.get("agents_sort"),
+        order=data.get("agents_order"),
+        view_state={"batch_id": str(active_batch_id)},
+    )
+    context: dict[str, object] = {
+        "batch_id": str(active_batch_id),
+        # skipped_revoked is a first-render-only figure (never persisted to the hash) --
+        # omitted here, same as every SSE re-render already does.
+        "total": int(data.get("total", 0)),
+        "completed": int(data.get("completed", 0)),
+        "failed": int(data.get("failed", 0)),
+        "subjobs_expected": int(data.get("subjobs_expected", 0)),
+        "agents": _sort_agents_view(_agents_view_from_hash(data, dispatch_summary), sort_state),
+        "sort": sort_state,
+        "status": data.get("status", "running"),
+        # The card is describing a batch that already exists: its heading must not claim a dispatch
+        # happened now, and must not be overwritten by the SSE ``dispatch_summary`` event.
+        "reattached": True,
+        "batch_proposals": [],
+        "batch_proposals_total": 0,
+    }
+    if session is not None:
+        try:
+            rows, total = await list_batch_proposals(session, uuid.UUID(str(active_batch_id)))
+        except ValueError:
+            rows, total = [], 0
+        context["batch_proposals"] = rows
+        context["batch_proposals_total"] = total
+    return context
+
+
+async def _reattach_active_progress(
+    request: Request, redis_client: Redis, *, session: AsyncSession | None = None, refused: bool = False
+) -> HTMLResponse | None:
     """Re-render ``progress.html`` for the CURRENTLY RUNNING batch, or ``None`` if there isn't one.
 
     phaze-2tsw9: a refused dispatch (the ``exec:active`` sentinel already held) used to render the
@@ -471,49 +535,19 @@ async def _reattach_active_progress(request: Request, redis_client: Redis) -> HT
     already build from the ``exec:{batch_id}`` hash. Returns ``None`` (never raises) when there is no
     active batch, or the batch's hash has already reaped out from under a very tight race -- either
     way the caller falls back to the static refusal card, which is still correct in that case.
+
+    phaze-4hhli (review R1 F2): a start that is REFUSED (``refused=True``) put "Dispatched N
+    proposals" over the old batch's card, which read as though the click had dispatched something. It
+    now says plainly that nothing new was dispatched, above the card, and the card's own heading
+    names the batch instead of claiming a dispatch. ``session`` adds the claimed proposals' names.
     """
-    # The shared client is wired with decode_responses=True (main.lifespan, Phase 26 D-27), so this
-    # really is str | None; redis-py's own stub types GET as the undecoded union.
-    active_batch_id: str | None = await redis_client.get(ACTIVE_DISPATCH_KEY)  # type: ignore[assignment]
-    if not active_batch_id:
+    context = await load_active_batch_context(redis_client, session)
+    if context is None:
         return None
-    batch_key = f"{BATCH_KEY_PREFIX}{active_batch_id}"
-    data = await _hgetall_or_empty(redis_client, batch_key)
-    if not data:
-        return None
-
-    total = int(data.get("total", 0))
-    completed = int(data.get("completed", 0))
-    failed = int(data.get("failed", 0))
-    status = data.get("status", "running")
-    try:
-        dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
-    except json.JSONDecodeError:
-        dispatch_summary = []
-
-    agents_view = _agents_view_from_hash(data, dispatch_summary)
-    sort_state = EXEC_AGENTS_SORT.resolve(
-        sort=data.get("agents_sort"),
-        order=data.get("agents_order"),
-        view_state={"batch_id": str(active_batch_id)},
-    )
-
     return templates.TemplateResponse(
         request=request,
-        name="execution/partials/progress.html",
-        context={
-            "request": request,
-            "batch_id": str(active_batch_id),
-            # skipped_revoked is a first-render-only figure (never persisted to the hash) --
-            # omitted here, same as every SSE re-render already does.
-            "total": total,
-            "completed": completed,
-            "failed": failed,
-            "subjobs_expected": int(data.get("subjobs_expected", 0)),
-            "agents": _sort_agents_view(agents_view, sort_state),
-            "sort": sort_state,
-            "status": status,
-        },
+        name="execution/partials/active_batch.html",
+        context={"request": request, "refused": refused, **context},
     )
 
 
