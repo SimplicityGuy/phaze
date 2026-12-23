@@ -46,7 +46,7 @@ want_iterations=1
 
 env_dump="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container")"
 for required in POSTGRES_DB=phaze_test POSTGRES_USER=phaze POSTGRES_PASSWORD=phaze; do
-  if ! printf '%s\n' "$env_dump" | grep -qx "$required"; then
+  if ! grep -qx "$required" <<<"$env_dump"; then
     echo "❌ ${container} is not the ephemeral test harness (missing ${required}); refusing to re-hash any password there." >&2
     exit 1
   fi

@@ -62,7 +62,7 @@ repos:
         exclude: ^(\.planning/|graphify-out/|tests/vendor/|tests/analyze/fixtures/real_analyze_file_result\.json$)
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4  # frozen: v0.17.7
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # frozen: v0.17.8
     hooks:
       - id: ruff
         args: [--fix]
@@ -79,7 +79,7 @@ repos:
   # tool and MUST name the same version; the two drifting apart is phaze-b67d, which reddened every
   # PR for ten hours. Bump both together or not at all.
   - repo: https://github.com/hadolint/hadolint
-    rev: 362774a60f0f9bec4aabb7c6c367a7c40630ee00  # frozen: v2.16.1
+    rev: 705243a7125060530cad1a88f8b04c39934a8345  # frozen: v2.17.0
     hooks:
       - id: hadolint
 
@@ -100,7 +100,7 @@ repos:
         args: [--strict]
 
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: a6564f5d57444e123433a5c9af733e3975c77229  # frozen: v0.11.0.1-1
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda  # frozen: v0.12.0.1-1
     hooks:
       - id: shellcheck
         args: [--shell=bash, --severity=warning]
