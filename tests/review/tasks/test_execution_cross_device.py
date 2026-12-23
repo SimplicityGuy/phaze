@@ -52,7 +52,8 @@ import uuid
 
 import pytest
 
-from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
+from phaze.tasks.execution import execute_approved_batch
 from phaze.tasks.execution_filesystem import (
     COMMIT_MARKER_SUFFIX,
     COPY_TMP_SUFFIX,
@@ -63,6 +64,7 @@ from phaze.tasks.execution_filesystem import (
     MoveStep,
 )
 from tests._child_process_budget import CHILD_PROCESS_HANG_GUARD_SEC
+from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings, _record_file_ops
 
 
 if TYPE_CHECKING:
@@ -315,3 +317,37 @@ async def test_cross_device_name_longer_than_the_devices_name_max_is_refused_bef
     assert src.read_bytes() == payload
     assert sorted(p.name for p in other_device.iterdir()) == before
     assert not (other_device / "sorted").exists()
+
+
+async def test_cross_device_move_reads_the_source_twice_and_verifies_the_destination_after_publish(
+    tmp_path: Path, other_device: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """phaze-3me4j: the whole task across a real device boundary, counted at ``os.open`` / ``os.link``.
+
+    The source is read for the write-ahead intent hash and then by the copy -- not a third time to
+    re-hash it (review R1 F4 counted that read). The published destination is read back AFTER the
+    no-clobber link publishes it, against the intent hash, before the source is unlinked.
+    """
+    payload = os.urandom(3 * 1024 * 1024 + 11)
+    root, src = _source(tmp_path, "set-01.mkv", payload)
+    (root / "other").symlink_to(other_device, target_is_directory=True)
+    _patch_settings(monkeypatch, [str(root), str(other_device)])
+    item = ExecuteBatchProposalItem(
+        proposal_id=uuid.uuid4(),
+        file_id=uuid.uuid4(),
+        source_path=str(src),
+        proposed_path="other/sorted",
+        proposed_filename="Artist - Set.mkv",
+        sha256_hash=hashlib.sha256(payload).hexdigest(),
+    )
+    events = _record_file_ops(monkeypatch, {"set-01.mkv": "source", "Artist - Set.mkv": "destination"})
+    batch = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-x", proposals=[item])
+
+    result = await execute_approved_batch({"api_client": _make_api_client_mock(), "job": _make_job_mock()}, **batch.model_dump(mode="json"))
+
+    dest = other_device / "sorted" / "Artist - Set.mkv"
+    assert result["error_count"] == 0
+    assert events == [("read", "source"), ("read", "source"), ("link", "destination"), ("read", "destination")]
+    assert not src.exists()
+    assert dest.read_bytes() == payload
+    assert _leftovers(dest.parent) == []

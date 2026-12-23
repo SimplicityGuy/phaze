@@ -30,6 +30,7 @@ import uuid
 import structlog
 
 from phaze.config import AgentSettings, get_settings
+from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
@@ -41,7 +42,7 @@ from phaze.tasks import execution_filesystem as _filesystem
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from phaze.services.agent_client import PhazeAgentClient
@@ -63,6 +64,10 @@ _COMMIT_MARKER_SUFFIX = _filesystem.COMMIT_MARKER_SUFFIX
 _MOVED_FLAG_PREFIX = "moved:"
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
 _CLAIM_REFUSED_PREFIX = "claim_refused:"
+
+# How many SAQ heartbeat touches fit in one heartbeat deadline (phaze-3me4j). 3 tolerates a dropped
+# touch, the same cadence ``process_file`` keeps (``tasks/functions._HEARTBEAT_TOUCHES_PER_DEADLINE``).
+_HEARTBEAT_TOUCHES_PER_DEADLINE = 3
 
 # The progress event's ``failed_at_step`` for a proposal the controller refused before any file
 # operation. Not a ``FailedAtStep``: those name steps of a move, and this proposal never began one.
@@ -482,6 +487,7 @@ async def _compute_proposed(
     intent_key = f"{_MOVE_INTENT_PREFIX}{item.proposal_id}"
     intent_hash = job_meta.get(intent_key)
     had_intent = intent_hash is not None
+    hashed_now = False
     moved = job_meta.get(_moved_flag_key(item.proposal_id)) is not None
     if job is not None and intent_hash is None and not moved:
         # Write ahead of the destructive operation: a restart between rename and
@@ -494,19 +500,24 @@ async def _compute_proposed(
         legacy_marker = not source.exists() and _commit_marker_present(destination, item.proposal_id)
         if not legacy_marker:
             step.current = "verify"
-            intent_hash = await asyncio.to_thread(_hash_move_source, source)
+            intent_hash = await _filesystem.offload_io(_hash_move_source, source)
             if item.sha256_hash is not None and intent_hash != item.sha256_hash:
                 raise ValueError("sha256 mismatch for move source")
+            hashed_now = True
             job_meta[intent_key] = intent_hash
             try:
                 await job.update(meta=job_meta)
             except Exception as exc:
                 raise ExecOutcomePersistenceError("move intent metadata was not acknowledged") from exc
     checked_item = item.model_copy(update={"sha256_hash": intent_hash}) if intent_hash is not None else item
+    # phaze-3me4j (review R1 F4): the source was read in full just above, so the engine must not
+    # read it again to learn the same hash. Only this attempt's own hash counts: a replay's stored
+    # intent hash may be hours old, and the engine re-verifies the source against it.
     request = _filesystem.FilesystemMoveRequest(
         item=checked_item,
         scan_roots=scan_roots,
         replay_corroborated=moved or had_intent,
+        source_verified=hashed_now,
     )
     step.current = "copy"
     result = await _filesystem_engine().move(request, step)
@@ -528,6 +539,7 @@ def _hash_move_source(source: Path) -> str:
             raise ValueError("move source is not a regular file")
         for chunk in iter(lambda: handle.read(_COPY_CHUNK_BYTES), b""):
             digest.update(chunk)
+            _filesystem.report_io_progress(len(chunk))
     return digest.hexdigest()
 
 
@@ -610,6 +622,30 @@ async def _execute_one(
         return False
 
 
+def _touch_interval_sec(job: Any) -> float:
+    """Seconds between heartbeat touches: a third of the job's own SAQ heartbeat deadline.
+
+    A job enqueued before execute jobs carried a heartbeat has none (0); it still gets touched at
+    the current policy's cadence, which costs nothing.
+    """
+    deadline = getattr(job, "heartbeat", 0)
+    if isinstance(deadline, bool) or not isinstance(deadline, int | float) or deadline <= 0:
+        deadline = EXECUTE_JOB_HEARTBEAT_SEC
+    return deadline / _HEARTBEAT_TOUCHES_PER_DEADLINE
+
+
+def _job_toucher(job: Any) -> Callable[[], Awaitable[None]]:
+    """Best-effort SAQ touch: ``Queue.update`` stamps ``touched``, which is what ``Job.stuck`` reads under ``timeout=0``."""
+
+    async def touch() -> None:
+        try:
+            await job.update()
+        except Exception:  # best-effort liveness; a broker hiccup must not fail a job that is working
+            logger.debug("execute_approved_batch: SAQ heartbeat touch dropped (best-effort)")
+
+    return touch
+
+
 def _load_or_seed_uuids(
     job: Any,
     proposals: list[ExecuteBatchProposalItem],
@@ -669,20 +705,28 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
     processed = 0
     errors = 0
     total = len(payload.proposals)
-    for index, item in enumerate(payload.proposals):
-        ok = await _execute_one(
-            api,
-            item,
-            scan_roots,
-            payload,
-            index == total - 1,
-            log_ids[item.proposal_id],
-            request_ids[item.proposal_id],
-            job,
-        )
-        processed += 1
-        if not ok:
-            errors += 1
+    # phaze-3me4j (review R1 F4): the job runs with timeout=0 and a heartbeat, so it must touch
+    # itself while it makes progress -- bytes hashed or copied inside a proposal, and each
+    # proposal finished. Every touch is made from this coroutine, never alongside a meta write.
+    liveness = _filesystem.IoLiveness(_job_toucher(job), _touch_interval_sec(job)) if job is not None else None
+    with _filesystem.io_liveness(liveness):
+        for index, item in enumerate(payload.proposals):
+            ok = await _execute_one(
+                api,
+                item,
+                scan_roots,
+                payload,
+                index == total - 1,
+                log_ids[item.proposal_id],
+                request_ids[item.proposal_id],
+                job,
+            )
+            processed += 1
+            if not ok:
+                errors += 1
+            if liveness is not None:
+                liveness.advance(1)
+                await liveness.maybe_touch()
 
     final_status = "completed" if errors == 0 else "completed_with_errors"
     logger.info(

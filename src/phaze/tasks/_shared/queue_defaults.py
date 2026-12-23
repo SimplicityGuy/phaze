@@ -59,6 +59,14 @@ they are extra hours). This is enforced regardless of producer or replay path: t
 ``process_file`` producer already emits exactly that policy, so this step is a no-op on that path
 and only bites a job that reached this hook WITHOUT it -- exactly the replay-with-NULL-bounds
 path above.
+
+``execute_approved_batch`` (phaze-3me4j, review R1 F4)
+-----------------------------------------------------
+Execute jobs used to take the role default too (600 s, 4 retries) for a chunk of up to 500 file
+moves. They are now listed in both tables: ``timeout=0`` plus a fixed silence ``heartbeat``
+(``constants.EXECUTE_JOB_HEARTBEAT_SEC``), with the retry budget left at the role default. Their
+producer passes no bounds, so this hook is the only place the policy is set, for a fresh dispatch
+and a ledger replay alike.
 """
 
 from __future__ import annotations
@@ -68,6 +76,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from phaze import config as _config, runtime_config as _runtime_config
+from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
 
 
 if TYPE_CHECKING:
@@ -98,12 +107,21 @@ _SAQ_DEFAULT_TTL = 600
 # the exact phaze-plpnf defect (a long analysis dying at 1/12th the bound it needs) that this
 # table exists to prevent. Pinning is also strictly more faithful to what the table means: a
 # function listed here has ONE timeout policy, not a minimum.
-_FUNCTION_JOB_POLICY: dict[str, tuple[int, int]] = {
+#
+# A ``max_retries`` of ``None`` pins the timeout only and leaves the retry budget to the generic
+# fill above (or to the producer).
+_FUNCTION_JOB_POLICY: dict[str, tuple[int, int | None]] = {
     # analyze: phaze.services.analysis_enqueue.enqueue_process_file pins timeout=0/retries=2
     # (no wall-clock net -- exhaustive analysis runs for hours by design,
     # ``docs/design/0007-windowed-analysis.md`` §7 -- plus the
     # locked 1-2 retry band that kills long-file re-analysis churn).
     "process_file": (0, 2),
+    # phaze-3me4j (review R1 F4): one job moves a chunk of up to 500 files and reads each in full
+    # at least once, so the 600 s role default capped a chunk at ~45 GB at 150 MB/s while a chunk
+    # of concert sets is hundreds of GB. No wall clock fits, so none is set: liveness is the
+    # progress-touched heartbeat below. The producer (``execution_dispatch_protocol``) passes no
+    # bounds, so before this entry every execute job took the role default.
+    "execute_approved_batch": (0, None),
 }
 
 # Functions whose ``heartbeat`` this hook must also pin, and from which setting.
@@ -121,8 +139,13 @@ _FUNCTION_JOB_POLICY: dict[str, tuple[int, int]] = {
 # recovery replay reaches this hook with ``heartbeat`` unset. Pinning it here -- the one
 # chokepoint every producer and every replay path passes through -- is what makes a replayed
 # job as supervised as a fresh one.
-_FUNCTION_HEARTBEAT_POLICY: dict[str, str] = {
+#
+# A value is either the name of a live runtime-config setting or a fixed number of seconds.
+_FUNCTION_HEARTBEAT_POLICY: dict[str, str | int] = {
     "process_file": "analysis_job_heartbeat_sec",
+    # phaze-3me4j: the same un-sweepable-row hazard holds for a timeout=0 execute job, and an
+    # execute row replayed from the ledger also arrives here with no heartbeat.
+    "execute_approved_batch": EXECUTE_JOB_HEARTBEAT_SEC,
 }
 
 
@@ -167,11 +190,13 @@ async def apply_project_job_defaults(job: Job) -> None:
     if policy is not None:
         pinned_timeout, max_retries = policy
         job.timeout = pinned_timeout
-        if job.retries > max_retries:
+        if max_retries is not None and job.retries > max_retries:
             job.retries = max_retries
 
     heartbeat_field = _FUNCTION_HEARTBEAT_POLICY.get(job.function)
-    if heartbeat_field is not None:
+    if isinstance(heartbeat_field, int):
+        job.heartbeat = heartbeat_field
+    elif heartbeat_field is not None:
         # Pinned, not filled-if-absent: a replayed row can carry a STALE heartbeat from an older
         # deployment's configuration just as easily as none at all, and both must land on the
         # current policy. See _FUNCTION_HEARTBEAT_POLICY for why an unpinned heartbeat on a

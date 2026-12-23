@@ -22,17 +22,28 @@ Both names are now built from fixed-length ids only (``SIDECAR_NAME_BYTES``), th
 replay still recognises a marker written under the old naming by a pre-deploy
 attempt, and ``check_destination_name_fits`` refuses a name the destination cannot
 hold before anything is written.
+
+Liveness (phaze-3me4j).  An execute job has no wall-clock bound, only a SAQ
+heartbeat, so a multi-hour copy must keep touching its job while it works.  The
+hash and copy loops run in worker threads and cannot await anything, so they only
+count the bytes they handle (``report_io_progress``); ``offload_io`` waits for the
+thread in slices and touches the job after each slice in which that count moved.
+The touch therefore comes from the coroutine that also writes the job's metadata,
+never concurrently with it, and a read that hangs stops the touches.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass
 import errno
 import hashlib
 import os
 import shutil
-from typing import TYPE_CHECKING, Literal, Protocol
+import time
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol
 import uuid
 
 import structlog
@@ -41,7 +52,7 @@ from phaze.services.containment import resolve_contained_twin
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
     from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
@@ -67,6 +78,91 @@ _DIR_FSYNC_UNSUPPORTED_ERRNOS = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EO
 logger = structlog.get_logger(__name__)
 
 
+class IoLiveness:
+    """Progress-gated job touches for one execute job's file I/O (phaze-3me4j).
+
+    ``progressed`` counts bytes hashed or copied plus proposals finished. ``maybe_touch`` calls
+    ``touch`` only when that count moved since the last touch AND at least ``interval_sec`` has
+    passed, so a progressing job touches about once per interval and a stuck one not at all.
+    ``advance`` is called from worker threads; the only writer at any moment is the one thread
+    doing the I/O, and a lost increment would only delay a touch.
+    """
+
+    def __init__(self, touch: Callable[[], Awaitable[None]], interval_sec: float) -> None:
+        self.interval_sec = interval_sec
+        self.progressed = 0
+        self._touch = touch
+        self._touched_at = 0
+        self._last_touch = time.monotonic()
+
+    def advance(self, units: int) -> None:
+        self.progressed += units
+
+    async def maybe_touch(self) -> None:
+        if self.progressed == self._touched_at or time.monotonic() - self._last_touch < self.interval_sec:
+            return
+        self._touched_at = self.progressed
+        self._last_touch = time.monotonic()
+        await self._touch()
+
+    async def offload[T](self, fn: Callable[..., T], *args: object) -> T:
+        """Run ``fn`` in a thread, touching the job after each interval in which it made progress."""
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=self.interval_sec)
+                if done:
+                    return task.result()
+                await self.maybe_touch()
+        finally:
+            # A cancelled job stops waiting; the thread itself runs on, as with a bare to_thread.
+            task.cancel()
+
+
+_IO_LIVENESS: ContextVar[IoLiveness | None] = ContextVar("phaze_execute_io_liveness", default=None)
+
+
+@contextlib.contextmanager
+def io_liveness(liveness: IoLiveness | None) -> Iterator[None]:
+    """Route this context's offloaded I/O and its progress through ``liveness`` (``None``: plain threads)."""
+    token = _IO_LIVENESS.set(liveness)
+    try:
+        yield
+    finally:
+        _IO_LIVENESS.reset(token)
+
+
+def report_io_progress(units: int) -> None:
+    """Count ``units`` bytes of hashing or copying; a no-op outside an execute job.
+
+    Called from worker threads: ``asyncio.to_thread`` copies the caller's context, so the
+    thread sees the job's ``IoLiveness``.
+    """
+    liveness = _IO_LIVENESS.get()
+    if liveness is not None:
+        liveness.advance(units)
+
+
+async def offload_io[T](fn: Callable[..., T], *args: object) -> T:
+    """``asyncio.to_thread`` that keeps an execute job's heartbeat while ``fn`` makes progress."""
+    liveness = _IO_LIVENESS.get()
+    if liveness is None:
+        return await asyncio.to_thread(fn, *args)
+    return await liveness.offload(fn, *args)
+
+
+class _ProgressWriter:
+    """A write-only file wrapper that counts each chunk ``shutil.copyfileobj`` writes (phaze-3me4j)."""
+
+    def __init__(self, destination: BinaryIO) -> None:
+        self._destination = destination
+
+    def write(self, data: bytes) -> int:
+        written = self._destination.write(data)
+        report_io_progress(len(data))
+        return written
+
+
 class DestinationNameTooLongError(ValueError):
     """A destination path component exceeds the destination filesystem's NAME_MAX.
 
@@ -89,6 +185,11 @@ class FilesystemMoveRequest:
     item: ExecuteBatchProposalItem
     scan_roots: list[str]
     replay_corroborated: bool = False
+    # phaze-3me4j: the caller hashed the source in THIS attempt, immediately before this call,
+    # and it matched ``item.sha256_hash``. The engine then skips its own re-hash of the source,
+    # a second full read that could only repeat the same answer. A replay passes False: the
+    # source may have changed since the attempt that hashed it.
+    source_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,6 +285,7 @@ class LocalFilesystemPrimitives:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
             for chunk in iter(lambda: handle.read(1 << 20), b""):
                 digest.update(chunk)
+                report_io_progress(len(chunk))
         return digest.hexdigest()
 
     def committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path:
@@ -332,7 +434,7 @@ class LocalFilesystemPrimitives:
         with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
             fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, "wb") as destination:
-                shutil.copyfileobj(source, destination, length=COPY_CHUNK_BYTES)
+                shutil.copyfileobj(source, _ProgressWriter(destination), length=COPY_CHUNK_BYTES)
                 destination.flush()
                 os.fsync(destination.fileno())
         shutil.copystat(src, dst)
@@ -371,7 +473,7 @@ class LocalFilesystemPrimitives:
 
     async def verify_hash_or_raise(self, path: Path, expected_hash: str, *, label: str, suffix: str = "") -> None:
         """Verify a streaming hash off-loop and retain the established error copy."""
-        actual = await asyncio.to_thread(self.hash_file_for_offload, path)
+        actual = await offload_io(self.hash_file_for_offload, path)
         if actual != expected_hash:
             msg = f"sha256 mismatch for {label}: expected {expected_hash}, got {actual}{suffix}"
             raise ValueError(msg)
@@ -405,7 +507,7 @@ class LocalExecutionFilesystemEngine:
             self._primitives.remove_commit_markers(proposed, item.proposal_id)
             return FilesystemMoveResult(proposed=proposed, committed_now=False)
 
-        if item.sha256_hash is not None:
+        if item.sha256_hash is not None and not request.source_verified:
             step.current = "verify"
             await self._primitives.verify_hash_or_raise(original, item.sha256_hash, label=item.source_path)
 
@@ -436,7 +538,7 @@ class LocalExecutionFilesystemEngine:
         if (
             not same_fs
             and self._primitives.commit_marker_present(proposed, item.proposal_id)
-            and await asyncio.to_thread(self._primitives.destination_is_committed_copy, original, proposed, item.sha256_hash)
+            and await offload_io(self._primitives.destination_is_committed_copy, original, proposed, item.sha256_hash)
         ):
             step.current = "delete"
             original.unlink()
@@ -459,7 +561,7 @@ class LocalExecutionFilesystemEngine:
         item: ExecuteBatchProposalItem,
         step: MoveStep,
     ) -> None:
-        await asyncio.to_thread(self._primitives.cross_fs_copy_for_offload, original, proposed)
+        await offload_io(self._primitives.cross_fs_copy_for_offload, original, proposed)
         if item.sha256_hash is not None:
             step.current = "verify"
             await self._primitives.verify_hash_or_raise(
@@ -479,7 +581,7 @@ class LocalExecutionFilesystemEngine:
         # instead of refusing it as a foreign occupant.
         # The directory fsync is best-effort on mounts that cannot fsync a
         # directory fd (see fsync_directory); the file fsync is mandatory.
-        await asyncio.to_thread(self._primitives.write_commit_marker, marker, item.proposal_id)
+        await offload_io(self._primitives.write_commit_marker, marker, item.proposal_id)
         step.current = "delete"
         original.unlink()
         marker.unlink(missing_ok=True)

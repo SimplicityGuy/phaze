@@ -117,6 +117,19 @@ def companion_match_key(name: str) -> str:
 BULK_INSERT_BATCH_SIZE: int = 1000
 """Number of records per bulk INSERT batch for database ingestion."""
 
+EXECUTE_JOB_HEARTBEAT_SEC: int = 1800
+"""phaze-3me4j: the SAQ ``heartbeat`` of an ``execute_approved_batch`` job, in seconds of SILENCE.
+
+Execute jobs run with ``timeout=0`` (``tasks/_shared/queue_defaults._FUNCTION_JOB_POLICY``): one
+job moves a chunk of up to 500 files, a chunk of concert sets is hundreds of GB, and each file is
+read in full at least once, so no elapsed-time bound fits every chunk. This bounds silence instead.
+The agent touches the job while bytes are hashed or copied and as proposals finish
+(``tasks/execution_filesystem.IoLiveness``), never on a bare timer, so only a job that has made no
+progress for this long -- a hung mount, not a slow one -- is swept and retried. 1800 s matches the
+analysis stall default (``analysis_stall_timeout_sec``); it is the implementer's choice, not an
+operator decision.
+"""
+
 AGENT_HEARTBEAT_INTERVAL_SECONDS: int = 30
 """Phase 46: cadence (seconds) of the agent liveness heartbeat loop.
 

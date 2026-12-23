@@ -37,7 +37,9 @@ lane that was sized for background metadata extraction and scans now also carrie
 operator-facing tag writes, CUE generation and companion-file reads. Those are the tasks a
 human is actively waiting on, and at concurrency 2 they queue behind a `scan_directory` walk.
 Raise `PHAZE_LANE_META_CONCURRENCY` if the Tag Write or CUE workspaces feel laggy — the lane is
-I/O-light, so it costs little against the CPU budget.
+I/O-light, so it costs little against the CPU budget. The exception is `execute_approved_batch`:
+it has no wall-clock limit, so a chunk of large cross-filesystem moves holds one
+`meta` slot until every file in it is copied.
 
 ### Core-budget rationale
 
