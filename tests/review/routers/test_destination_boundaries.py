@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from bs4 import BeautifulSoup
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
@@ -529,3 +530,70 @@ async def test_an_empty_batch_reads_no_file_paths(session: AsyncSession) -> None
     """``store_proposals`` with no file ids stores nothing and issues no path lookup."""
     stored = await store_proposals(session, [], BatchProposalResponse(proposals=[]), [])
     assert stored == 0
+
+
+# --- phaze-1o8sm: the Execute confirm dialog lists what dispatch will actually move ---------------
+
+
+async def test_the_execute_confirm_dialog_lists_the_files_dispatch_will_claim_and_names_the_skipped_row(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """The dialog's list is the claim's selection: the valid rows are named, the invalid one is counted as skipped with its rule."""
+    first = await _proposal(
+        session, proposed_filename="Artist - First.flac", proposed_path="performances/artists/First", status=ProposalStatus.APPROVED
+    )
+    second = await _proposal(session, proposed_filename="Artist - Second.flac", proposed_path=None, status=ProposalStatus.APPROVED)
+    invalid = await _proposal(session, proposed_filename="Artist - Wrong.mp3", status=ProposalStatus.APPROVED)
+
+    body = (await client.get("/s/apply", headers={"HX-Request": "true"})).text
+    soup = BeautifulSoup(body, "html.parser")
+    dialog = soup.select_one("dialog#apply-confirm")
+    assert dialog is not None
+    listed = [li.get_text(" ", strip=True) for li in dialog.select("[data-execute-file]")]
+    skipped = [li.get_text(" ", strip=True) for li in dialog.select("[data-execute-skipped-file]")]
+
+    # Each listed row names where the file is now and where it is going.
+    assert len(listed) == 2
+    assert any("/music/in/" in row and "-live_set.flac → performances/artists/First/Artist - First.flac" in row for row in listed)
+    assert any("→ Artist - Second.flac" in row for row in listed)
+    # The invalid row is not listed as moving; it is counted as skipped, with the rule's own sentence.
+    assert "Artist - Wrong.mp3" not in " ".join(listed)
+    assert "Will not move: 1 approved operation" in dialog.get_text(" ", strip=True)
+    assert len(skipped) == 1
+    assert "must stay .flac" in skipped[0]
+    assert "Execute 2 approved operations?" in dialog.get_text(" ", strip=True)
+
+    # ...and that list is what the claim then takes: the same two ids, never the invalid one.
+    groups = await get_approved_proposals_grouped_by_agent(session)
+    assert sorted(item.proposed_filename for items in groups.values() for item in items) == ["Artist - First.flac", "Artist - Second.flac"]
+    claimed = await claim_approved_proposals(session, uuid.uuid4())
+    await session.commit()
+    assert sorted(item.proposed_filename for items in claimed.values() for item in items) == sorted(
+        item.proposed_filename for items in groups.values() for item in items
+    )
+    assert {item.proposal_id for items in claimed.values() for item in items} == {first.id, second.id}
+    assert (await _row(session, invalid.id)).status == ProposalStatus.APPROVED
+
+
+async def test_the_execute_confirm_dialog_lists_the_first_rows_and_counts_the_rest(client: AsyncClient, session: AsyncSession) -> None:
+    from phaze.services.execution_preflight import LISTING_CAP
+
+    for index in range(LISTING_CAP + 3):
+        await _proposal(session, proposed_filename=f"Artist - Track {index:03d}.flac", status=ProposalStatus.APPROVED)
+
+    body = (await client.get("/s/apply", headers={"HX-Request": "true"})).text
+    dialog = BeautifulSoup(body, "html.parser").select_one("dialog#apply-confirm")
+
+    assert dialog is not None
+    assert len(dialog.select("[data-execute-file]")) == LISTING_CAP
+    assert "and 3 more not listed." in dialog.get_text(" ", strip=True)
+    assert f"Execute {LISTING_CAP + 3} approved operations?" in dialog.get_text(" ", strip=True)
+
+
+async def test_when_every_approved_row_is_invalid_execute_is_blocked_and_says_why(client: AsyncClient, session: AsyncSession) -> None:
+    await _proposal(session, proposed_filename="Artist - Wrong.mp3", status=ProposalStatus.APPROVED)
+
+    body = (await client.get("/s/apply", headers={"HX-Request": "true"})).text
+
+    assert "Every approved operation has a destination that breaks the name or folder rules." in body
+    assert 'id="apply-confirm"' not in body

@@ -16,6 +16,7 @@ import re
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from bs4 import BeautifulSoup
 import pytest
 from sqlalchemy import select
 
@@ -676,3 +677,30 @@ async def test_the_run_step_dispatches_through_the_real_enqueue_quarantine(clien
     assert tasks == ["quarantine_companion", "quarantine_companion"]
     assert "Quarantine queued for 2 copies of 2 copies approved." in response.text
     assert f'hx-post="/junk-review/{HASH_STAMP}/undo"' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_both_quarantine_buttons_ask_first_and_the_per_group_one_names_the_approved_files(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-1o8sm (review R4 F1): the per-group button carries an hx-confirm naming the files; the bulk one asks via the cards' file lists."""
+    await _review(session, "/incoming/stamp-one.nfo", HASH_STAMP)
+    await _review(session, "/incoming/stamp-two.nfo", HASH_STAMP)
+    await session.commit()
+    await _approve(client, HASH_STAMP)
+
+    body = (await client.get("/s/junk", headers={"HX-Request": "true"})).text
+    soup = BeautifulSoup(body, "html.parser")
+
+    button = next(b for b in soup.select("button") if b.get_text(strip=True) == "Quarantine approved")
+    question = button["hx-confirm"]
+    assert "Quarantine 2 approved copies" in question
+    assert "cannot be undone" in question
+    assert "/incoming/stamp-one.nfo" in question
+    assert "/incoming/stamp-two.nfo" in question
+
+    # The bulk button builds its question from the checked cards, which carry the files it will name.
+    bulk = next(b for b in soup.select("button") if b.get_text(strip=True) == "Quarantine approved in selected")
+    assert "quarantineQuestion()" in bulk["x-bind:hx-confirm"]
+    card = soup.select_one("[data-junk-group]")
+    assert card is not None
+    assert card["data-quarantine-count"] == "2"
+    assert sorted(json.loads(card["data-quarantine-files"])) == ["/incoming/stamp-one.nfo", "/incoming/stamp-two.nfo"]

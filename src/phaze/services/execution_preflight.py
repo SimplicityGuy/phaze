@@ -58,9 +58,10 @@ from sqlalchemy import select
 
 from phaze.models.agent import Agent
 from phaze.services.collision import detect_collisions
+from phaze.services.destination_validation import describe_violations
 from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
-    get_approved_proposals_grouped_by_agent,
+    get_approved_dispatch_selection,
 )
 
 
@@ -89,6 +90,28 @@ class PreflightOperation:
     count: int
     consequence: str
     reversibility: str
+
+
+LISTING_CAP = 50
+"""Rows the confirm dialog names before it says how many more there are (phaze-1o8sm)."""
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightFile:
+    """One approved row the dispatch will move: where the file is now, and where it is going.
+
+    ``reason`` is empty for a row that will move, and the broken rule's sentence for an approved row the
+    dispatch leaves unclaimed (phaze-vecbf).
+    """
+
+    agent_id: str
+    source_path: str
+    destination: str
+    reason: str = ""
+
+
+def _destination(proposed_path: str, proposed_filename: str) -> str:
+    return f"{proposed_path}/{proposed_filename}" if proposed_path else proposed_filename
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +163,13 @@ class ExecutionPreflight:
     blocked_reason: str | None
     blocked_next_action: str | None
     related_work: list[PreflightExclusion] = field(default_factory=list)
+    # phaze-1o8sm: what the confirm dialog names. ``files`` is the first LISTING_CAP rows the dispatch
+    # will claim, ``files_more`` how many it will claim beyond those; ``skipped_files`` the first
+    # LISTING_CAP approved rows it will leave unclaimed because the destination breaks a rule.
+    files: list[PreflightFile] = field(default_factory=list)
+    files_more: int = 0
+    skipped_files: list[PreflightFile] = field(default_factory=list)
+    skipped_invalid: int = 0
 
     @property
     def excluded_total(self) -> int:
@@ -184,7 +214,7 @@ async def get_execution_preflight(
     """
     # Ordered to match start_execution: collisions gate everything, so they are read first.
     conflicts = await detect_collisions(session)
-    groups = await get_approved_proposals_grouped_by_agent(session)
+    groups, invalid_rows = await get_approved_dispatch_selection(session)
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     agent_names = await _resolve_agent_names(session, list(groups))
@@ -202,6 +232,15 @@ async def get_execution_preflight(
     agents.sort(key=lambda agent: (-agent.count, agent.name))
 
     total = rename_in_place + moves
+    listed = [
+        PreflightFile(agent_id, item.source_path, _destination(item.proposed_path, item.proposed_filename))
+        for agent_id, items in groups.items()
+        for item in items
+    ]
+    skipped_files = [
+        PreflightFile("", item.source_path, _destination(item.proposed_path, item.proposed_filename), describe_violations(violations))
+        for item, violations in invalid_rows[:LISTING_CAP]
+    ]
 
     operations: list[PreflightOperation] = []
     if moves:
@@ -228,6 +267,7 @@ async def get_execution_preflight(
     work_rows = _build_work_rows(
         conflicts=conflicts,
         skipped_revoked=skipped_revoked,
+        skipped_invalid=len(invalid_rows),
         pending=pending,
         rejected=rejected,
         tagwrite_pending=tagwrite_pending,
@@ -247,6 +287,9 @@ async def get_execution_preflight(
             "Execution is blocked for the whole batch, not just the conflicting rows."
         )
         blocked_next_action = "Resolve the conflicting destinations in Changes Review, then return here."
+    elif total == 0 and invalid_rows and not skipped_revoked:
+        blocked_reason = "Every approved operation has a destination that breaks the name or folder rules."
+        blocked_next_action = "Edit those destinations in Changes Review, then return here."
     elif total == 0 and skipped_revoked:
         blocked_reason = "All approved operations belong to revoked agents."
         blocked_next_action = "Re-register the owning agents in Operations before executing these approved changes."
@@ -259,11 +302,15 @@ async def get_execution_preflight(
         operations=operations,
         agents=agents,
         conflicts=conflicts,
-        exclusions=[row for row in work_rows if row.key in {"conflict", "revoked"}],
-        related_work=[row for row in work_rows if row.key not in {"conflict", "revoked"}],
+        exclusions=[row for row in work_rows if row.key in {"conflict", "revoked", "invalid"}],
+        related_work=[row for row in work_rows if row.key not in {"conflict", "revoked", "invalid"}],
         can_execute=total > 0 and not conflicts,
         blocked_reason=blocked_reason,
         blocked_next_action=blocked_next_action,
+        files=listed[:LISTING_CAP],
+        files_more=max(len(listed) - LISTING_CAP, 0),
+        skipped_files=skipped_files,
+        skipped_invalid=len(invalid_rows),
     )
 
 
@@ -277,6 +324,7 @@ def _build_work_rows(
     dedupe_pending: int,
     cue_pending: int,
     tagwrite_pending_at_least: bool = False,
+    skipped_invalid: int = 0,
 ) -> list[PreflightExclusion]:
     """Batch exceptions and adjacent guidance, blocking first, then zero-count rows dropped.
 
@@ -298,6 +346,14 @@ def _build_work_rows(
             count=skipped_revoked,
             reason="The agent that owns these files has been revoked, so no executor can reach them.",
             next_action="Re-register the agent in Operations, then execute again.",
+            blocking=False,
+        ),
+        PreflightExclusion(
+            key="invalid",
+            label="Destination breaks a name or folder rule",
+            count=skipped_invalid,
+            reason="These approved rows are left unclaimed at dispatch, so they will not move.",
+            next_action="Edit the destination in Changes Review, then execute again.",
             blocking=False,
         ),
         PreflightExclusion(

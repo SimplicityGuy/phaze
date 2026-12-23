@@ -96,6 +96,20 @@ async def get_approved_proposals_grouped_by_agent(
     Returns an empty dict when (a) no proposals are ``APPROVED`` OR (b) every
     approved proposal's Agent is revoked.
     """
+    groups, _skipped = await get_approved_dispatch_selection(session)
+    return groups
+
+
+async def get_approved_dispatch_selection(
+    session: AsyncSession,
+) -> tuple[dict[str, list[ExecuteBatchProposalItem]], list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]]:
+    """The approved rows the next dispatch would claim, plus the approved rows it would leave unclaimed (phaze-1o8sm).
+
+    One read, one predicate (:func:`_row_violations`, the one the claim applies), so the Execute confirm
+    dialog's list and the dispatch cannot disagree about which rows move. The second element is every
+    approved row on a non-revoked agent whose destination breaks a name or folder rule, with the rules
+    it breaks, in the same order as the first.
+    """
     stmt = (
         select(RenameProposal, FileRecord)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
@@ -111,7 +125,9 @@ async def get_approved_proposals_grouped_by_agent(
         _DispatchRow(proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash)
         for proposal, file in result.all()
     ]
-    return _group_items(row for row in rows if not _row_violations(row))
+    violations = [(row, _row_violations(row)) for row in rows]
+    skipped = [(_wire_item(row), found) for row, found in violations if found]
+    return _group_items(row for row, found in violations if not found), skipped
 
 
 class _DispatchRow(NamedTuple):
@@ -164,6 +180,38 @@ async def _invalid_approved_ids(session: AsyncSession) -> dict[uuid.UUID, tuple[
     return invalid
 
 
+def _wire_item(row: _DispatchRow) -> ExecuteBatchProposalItem:
+    """The one wire item a dispatch row becomes, for the claim, the read and the preflight alike."""
+    return ExecuteBatchProposalItem(
+        proposal_id=row.proposal_id,
+        file_id=row.file_id,
+        # phaze-shzdj: the move SOURCE is FileRecord.CURRENT_path -- where the file is
+        # NOW -- and never FileRecord.original_path, which is written once at ingest and
+        # never again, so shipping it made the SECOND execution of an already-renamed
+        # file resolve a source that no longer exists (and derive owning_root + the
+        # in-place-rename parent from that same stale value). Operator, 2026-08-24:
+        # "original_path should never change. it's the ORIGINAL location of the file.
+        # the current_path is where the file is now." current_path is NOT NULL
+        # (models/file.py:42) and required at the ingest boundary
+        # (``phaze.schemas.agent_files``), so there is no NULL case to fall back from.
+        # phaze-xzjrr: the wire field is `source_path`, a ROLE name -- it was called
+        # `original_path` while it carried that column, and kept the name for one bead
+        # after phaze-xzjrr's parent switched the column, which is the misdescription
+        # this rename removed. THIS ASSIGNMENT IS THE SEAM: the JSON key produced here
+        # is what tasks/execution.py reads and what an agent implementor codes against.
+        # It is pinned end to end by
+        # test_the_wire_key_the_dispatcher_produces_is_the_one_the_executor_moves_from.
+        source_path=row.current_path,
+        # proposed_path is the RELATIVE destination directory; '' (null ->
+        # '') tells the executor to rename in place. proposed_filename is
+        # always present (non-nullable column) and is what the executor
+        # appends under the owning scan_root to build the real destination.
+        proposed_path=row.proposed_path or "",
+        proposed_filename=row.proposed_filename,
+        sha256_hash=row.sha256_hash,
+    )
+
+
 def _group_items(rows: Iterable[_DispatchRow]) -> dict[str, list[ExecuteBatchProposalItem]]:
     """Build the per-agent wire items, in ``rows`` order.
 
@@ -172,35 +220,7 @@ def _group_items(rows: Iterable[_DispatchRow]) -> dict[str, list[ExecuteBatchPro
     """
     groups: dict[str, list[ExecuteBatchProposalItem]] = defaultdict(list)
     for row in rows:
-        item = ExecuteBatchProposalItem(
-            proposal_id=row.proposal_id,
-            file_id=row.file_id,
-            # phaze-shzdj: the move SOURCE is FileRecord.CURRENT_path -- where the file is
-            # NOW -- and never FileRecord.original_path, which is written once at ingest and
-            # never again, so shipping it made the SECOND execution of an already-renamed
-            # file resolve a source that no longer exists (and derive owning_root + the
-            # in-place-rename parent from that same stale value). Operator, 2026-08-24:
-            # "original_path should never change. it's the ORIGINAL location of the file.
-            # the current_path is where the file is now." current_path is NOT NULL
-            # (models/file.py:42) and required at the ingest boundary
-            # (``phaze.schemas.agent_files``), so there is no NULL case to fall back from.
-            # phaze-xzjrr: the wire field is `source_path`, a ROLE name -- it was called
-            # `original_path` while it carried that column, and kept the name for one bead
-            # after phaze-xzjrr's parent switched the column, which is the misdescription
-            # this rename removed. THIS ASSIGNMENT IS THE SEAM: the JSON key produced here
-            # is what tasks/execution.py reads and what an agent implementor codes against.
-            # It is pinned end to end by
-            # test_the_wire_key_the_dispatcher_produces_is_the_one_the_executor_moves_from.
-            source_path=row.current_path,
-            # proposed_path is the RELATIVE destination directory; '' (null ->
-            # '') tells the executor to rename in place. proposed_filename is
-            # always present (non-nullable column) and is what the executor
-            # appends under the owning scan_root to build the real destination.
-            proposed_path=row.proposed_path or "",
-            proposed_filename=row.proposed_filename,
-            sha256_hash=row.sha256_hash,
-        )
-        groups[row.agent_id].append(item)
+        groups[row.agent_id].append(_wire_item(row))
     # Convert defaultdict -> plain dict so callers cannot accidentally mutate
     # by simply reading missing keys.
     return dict(groups)
