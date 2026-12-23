@@ -51,14 +51,14 @@ jobs:
       # every open PR while a local `pre-commit run --all-files` stayed green against 2.14.0.
       #
       # Keep this version equal to the hadolint release that `.pre-commit-config.yaml`'s frozen rev
-      # corresponds to (currently v2.15.1 / 2eece55); bump BOTH together or the two disagree again.
+      # corresponds to (currently v2.17.0 / 705243a); bump BOTH together or the two disagree again.
       # tests/shared/test_hadolint_version_pin.py is the mechanical guard for this invariant --
       # it failed silent once already (phaze-ny3du: a pre-commit rev bump to v2.15.1 left this
       # step on v2.15.0 for an entire dependency-refresh cycle with no test catching it).
       - name: 🔧 Install hadolint
         uses: alexellis/arkade-get@5594ddff52ec7b8a71efd73acaa9e52936e35e16  # master (Node 24)
         with:
-          hadolint: v2.16.1  # arkade uses this verbatim as the release tag -- the `v` is required
+          hadolint: v2.17.0  # arkade uses this verbatim as the release tag -- the `v` is required
 
       # phaze-q78v2: a dependabot PR that bumps only pyproject.toml's version
       # constraints is not lock-synced by construction -- `uv lock` never runs as
