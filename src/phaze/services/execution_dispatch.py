@@ -38,12 +38,15 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import ARRAY, CursorResult, bindparam, func, select, update
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
+import structlog
 
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.services.destination_validation import DestinationViolation, source_name_of, validate_proposed_destination
 
 
 if TYPE_CHECKING:
@@ -51,6 +54,9 @@ if TYPE_CHECKING:
     import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
+
+
+logger = structlog.get_logger(__name__)
 
 
 _CHUNK_SIZE = 500
@@ -99,10 +105,11 @@ async def get_approved_proposals_grouped_by_agent(
         .order_by(FileRecord.agent_id, RenameProposal.created_at, RenameProposal.id)
     )
     result = await session.execute(stmt)
-    return _group_items(
+    rows = [
         _DispatchRow(proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash)
         for proposal, file in result.all()
-    )
+    ]
+    return _group_items(row for row in rows if not _row_violations(row))
 
 
 class _DispatchRow(NamedTuple):
@@ -115,6 +122,44 @@ class _DispatchRow(NamedTuple):
     agent_id: str
     current_path: str
     sha256_hash: str
+
+
+def _row_violations(row: _DispatchRow) -> tuple[DestinationViolation, ...]:
+    """The name or folder rules one approved row breaks (phaze-vecbf). Such a row is never dispatched."""
+    return validate_proposed_destination(row.proposed_filename, row.proposed_path, source_name_of(row.current_path))
+
+
+def _log_refused(batch_id: uuid.UUID, refused: dict[uuid.UUID, tuple[DestinationViolation, ...]]) -> None:
+    for proposal_id, violations in refused.items():
+        logger.warning(
+            "dispatch: approved proposal left unclaimed, its destination breaks the name or folder rules",
+            proposal_id=str(proposal_id),
+            batch_id=str(batch_id),
+            violations=[violation.code for violation in violations],
+        )
+
+
+async def _invalid_approved_ids(session: AsyncSession) -> dict[uuid.UUID, tuple[DestinationViolation, ...]]:
+    """Every claimable row whose stored destination breaks a rule, with the rules it breaks.
+
+    Read as plain columns before the claim so those rows are never claimed at all: claiming and then
+    releasing one would rewrite its ``updated_at``, the token the operator's Undo carries.
+    """
+    stmt = (
+        select(RenameProposal.id, RenameProposal.proposed_path, RenameProposal.proposed_filename, FileRecord.current_path)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(
+            RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
+            Agent.revoked_at.is_(None),
+        )
+    )
+    invalid: dict[uuid.UUID, tuple[DestinationViolation, ...]] = {}
+    for proposal_id, proposed_path, proposed_filename, current_path in (await session.execute(stmt)).all():
+        violations = validate_proposed_destination(proposed_filename, proposed_path, source_name_of(current_path))
+        if violations:
+            invalid[proposal_id] = violations
+    return invalid
 
 
 def _group_items(rows: Iterable[_DispatchRow]) -> dict[str, list[ExecuteBatchProposalItem]]:
@@ -178,7 +223,15 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
     The caller commits the claim BEFORE any Redis or broker I/O (the agent's report must find the
     row ``executing``), and owns releasing whatever never reaches the broker
     (:func:`release_unsent_proposals`).
+
+    phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a row whose stored destination breaks a name
+    or folder rule (:mod:`phaze.services.destination_validation`) is left APPROVED and unclaimed, and
+    each one is logged with the rules it breaks. Approval already refuses such a row; this is the
+    backstop for rows approved before the rules existed. The claimed rows are validated again, and
+    one that fails (rewritten between the read and the claim) is put back inside this transaction.
     """
+    invalid = await _invalid_approved_ids(session)
+    _log_refused(batch_id, invalid)
     stmt = (
         update(RenameProposal)
         .where(
@@ -186,6 +239,7 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             FileRecord.agent_id == Agent.id,
             Agent.revoked_at.is_(None),
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
+            ~(RenameProposal.id == func.any(bindparam("invalid_proposal_ids", value=list(invalid), type_=ARRAY(PGUUID(as_uuid=True))))),
         )
         .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, updated_at=func.now())
         .returning(
@@ -200,10 +254,19 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
         )
     )
     claimed = sorted((await session.execute(stmt)).all(), key=lambda row: (row.agent_id, row.created_at, row.id))
-    return _group_items(
+    rows = [
         _DispatchRow(row.id, row.proposed_path, row.proposed_filename, row.file_id, row.agent_id, row.current_path, row.sha256_hash)
         for row in claimed
-    )
+    ]
+    late = {row.proposal_id: violations for row in rows if (violations := _row_violations(row))}
+    if late:
+        _log_refused(batch_id, late)
+        await session.execute(
+            update(RenameProposal)
+            .where(RenameProposal.id.in_(list(late)), RenameProposal.exec_batch_id == batch_id)
+            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None)
+        )
+    return _group_items(row for row in rows if row.proposal_id not in late)
 
 
 _RELEASE_PAGE = 1_000

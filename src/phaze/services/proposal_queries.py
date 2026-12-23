@@ -15,6 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.like_escape import LIKE_ESCAPE_CHAR, like_wildcard
 
 
@@ -296,7 +297,11 @@ def _is_eligible_for_bulk_approval(
         return False
     if not _is_still_bulk_approvable(proposal, threshold=threshold):
         return False
-    return _matches_review_token(proposal, token)
+    if not _matches_review_token(proposal, token):
+        return False
+    # phaze-vecbf: a destination breaking a name or folder rule is never bulk-approved. Checked on the
+    # authorized snapshot (the token matched), and the write's updated_at predicate keeps it that one.
+    return not validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
 
 
 def _bulk_approve_statement(

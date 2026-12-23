@@ -1,0 +1,531 @@
+"""phaze-vecbf: the destination validator at every boundary a proposal crosses.
+
+Review R1 F6: a real task moved ``live_set.flac`` to "Artist - Live Set.mp3" and ``other.ogg`` to
+"sub/dir/Artist - Other" and reported success; the extension rule lived only in the LLM prompt.
+Review R5 F3: ``PATCH /proposals/{id}/edit`` accepted a 300-character name, a 270-byte CJK name,
+``.exe``, no extension, a leading dot, SMB-illegal characters and folder ``.phaze-quarantine/x``.
+
+Operator decisions (epic phaze-9sftf, 2026-12-14): "Match or alias" for the extension, and "Block
+at approve" for rows already stored -- they stay, show their violation, and cannot be approved or
+dispatched. Every test here runs against real PostgreSQL; the agent test runs on a real directory.
+"""
+
+from __future__ import annotations
+
+import html
+import re
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+import uuid
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select, text
+
+from phaze.models.agent import Agent
+from phaze.models.file import FileRecord
+from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.services import execution_dispatch
+from phaze.services.destination_audit import audit_destinations
+from phaze.services.destination_validation import InvalidDestinationError
+from phaze.services.execution_dispatch import claim_approved_proposals, get_approved_proposals_grouped_by_agent
+from phaze.services.proposal import store_proposals
+from phaze.services.proposal_parsing import BatchProposalResponse, FileProposalResponse
+from phaze.services.proposal_persistence import DESTINATION_VIOLATIONS_KEY, store_proposals as store_proposals_with
+from phaze.services.proposal_queries import ProposalReviewToken, bulk_approve_selected_with_tokens, preview_bulk_approval_page, proposal_review_digest
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from httpx import AsyncClient
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _agent(session: AsyncSession) -> None:
+    """The live agent every seeded file belongs to (``files.agent_id`` is a foreign key)."""
+    session.add(Agent(id="agent-a", name="agent-a", scan_roots=["/music"]))
+    await session.commit()
+
+
+async def _file(session: AsyncSession, name: str, *, agent_id: str = "agent-a") -> uuid.UUID:
+    file_id = uuid.uuid4()
+    session.add(
+        FileRecord(
+            id=file_id,
+            sha256_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            original_path=f"/music/in/{name}",
+            original_filename=name,
+            current_path=f"/music/in/{name}",
+            file_type=name.rsplit(".", 1)[-1],
+            file_size=1_000,
+            agent_id=agent_id,
+        )
+    )
+    await session.flush()
+    return file_id
+
+
+async def _proposal(
+    session: AsyncSession,
+    *,
+    source: str = "live_set.flac",
+    proposed_filename: str = "Artist - Live Set.flac",
+    proposed_path: str | None = "performances/artists/Artist",
+    status: ProposalStatus = ProposalStatus.PENDING,
+    confidence: float = 0.95,
+    agent_id: str = "agent-a",
+) -> SimpleNamespace:
+    """Seed a file + proposal straight into the table, the way a row stored before the rules existed looks."""
+    file_id = await _file(session, f"{uuid.uuid4().hex[:6]}-{source}", agent_id=agent_id)
+    proposal = RenameProposal(
+        id=uuid.uuid4(),
+        file_id=file_id,
+        proposed_filename=proposed_filename,
+        proposed_path=proposed_path,
+        confidence=confidence,
+        status=status.value,
+    )
+    session.add(proposal)
+    await session.commit()
+    return SimpleNamespace(id=proposal.id, file_id=file_id)
+
+
+async def _row(session: AsyncSession, proposal_id: uuid.UUID) -> RenameProposal:
+    session.expire_all()
+    return (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
+
+
+async def _token(session: AsyncSession, proposal_id: uuid.UUID) -> ProposalReviewToken:
+    from sqlalchemy.orm import selectinload
+
+    session.expire_all()
+    row = (
+        await session.execute(select(RenameProposal).options(selectinload(RenameProposal.file)).where(RenameProposal.id == proposal_id))
+    ).scalar_one()
+    return ProposalReviewToken(row.id, row.updated_at, proposal_review_digest(row))
+
+
+# --- store: the LLM persistence path ----------------------------------------------------------
+
+
+async def test_the_llm_path_stores_an_invalid_proposal_unaltered_and_flagged_and_it_is_not_approvable(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """Review R1 F6's two proposals, through ``store_proposals``: stored as written, flagged, blocked."""
+    flac = await _file(session, "live_set.flac")
+    ogg = await _file(session, "other.ogg")
+    good = await _file(session, "good.mp3")
+    await session.commit()
+    batch = BatchProposalResponse(
+        proposals=[
+            FileProposalResponse(file_index=0, proposed_filename="Artist - Live Set.mp3", confidence=0.99, reasoning="r"),
+            FileProposalResponse(file_index=1, proposed_filename="sub/dir/Artist - Other", confidence=0.99, reasoning="r"),
+            FileProposalResponse(file_index=2, proposed_filename="Artist - Good.mp3", confidence=0.99, reasoning="r", proposed_path="music/Artist"),
+        ]
+    )
+
+    stored = await store_proposals(session, [str(flac), str(ogg), str(good)], batch, [{}, {}, {}])
+    await session.commit()
+
+    assert stored == 3
+    rows = {row.file_id: row for row in (await session.execute(select(RenameProposal))).scalars()}
+    # Unaltered: the model's own values, never silently "fixed".
+    assert rows[flac].proposed_filename == "Artist - Live Set.mp3"
+    assert rows[ogg].proposed_filename == "sub/dir/Artist - Other"
+    assert rows[flac].status == ProposalStatus.PENDING
+    # Flagged with the rules each one broke.
+    assert rows[flac].context_used[DESTINATION_VIOLATIONS_KEY] == ["filename.extension_changed"]
+    assert rows[ogg].context_used[DESTINATION_VIOLATIONS_KEY] == ["filename.separator", "filename.extension_missing"]
+    assert DESTINATION_VIOLATIONS_KEY not in rows[good].context_used
+
+    flac_id, good_id = rows[flac].id, rows[good].id
+
+    # Not approvable: the single approve refuses it, naming the rule.
+    flac_row = await _row(session, flac_id)
+    response = await client.patch(f"/proposals/{flac_row.id}/approve", data={"expected_updated_at": flac_row.updated_at.isoformat()})
+    assert response.status_code == 409
+    assert "changes the extension to .mp3; it must stay .flac" in response.json()["detail"]
+    assert (await _row(session, flac_row.id)).status == ProposalStatus.PENDING
+    # ...and bulk approval excludes it while the valid row still goes through.
+    applied = await bulk_approve_selected_with_tokens(session, [await _token(session, flac_id), await _token(session, good_id)])
+    assert [token.proposal_id for token in applied] == [good_id]
+
+
+async def test_a_rerun_that_fixes_the_proposal_clears_the_flag(session: AsyncSession) -> None:
+    flac = await _file(session, "live_set.flac")
+    await session.commit()
+    bad = BatchProposalResponse(proposals=[FileProposalResponse(file_index=0, proposed_filename="Live Set.mp3", confidence=0.9, reasoning="r")])
+    fixed = BatchProposalResponse(proposals=[FileProposalResponse(file_index=0, proposed_filename="Live Set.flac", confidence=0.9, reasoning="r")])
+
+    await store_proposals(session, [str(flac)], bad, [{}])
+    await store_proposals(session, [str(flac)], fixed, [{}])
+    await session.commit()
+
+    row = (await session.execute(select(RenameProposal).where(RenameProposal.file_id == flac))).scalar_one()
+    assert row.proposed_filename == "Live Set.flac"
+    assert DESTINATION_VIOLATIONS_KEY not in row.context_used
+
+
+# --- edit ---------------------------------------------------------------------------------------
+
+
+_REVIEW_R5_F3 = [
+    pytest.param("filename", "a" * 295 + ".flac", "is 300 bytes", id="300-char-name"),
+    pytest.param("filename", "音" * 88 + ".flac", "is 269 bytes", id="cjk-over-budget"),
+    pytest.param("filename", "Artist - Set.exe", "changes the extension to .exe", id="exe"),
+    pytest.param("filename", "Artist - Set", "has no extension", id="no-extension"),
+    pytest.param("filename", ".Artist - Set.flac", "starts with a dot", id="leading-dot"),
+    pytest.param("filename", 'Artist: Set? "Live" <1>|*.flac', "Windows clients cannot use over SMB", id="smb-illegal"),
+    pytest.param("filename", "sub/dir/Artist.flac", "contains '/'", id="slash"),
+    pytest.param("path", ".phaze-quarantine/x", "which phaze reserves for itself", id="quarantine-folder"),
+    pytest.param("path", "/etc/cron.d", "is absolute", id="absolute-folder"),
+    pytest.param("path", "music/../../elsewhere", "contains '..'", id="parent-folder"),
+]
+
+
+@pytest.mark.parametrize(("facet", "value", "named"), _REVIEW_R5_F3)
+async def test_edit_refuses_each_invalid_value_with_the_named_violation(
+    client: AsyncClient, session: AsyncSession, facet: str, value: str, named: str
+) -> None:
+    proposal = await _proposal(session)
+    before = await _row(session, proposal.id)
+    snapshot = (before.proposed_filename, before.proposed_path, before.updated_at)
+
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": value, "facet": facet})
+
+    assert response.status_code == 400
+    assert named in response.json()["detail"]
+    after = await _row(session, proposal.id)
+    assert (after.proposed_filename, after.proposed_path, after.updated_at) == snapshot
+
+
+async def test_edit_accepts_a_case_only_extension_change_and_an_alias(client: AsyncClient, session: AsyncSession) -> None:
+    flac = await _proposal(session)
+    jpeg = await _proposal(session, source="cover.jpeg", proposed_filename="Cover.jpeg")
+
+    assert (await client.patch(f"/proposals/{flac.id}/edit", data={"proposed": "Artist - Live Set.FLAC", "facet": "filename"})).status_code == 200
+    assert (await client.patch(f"/proposals/{jpeg.id}/edit", data={"proposed": "Cover.jpg", "facet": "filename"})).status_code == 200
+    assert (await _row(session, flac.id)).proposed_filename == "Artist - Live Set.FLAC"
+    assert (await _row(session, jpeg.id)).proposed_filename == "Cover.jpg"
+
+
+async def test_edit_repairs_an_invalid_stored_row_one_facet_at_a_time(client: AsyncClient, session: AsyncSession) -> None:
+    proposal = await _proposal(session, proposed_filename="Live.mp3", proposed_path=".phaze-quarantine/x")
+
+    fixed_name = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "Live.flac", "facet": "filename"})
+    assert fixed_name.status_code == 200
+    assert "Blocked:" in fixed_name.text  # the folder still breaks a rule, and the row says so
+    fixed_path = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "performances/artists/Artist", "facet": "path"})
+    assert fixed_path.status_code == 200
+    assert "Blocked:" not in fixed_path.text
+
+    row = await _row(session, proposal.id)
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    assert response.status_code == 200
+    assert (await _row(session, proposal.id)).status == ProposalStatus.APPROVED
+
+
+async def test_edit_of_a_missing_proposal_is_404(client: AsyncClient) -> None:
+    response = await client.patch(f"/proposals/{uuid.uuid4()}/edit", data={"proposed": "x.flac", "facet": "filename"})
+    assert response.status_code == 404
+
+
+# --- approve ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("proposed_filename", "proposed_path", "named"),
+    [
+        ("Artist - Live Set.mp3", "music/Artist", "it must stay .flac"),
+        ("Artist - Live Set.flac", ".phaze-quarantine/x", "which phaze reserves for itself"),
+        ("Artist - Live Set.flac", "/etc/cron.d", "is absolute"),
+    ],
+    ids=["extension", "quarantine", "absolute"],
+)
+async def test_approve_refuses_an_invalid_stored_row_with_the_named_violation(
+    client: AsyncClient, session: AsyncSession, proposed_filename: str, proposed_path: str, named: str
+) -> None:
+    proposal = await _proposal(session, proposed_filename=proposed_filename, proposed_path=proposed_path)
+    row = await _row(session, proposal.id)
+
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+
+    assert response.status_code == 409
+    assert named in response.json()["detail"]
+    assert "Edit the proposal first" in response.json()["detail"]
+    assert (await _row(session, proposal.id)).status == ProposalStatus.PENDING
+
+
+async def test_approve_of_a_missing_proposal_is_404(client: AsyncClient) -> None:
+    response = await client.patch(f"/proposals/{uuid.uuid4()}/approve", data={"expected_updated_at": "2026-01-01T00:00:00+00:00"})
+    assert response.status_code == 404
+
+
+async def test_bulk_approval_preview_and_write_exclude_an_invalid_row(client: AsyncClient, session: AsyncSession) -> None:
+    valid = await _proposal(session)
+    invalid = await _proposal(session, proposed_filename="Artist - Live Set.mp3")
+
+    preview = await preview_bulk_approval_page(session, None)
+    assert [proposal.id for proposal in preview.proposals] == [valid.id]
+
+    body = (await client.get("/s/rename")).text
+    tokens = [html.unescape(token) for token in re.findall(r'<input(?=[^>]*name="review_tokens")(?=[^>]*value="([^"]+)")[^>]*>', body)]
+    response = await client.patch("/proposals/bulk", data={"action": "approve_eligible", "review_tokens": tokens})
+    assert response.status_code == 200
+    assert (await _row(session, valid.id)).status == ProposalStatus.APPROVED
+    assert (await _row(session, invalid.id)).status == ProposalStatus.PENDING
+
+
+async def test_an_invalid_row_renders_its_violation_and_is_excluded_from_bulk_approval(client: AsyncClient, session: AsyncSession) -> None:
+    invalid = await _proposal(session, proposed_filename="Artist - Live Set.mp3")
+
+    body = (await client.get("/s/rename")).text
+
+    row_start = body.index(f'id="rename-row-{invalid.id}"')
+    checkbox = body[body.rindex("<input", 0, row_start) : row_start]
+    assert "disabled" in checkbox, "the row's bulk checkbox must be disabled"
+    row = body[row_start : row_start + 20_000]
+    assert "data-destination-violations" in row
+    assert "Blocked: The file name changes the extension to .mp3; it must stay .flac." in html.unescape(row)
+    assert "Excluded: the proposed name or folder breaks a rule; edit it before approving." in row
+    assert f'hx-patch="/proposals/{invalid.id}/approve' not in row
+
+
+async def test_an_approved_row_stored_before_the_rules_shows_its_violation(client: AsyncClient, session: AsyncSession) -> None:
+    """ "Block at approve": an existing APPROVED row stays approved, but the Approved tab says why it will not dispatch."""
+    invalid = await _proposal(session, proposed_filename="Artist - Live Set.mp3", status=ProposalStatus.APPROVED)
+
+    body = html.unescape((await client.get("/s/rename?status=approved")).text)
+
+    assert f'id="rename-row-{invalid.id}"' in body
+    assert "Blocked: The file name changes the extension to .mp3; it must stay .flac." in body
+
+
+async def test_a_terminal_row_is_not_judged(session: AsyncSession) -> None:
+    from sqlalchemy.orm import selectinload
+
+    from phaze.services.review_changes import destination_violation_messages
+
+    executed = await _proposal(session, proposed_filename="Artist - Live Set.mp3", status=ProposalStatus.EXECUTED)
+    row = (
+        await session.execute(select(RenameProposal).options(selectinload(RenameProposal.file)).where(RenameProposal.id == executed.id))
+    ).scalar_one()
+    assert destination_violation_messages(row) == []
+
+
+async def test_the_row_swap_after_approve_has_no_approve_button_for_an_invalid_row(client: AsyncClient, session: AsyncSession) -> None:
+    """An undo of a row stored before the rules re-renders it with its violation and without Approve."""
+    invalid = await _proposal(session, proposed_filename="Artist - Live Set.mp3", status=ProposalStatus.APPROVED)
+    row = await _row(session, invalid.id)
+
+    response = await client.patch(
+        f"/proposals/{invalid.id}/undo",
+        data={"expected_updated_at": row.updated_at.isoformat()},
+        headers={"HX-Target": f"rename-row-{invalid.id}"},
+    )
+
+    assert response.status_code == 200
+    assert "Blocked: The file name changes the extension" in html.unescape(response.text)
+    assert f'hx-patch="/proposals/{invalid.id}/approve' not in response.text
+    assert "Excluded: the proposed name or folder breaks a rule" in response.text
+
+
+# --- dispatch -----------------------------------------------------------------------------------
+
+
+async def test_dispatch_leaves_an_invalid_approved_row_unclaimed_and_logs_the_rule(session: AsyncSession, caplog: pytest.LogCaptureFixture) -> None:
+    valid = await _proposal(session, status=ProposalStatus.APPROVED)
+    invalid = await _proposal(session, proposed_filename="Artist - Live Set.mp3", proposed_path="/etc/cron.d", status=ProposalStatus.APPROVED)
+    before = await _row(session, invalid.id)
+    invalid_snapshot = (before.status, before.exec_batch_id, before.updated_at)
+
+    preflight = await get_approved_proposals_grouped_by_agent(session)
+    batch_id = uuid.uuid4()
+    with caplog.at_level("WARNING"):
+        groups = await claim_approved_proposals(session, batch_id)
+    await session.commit()
+
+    assert {item.proposal_id for items in preflight.values() for item in items} == {valid.id}
+    assert {item.proposal_id for items in groups.values() for item in items} == {valid.id}
+    assert (await _row(session, valid.id)).status == ProposalStatus.EXECUTING
+    after = await _row(session, invalid.id)
+    assert (after.status, after.exec_batch_id, after.updated_at) == invalid_snapshot
+    logged = caplog.text
+    assert str(invalid.id) in logged
+    assert "filename.extension_changed" in logged
+    assert "path.absolute" in logged
+
+
+async def test_dispatch_puts_back_a_row_that_broke_a_rule_between_the_read_and_the_claim(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claim validates what it returned too: a row rewritten after the pre-read never ships."""
+    valid = await _proposal(session, status=ProposalStatus.APPROVED)
+    late = await _proposal(session, proposed_filename="Artist - Live Set.mp3", status=ProposalStatus.APPROVED)
+
+    async def _nothing_invalid_yet(_session: AsyncSession) -> dict[uuid.UUID, Any]:
+        return {}
+
+    monkeypatch.setattr(execution_dispatch, "_invalid_approved_ids", _nothing_invalid_yet)
+    batch_id = uuid.uuid4()
+    groups = await claim_approved_proposals(session, batch_id)
+    await session.commit()
+
+    assert {item.proposal_id for items in groups.values() for item in items} == {valid.id}
+    row = await _row(session, late.id)
+    assert row.status == ProposalStatus.APPROVED
+    assert row.exec_batch_id is None
+
+
+# --- agent --------------------------------------------------------------------------------------
+
+
+def _item(proposed_path: str, proposed_filename: str = "Artist - Set.flac") -> ExecuteBatchProposalItem:
+    return ExecuteBatchProposalItem(
+        proposal_id=uuid.uuid4(),
+        file_id=uuid.uuid4(),
+        source_path="unused",
+        proposed_path=proposed_path,
+        proposed_filename=proposed_filename,
+        sha256_hash=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("proposed_path", "code"),
+    [
+        pytest.param("ABSOLUTE", "path.absolute", id="absolute"),
+        pytest.param("../root-b/stolen", "path.parent_component", id="escapes-into-another-scan-root"),
+        pytest.param("music/../..", "path.parent_component", id="escapes-above-the-root"),
+        pytest.param(".phaze-quarantine/x", "path.reserved_folder", id="quarantine"),
+    ],
+)
+def test_resolve_destination_on_the_agent_refuses_an_absolute_or_escaping_folder(tmp_path: Path, proposed_path: str, code: str) -> None:
+    root_a, root_b = tmp_path / "root-a", tmp_path / "root-b"
+    (root_a / "in").mkdir(parents=True)
+    root_b.mkdir()
+    original = root_a / "in" / "set.flac"
+    original.write_bytes(b"set")
+    folder = str(root_b / "stolen") if proposed_path == "ABSOLUTE" else proposed_path
+
+    with pytest.raises(InvalidDestinationError) as caught:
+        LocalFilesystemPrimitives().resolve_destination(_item(folder), original, root_a, [str(root_a), str(root_b)])
+
+    assert [violation.code for violation in caught.value.violations] == [code]
+    assert sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")) == ["root-a", "root-a/in", "root-a/in/set.flac", "root-b"]
+
+
+def test_resolve_destination_on_the_agent_refuses_a_changed_extension(tmp_path: Path) -> None:
+    """Review R1 F6 at the last boundary: live_set.flac is never moved to a .mp3 name."""
+    original = tmp_path / "in" / "live_set.flac"
+    original.parent.mkdir()
+    original.write_bytes(b"set")
+
+    with pytest.raises(InvalidDestinationError, match=r"it must stay \.flac"):
+        LocalFilesystemPrimitives().resolve_destination(_item("Clean", "Artist - Live Set.mp3"), original, tmp_path, [str(tmp_path)])
+
+
+def test_resolve_destination_on_the_agent_accepts_a_valid_destination(tmp_path: Path) -> None:
+    original = tmp_path / "in" / "live_set.flac"
+    original.parent.mkdir()
+    original.write_bytes(b"set")
+
+    resolved = LocalFilesystemPrimitives().resolve_destination(_item("performances/Artist"), original, tmp_path, [str(tmp_path)])
+
+    assert resolved == (tmp_path / "performances" / "Artist" / "Artist - Set.flac").resolve()
+
+
+# --- audit --------------------------------------------------------------------------------------
+
+
+async def test_the_audit_counts_violating_live_proposals_in_a_read_only_transaction(session: AsyncSession) -> None:
+    await _proposal(session)
+    await _proposal(session, proposed_filename="Artist - Live Set.mp3")
+    await _proposal(session, proposed_filename="x.mp3", proposed_path=".phaze-quarantine/x", status=ProposalStatus.APPROVED)
+    await _proposal(session, proposed_filename="Artist - Live Set.mp3", status=ProposalStatus.EXECUTED)  # terminal: not counted
+    before = (await session.execute(text("SELECT count(*), max(updated_at) FROM proposals"))).one()
+    await session.commit()
+
+    async with session.begin():
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        audit = await audit_destinations(session, page_size=2)
+        await session.rollback()
+
+    assert audit.total_checked == 3
+    assert audit.total_violating == 2
+    assert audit.violating == {"pending": 1, "approved": 1}
+    assert audit.by_rule == {"filename.extension_changed": 2, "path.reserved_folder": 1}
+    lines = audit.as_lines()
+    assert "violating: 2" in lines
+    assert "  status approved: 1 of 1" in lines
+    assert "  rule filename.extension_changed: 2" in lines
+    assert (await session.execute(text("SELECT count(*), max(updated_at) FROM proposals"))).one() == before
+
+
+async def test_the_llm_path_judges_a_proposal_for_an_unknown_file_on_everything_but_the_extension(session: AsyncSession) -> None:
+    """A file id with no row (deleted while the model ran) still stores, flagged for every rule it can be judged on."""
+    missing = uuid.uuid4()
+    batch = BatchProposalResponse(proposals=[FileProposalResponse(file_index=0, proposed_filename=".x.exe", confidence=0.9, reasoning="r")])
+    captured: list[dict[str, Any]] = []
+
+    class _Insert:
+        def __init__(self, _model: object) -> None:
+            self.excluded = SimpleNamespace(proposed_filename=None, proposed_path=None, confidence=None, context_used=None, reason=None)
+
+        def values(self, **row: Any) -> _Insert:
+            captured.append(row)
+            return self
+
+        def on_conflict_do_update(self, **_kwargs: Any) -> object:
+            return select(text("1"))
+
+    await store_proposals_with(session, [str(missing)], batch, [{}], insert_factory=_Insert, clamp_confidence=lambda value: value)
+
+    assert captured[0]["context_used"][DESTINATION_VIOLATIONS_KEY] == ["filename.leading_dot"]
+
+
+# --- a row deleted between the check and the write ----------------------------------------------
+
+
+async def test_approve_of_a_row_deleted_after_the_destination_check_is_404(
+    client: AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The destination check reads the row first; the guarded UPDATE can still find it gone, and says 404."""
+    from phaze.routers import proposals as proposals_router
+
+    proposal = await _proposal(session)
+    row = await _row(session, proposal.id)
+
+    async def _gone(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(proposals_router, "update_proposal_status", _gone)
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+
+    assert response.status_code == 404
+
+
+async def test_edit_of_a_row_deleted_after_the_destination_check_is_404(
+    client: AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from phaze.routers import proposals as proposals_router
+
+    proposal = await _proposal(session)
+
+    async def _gone(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(proposals_router, "update_proposal_fields", _gone)
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "Artist - Fixed.flac", "facet": "filename"})
+
+    assert response.status_code == 404
+
+
+async def test_an_empty_batch_reads_no_file_paths(session: AsyncSession) -> None:
+    """``store_proposals`` with no file ids stores nothing and issues no path lookup."""
+    stored = await store_proposals(session, [], BatchProposalResponse(proposals=[]), [])
+    assert stored == 0

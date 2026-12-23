@@ -188,7 +188,7 @@ _REMOVED_SINCE_PRE_REFACTOR = {"current_path"}
 # accidental drop of the field still fails loudly. Add to this set ONLY for a field that is new,
 # additive, and recorded on a bead -- never to paper over a real divergence.
 # phaze-vssr1 separates generated confidence warnings from other reasons for live slider copy.
-_ADDED_SINCE_PRE_REFACTOR = {"set_profile", "other_warnings"}
+_ADDED_SINCE_PRE_REFACTOR = {"set_profile", "other_warnings", "violations"}  # violations: phaze-vecbf
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -230,6 +230,8 @@ async def test_changes_review_page_parity(
     # have one, so it must be None on every row, never silently dropped.
     assert all(row["set_profile"] is None for row in new_page.rows)
     assert all(row["other_warnings"] == ["No destination change; the file will be renamed in its current directory."] for row in new_page.rows)
+    # phaze-vecbf: every seeded destination is valid, so no row carries a violation.
+    assert all(row["violations"] == [] for row in new_page.rows)
     assert _rekey(old_page.rows) == _strip_added(new_page.rows)
 
 

@@ -49,6 +49,7 @@ import uuid
 import structlog
 
 from phaze.services.containment import resolve_contained_twin
+from phaze.services.destination_validation import require_valid_destination
 
 
 if TYPE_CHECKING:
@@ -274,7 +275,18 @@ class LocalFilesystemPrimitives:
         owning_root: Path,
         scan_roots: list[str],
     ) -> Path:
-        """Build and containment-check the absolute destination."""
+        """Check the proposed name and folder, then build and containment-check the absolute destination.
+
+        phaze-vecbf: the controller refuses a destination that breaks a name or folder rule at edit,
+        approval and dispatch; this re-check is the agent's own, before any file is touched. It
+        matters most for ``proposed_path``: joined onto the owning root, an absolute folder replaces
+        the root outright and a ``..`` part climbs out of it -- possibly into ANOTHER scan root, which
+        the containment check below would accept. Raises
+        :class:`~phaze.services.destination_validation.InvalidDestinationError` naming every rule.
+        The byte budget is the one rule left out here: ``check_destination_name_fits`` measures each
+        name against the NAME_MAX of the filesystem it will be created on, which is the real limit.
+        """
+        require_valid_destination(item.proposed_filename, item.proposed_path or None, original.name, name_bytes=False)
         dest_dir = (owning_root / item.proposed_path) if item.proposed_path else original.parent
         resolved, _ = self.resolve_containment(str(dest_dir / item.proposed_filename), scan_roots)
         return resolved

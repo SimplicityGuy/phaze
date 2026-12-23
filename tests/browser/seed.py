@@ -543,14 +543,20 @@ class Seeder:
         ``/execution/start`` runs ``detect_collisions`` before it will dispatch anything, and two
         proposals sharing a destination short-circuit the whole flow into the collision-block
         partial -- which looks, from a test, exactly like a broken Execute button.
+
+        phaze-vecbf (review R3 F20): ``proposed_path`` is the RELATIVE destination DIRECTORY
+        (``schemas/agent_tasks.ExecuteBatchProposalItem``), resolved under the owning scan root.
+        This seed used to store an absolute file path, so every seeded row showed a folder named
+        after a file and the UI was never judged against the real shape. The default name drops
+        the ``<``/``>`` of the placeholder source names, which the destination rules refuse.
         """
         target = file if file is not None else await self.file(filename=filename, agent_id=agent_id)
-        name = proposed_filename or f"Renamed {filename}"
+        name = proposed_filename or f"Renamed {filename.replace('<', '').replace('>', '')}"
         record = RenameProposal(
             id=uuid.uuid4(),
             file_id=target.id,
             proposed_filename=name,
-            proposed_path=proposed_path if proposed_path is not None else f"{ARCHIVE_MOUNT}/organized/{uuid.uuid4().hex[:12]}/{name}",
+            proposed_path=proposed_path if proposed_path is not None else f"organized/{uuid.uuid4().hex[:12]}",
             confidence=confidence,
             status=status.value,
         )
@@ -602,7 +608,9 @@ class Seeder:
             proposal_id=target.id,
             operation=operation,
             source_path=f"{ARCHIVE_MOUNT}/incoming/{filename}",
-            destination_path=target.proposed_path or f"{ARCHIVE_MOUNT}/organized/{filename}",
+            destination_path=f"{ARCHIVE_MOUNT}/{target.proposed_path}/{target.proposed_filename}"
+            if target.proposed_path
+            else f"{ARCHIVE_MOUNT}/organized/{filename}",
             sha256_verified=sha256_verified,
             status=status.value,
             error_message=error_message,
@@ -898,7 +906,7 @@ async def seed_populated(dsn: str, *, with_failures: bool = False) -> None:
                     id=uuid.uuid4(),
                     file_id=file.id,
                     proposed_filename=f"Synthetic Artist - Synthetic Album - {index + 1:02d} Synthetic Title.mp3",
-                    proposed_path=f"{_MATRIX_ARCHIVE_MOUNT}/Synthetic Artist/Synthetic Album/{index + 1:02d}.mp3",
+                    proposed_path="Synthetic Artist/Synthetic Album",
                     confidence=0.94,
                     status=ProposalStatus.PENDING.value,
                 )
