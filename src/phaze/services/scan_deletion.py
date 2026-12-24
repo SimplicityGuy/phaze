@@ -36,11 +36,13 @@ import uuid
 from sqlalchemy import CursorResult, String, cast as sql_cast, delete, exists, func, select
 import structlog
 
+from phaze.enums.cue_write import CueWriteStatus
 from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisBeatGrid, AnalysisEmbedding, AnalysisResult, AnalysisSubwindow, AnalysisWindow
 from phaze.models.cloud_budget import CloudBudget
 from phaze.models.cloud_job import CloudJob
 from phaze.models.companion_content import CompanionContentFeatures
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.discogs_link import DiscogsLink
 from phaze.models.execution import ExecutionLog
@@ -132,6 +134,7 @@ def _file_descendant_steps(file_scope: ColumnElement[bool]) -> list[tuple[str, D
         (AnalysisResult.__tablename__, delete(AnalysisResult).where(AnalysisResult.file_id.in_(files_in_scope))),
         (FileMetadata.__tablename__, delete(FileMetadata).where(FileMetadata.file_id.in_(files_in_scope))),
         (TagWriteLog.__tablename__, delete(TagWriteLog).where(TagWriteLog.file_id.in_(files_in_scope))),
+        (CueWriteLog.__tablename__, delete(CueWriteLog).where(CueWriteLog.file_id.in_(files_in_scope))),
         (
             FileCompanion.__tablename__,
             delete(FileCompanion).where(FileCompanion.media_id.in_(files_in_scope) | FileCompanion.companion_id.in_(files_in_scope)),
@@ -212,6 +215,7 @@ class RetentionBlockedError(Exception):
 _BLOCKER_WORDS: dict[str, str] = {
     "relocated": "already moved by an executed rename",
     "tag_write": "has a tag write recorded or queued",
+    "cue_write": "has a CUE sheet written, queued or failed mid-write",
     "dedup_resolution": "has a resolved duplicate group",
 }
 
@@ -254,6 +258,12 @@ async def scope_retention_blockers(session: AsyncSession, file_scope: ColumnElem
     if tag_writes:
         blockers["tag_write"] = tag_writes
 
+    cue_writes = await session.scalar(
+        select(func.count(func.distinct(CueWriteLog.file_id))).where(CueWriteLog.file_id.in_(in_scope), _cue_write_is_applied_work())
+    )
+    if cue_writes:
+        blockers["cue_write"] = cue_writes
+
     dedup = await session.scalar(
         select(func.count(func.distinct(FileRecord.id))).where(
             file_scope,
@@ -263,6 +273,20 @@ async def scope_retention_blockers(session: AsyncSession, file_scope: ColumnElem
     if dedup:
         blockers["dedup_resolution"] = dedup
     return blockers
+
+
+def _cue_write_is_applied_work() -> ColumnElement[bool]:
+    """A CUE write that touched, or may yet touch, the archive at an operator's request (phaze-bujj6).
+
+    ``written`` put a ``.cue`` file on disk and ``queued`` may still. ``failed`` can too: the agent's
+    exclusive create in ``cue_generator.write_cue_file`` makes the file before it writes the bytes, so
+    a write error there is reported as ``failed`` with an empty or partial ``.vN.cue`` left beside the
+    audio. Deleting any of those rows would lose the only record of an archive write, so all three block,
+    as every ``tag_write_log`` row does. Only ``noop`` is set without touching disk (the newest CUE
+    already held these exact bytes, checked by a read in ``write_cue_file_unless_identical``), so it
+    is machine-derived history that a delete may discard.
+    """
+    return CueWriteLog.status.in_((CueWriteStatus.QUEUED.value, CueWriteStatus.WRITTEN.value, CueWriteStatus.FAILED.value))
 
 
 async def _refuse_if_retained(session: AsyncSession, file_scope: ColumnElement[bool]) -> None:
@@ -428,6 +452,8 @@ async def retention_blockers(session: AsyncSession, file: FileRecord, *, content
       and re-pointing ``original_path`` would overwrite the record of where it came from.
     - ``proposal:<status>``: a proposal an operator approved or rejected (or that was executed).
     - ``tag_write``: phaze wrote tags into this file at an operator's request.
+    - ``cue_write``: phaze wrote, queued or failed writing a CUE sheet beside this file at an
+      operator's request (every ``cue_write_log`` status but ``noop``).
     - ``dedup_resolution``: an operator resolved this file's duplicate group, or picked it as
       another file's keeper -- a changed hash moves it to a different group.
     - ``cloud_job:busy`` (only when ``content_changed``): the OLD bytes are staged or being
@@ -452,6 +478,8 @@ async def retention_blockers(session: AsyncSession, file: FileRecord, *, content
     reasons.extend(f"proposal:{status}" for status in proposal_statuses)
     if await session.scalar(select(exists().where(TagWriteLog.file_id == file.id))):
         reasons.append("tag_write")
+    if await session.scalar(select(exists().where(CueWriteLog.file_id == file.id, _cue_write_is_applied_work()))):
+        reasons.append("cue_write")
     if await session.scalar(select(exists().where((DedupResolution.file_id == file.id) | (DedupResolution.canonical_file_id == file.id)))):
         reasons.append("dedup_resolution")
     if content_changed and await session.scalar(select(exists().where(FileRecord.id == file.id, cloud_busy_clause()))):

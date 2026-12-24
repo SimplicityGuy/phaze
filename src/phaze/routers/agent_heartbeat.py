@@ -116,11 +116,15 @@ async def post_heartbeat(
     # here keeps THAT beat's stored shape byte-identical to before this bead, with no stray
     # `effective_config: null` key.
     omit_effective_config: set[str] = set() if body.effective_config is not None else {"effective_config"}
-    if body.selected_cue_v1 is None:
-        omit_effective_config.add("selected_cue_v1")
+    # Optional capabilities (selected_cue_v1; phaze-bujj6 cue_write_log_v1): absent ones are left out
+    # of storage, and each present one is stamped with its receipt time so a stale claim expires.
+    for capability in ("selected_cue_v1", "cue_write_log_v1"):
+        if getattr(body, capability) is None:
+            omit_effective_config.add(capability)
     stored_status = body.model_dump(exclude=omit_effective_config)
-    if body.selected_cue_v1 is not None:
-        stored_status["selected_cue_v1_received_at"] = datetime.now(UTC).isoformat()
+    for capability in ("selected_cue_v1", "cue_write_log_v1"):
+        if getattr(body, capability) is not None:
+            stored_status[f"{capability}_received_at"] = datetime.now(UTC).isoformat()
     if body.lane is None:
         # `exclude={"lane", ...}` keeps the stored shape byte-identical to the pre-phaze-30fo
         # payload rather than adding a `lane: null` key. An unlaned agent's last_status

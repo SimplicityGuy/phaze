@@ -22,6 +22,7 @@ from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisBeatGrid, AnalysisEmbedding, AnalysisResult, AnalysisSubwindow, AnalysisWindow
 from phaze.models.cloud_budget import CloudBudget
 from phaze.models.cloud_job import CloudJob, CloudJobStatus
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
@@ -109,6 +110,9 @@ async def test_retention_blockers_names_every_operator_reviewed_kind(session: As
             RenameProposal(file_id=record.id, proposed_filename="x.mp3", status=ProposalStatus.APPROVED.value),
             RenameProposal(file_id=record.id, proposed_filename="y.mp3", status=ProposalStatus.REJECTED.value),
             TagWriteLog(file_id=record.id, before_tags={}, after_tags={}, source="metadata", status="completed"),
+            CueWriteLog(
+                file_id=record.id, content_sha256="e" * 64, status="written", cue_path="/m/x.cue", cue_version=1, written_at=datetime.now(UTC)
+            ),
             DedupResolution(file_id=other.id, canonical_file_id=record.id),
         ]
     )
@@ -119,6 +123,7 @@ async def test_retention_blockers_names_every_operator_reviewed_kind(session: As
         "proposal:approved",
         "proposal:rejected",
         "tag_write",
+        "cue_write",
         "dedup_resolution",
     ]
 

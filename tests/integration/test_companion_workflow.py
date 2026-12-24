@@ -325,7 +325,7 @@ async def test_captured_cue_native_mapping_real_broker_authenticated_write(
             assert "INDEX 01 00:02:02" in other.content
         beat = await authenticated_client.post(
             "/api/internal/agent/heartbeat",
-            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True},
+            json={"agent_version": "test", "worker_pid": 1, "queue_depth": 0, "lane": "meta", "selected_cue_v1": True, "cue_write_log_v1": True},
         )
         assert beat.status_code == 204
         artifact = await build_selected_cue_artifact(session, media.id)

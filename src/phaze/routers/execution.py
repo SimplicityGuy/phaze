@@ -57,6 +57,7 @@ from phaze.routers.agent_exec_batches import (
 from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
+from phaze.services.cue_writer import get_recent_cue_writes
 from phaze.services.execution_dispatch import (
     claim_approved_proposals,
     count_revoked_skipped_proposals,
@@ -809,6 +810,8 @@ async def build_audit_log_context(
         "sort": sort_state,
         "proposal_ready_count": proposal_ready_count,
         "tagwrite_history_links": await get_recent_completed_tagwrite_links(session),
+        # phaze-bujj6 (review R5 F5): CUE sheets phaze wrote, skipped as identical, or failed to write.
+        "cue_write_audit": await get_recent_cue_writes(session),
     }
 
 

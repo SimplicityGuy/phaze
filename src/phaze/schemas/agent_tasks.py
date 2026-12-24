@@ -297,6 +297,17 @@ class CueSourceCheck(WirePayload):
     file_id: uuid.UUID
     audio_path: str = Field(max_length=16384)  # DoS bound on one authenticated check, not a Text storage width.
     source_binding: CueSourceBinding
+    # phaze-bujj6: the job's ``cue_write_log`` row. When present the controller also refuses a row
+    # that is no longer ``queued`` (already reported, or not this file's), so a duplicate job never
+    # writes. Omitted from the wire when None: a controller older than this field forbids the key.
+    log_id: uuid.UUID | None = None
+
+    @model_serializer(mode="wrap")
+    def omit_absent_log_id(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = cast("dict[str, Any]", handler(self))
+        if self.log_id is None:
+            result.pop("log_id", None)
+        return result
 
 
 class WriteCueSheetPayload(WirePayload):
@@ -317,6 +328,9 @@ class WriteCueSheetPayload(WirePayload):
     agent_id: str
     audio_path: str
     content: str
+    # phaze-bujj6: the ``cue_write_log`` row this job reports its outcome to. None only for a job
+    # queued by a controller older than that table; such a job writes and reports nothing, as before.
+    log_id: uuid.UUID | None = None
 
     @model_validator(mode="after")
     def one_authority(self) -> "WriteCueSheetPayload":
@@ -329,6 +343,8 @@ class WriteCueSheetPayload(WirePayload):
         result = cast("dict[str, Any]", handler(self))
         if self.source_binding is None:
             result.pop("source_binding", None)
+        if self.log_id is None:
+            result.pop("log_id", None)
         return result
 
 

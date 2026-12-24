@@ -411,7 +411,7 @@ async def delete_scan(
             counts = await delete_scan_cascade(session, batch_id)
         except RetentionBlockedError as exc:
             await session.rollback()
-            alert_message = f"Cannot delete this scan: {describe_blockers(exc.blockers)} carry applied or in-flight work (renames, tag writes or resolved duplicates). Nothing was deleted."
+            alert_message = f"Cannot delete this scan: {describe_blockers(exc.blockers)} carry applied or in-flight work (renames, tag writes, CUE sheets or resolved duplicates). Nothing was deleted."
         else:
             await session.commit()
             logger.info("scan deleted", batch_id=str(batch_id), **counts)

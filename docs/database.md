@@ -27,6 +27,7 @@ by Alembic using the async template (`alembic/`). Mutable operational models use
 | `proposals`           | AI-generated rename/move proposals (`ProposalStatus`)                  |
 | `execution_log`       | Per-proposal execution attempts and terminal status, with source/destination evidence               |
 | `tag_write_log`       | Tag-write lifecycle and audit evidence (before/after tags)  |
+| `cue_write_log`       | One row per CUE sheet generate click: the reviewed content digest, `queued` until the owning agent reports `written`, `noop` (the newest CUE already held these bytes) or `failed`, and the CUE path and version it wrote or matched; at most one `queued` row per file |
 | `file_companions`     | Many-to-many: companion files to media files                          |
 | `companion_junk_review` | The junk-companion review queue, audit trail and tombstone: one row per proposal to quarantine one companion, keyed on `(agent_id, original_path, sha256_hash)`, with no foreign key so it outlives the `files` row  |
 | `companion_content_features` | What each companion file contains, read on its agent: encoding, media references, tracklist flag, junk class, content fingerprint (1:1 with `files`, `ON DELETE CASCADE`; companion feature extraction) |
@@ -204,6 +205,9 @@ from its output tables (`metadata`, `analysis`, `proposals`,
   server-computed proposal has zero changes; the idempotency anti-join evicts it from the
   candidate window so it can never starve qualifying files). The column is a plain
   `String(20)` (no PG enum / CHECK), so adding a member needs no migration.
+- `CueWriteStatus` (`enums/cue_write.py`, re-exported from `cue_write_log.py`): `queued`, `written`, `failed`,
+  `noop`. Unlike `tag_write_log`, the column is CHECKed (`ck_cue_write_log_known_status`), so adding a
+  member needs a migration.
 - `ExecutionStatus` is defined in `src/phaze/enums/execution.py` and re-exported from
   `models/execution.py`.
 
@@ -250,10 +254,10 @@ just show-db-history         # Show migration history (alembic history)
 `src/phaze/models/__init__.py` so Alembic can discover them. New migrations now build on top
 of the `039` baseline rather than the retired `001`-`039` chain.
 
-### Post-baseline chain (040-103)
+### Post-baseline chain (040-104)
 
-`alembic/versions/` holds **65** files: the `039` baseline plus a linear chain to the current
-head, **`103`**.
+`alembic/versions/` holds **66** files: the `039` baseline plus a linear chain to the current
+head, **`104`**.
 
 | Rev | Change |
 |-----|--------|
@@ -320,7 +324,8 @@ head, **`103`**.
 | `100` | Add `ix_provider_observations_cue`, a partial index on `provider_source_observations (id) WHERE payload ->> 'source_format' = 'cue'`, built `CONCURRENTLY`: the CUE test the cloud staging walk applies per candidate is answered from the index instead of detoasting every observation's `payload` |
 | `101` | Add nullable `analysis.decodable_duration_sec`: the seconds of audio that decode, set only when an mp3's stream turns undecodable before its header-estimated duration (the window totals are then counted over it); `NULL` for every file that decodes to its end and for every existing row. `metadata.duration` keeps the estimate |
 | `102` | Add `cloud_job.reanalysis`, a `NOT NULL` boolean defaulting to `false`: `true` on a cloud hold that `phaze backfill reanalyze-completed` wrote, so its `--cancel` releases exactly its own holds; `false` for every other writer and every existing row |
-| `103` | Add nullable `proposals.exec_batch_id` (the Execute batch that claimed the row when `POST /execution/start` moved it `approved -> executing`) and `ix_proposals_exec_batch_id`, built `CONCURRENTLY` with the INVALID-leftover self-heal; the column is added `IF NOT EXISTS` so a re-run after an interrupted build reaches that self-heal. `NULL` on every existing row. The `executing` status itself needs no DDL (`proposals.status` is a bare `String(20)`) — **head** |
+| `103` | Add nullable `proposals.exec_batch_id` (the Execute batch that claimed the row when `POST /execution/start` moved it `approved -> executing`) and `ix_proposals_exec_batch_id`, built `CONCURRENTLY` with the INVALID-leftover self-heal; the column is added `IF NOT EXISTS` so a re-run after an interrupted build reaches that self-heal. `NULL` on every existing row. The `executing` status itself needs no DDL (`proposals.status` is a bare `String(20)`) |
+| `104` | Create `cue_write_log` (one row per CUE generate click; `file_id` FK to `files`, CHECKed status and outcome columns, `uq_cue_write_log_one_queued_per_file` partial unique index on `file_id WHERE status = 'queued'`); a new table, so it starts empty and existing tables are untouched — **head** |
 
 **Five migrations in this chain (`048`, `050`, `058`, `081`, `097`) build an index `CREATE INDEX
 CONCURRENTLY` on an autocommit connection rather than an ordinary `op.create_index`; each shares
@@ -345,8 +350,8 @@ to `head`) can be several revisions ahead of production. Check the live position
 ## Focused relationship views
 
 The overview above selects the core file facts. These views show related records without
-claiming to be a complete physical-schema export. Current ORM metadata declares **48 tables
-and 50 foreign keys**. Selected fields are shown; unlinked identifiers do not imply a SQL
+claiming to be a complete physical-schema export. Current ORM metadata declares **49 tables
+and 51 foreign keys**. Selected fields are shown; unlinked identifiers do not imply a SQL
 constraint. Provider observations and selection events preserve evidence; mutable work,
 memberships and read-cache rows have different lifetimes.
 

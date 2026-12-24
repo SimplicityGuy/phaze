@@ -35,8 +35,9 @@
 {% call ws.workspace(title=page_name('audit')) %}
 <div class="px-4 pt-4 sm:px-6" id="audit-scope-description">
     <p class="text-sm text-gray-600 dark:text-gray-300">Records approved file rename and move execution, including verification and failures.</p>
-    <p class="mt-1 text-xs text-muted ">Tag writes and undo actions do not appear in this execution table. Their recorded events are in each file's History; use the completed tag-write links below.</p>
+    <p class="mt-1 text-xs text-muted ">Tag writes and undo actions do not appear in this execution table. Their recorded events are in each file's History; use the completed tag-write links below. CUE sheet writes are listed separately, below those links.</p>
     {% include "record/_tagwrite_history_links.html" %}
+    {% include "execution/partials/_cue_write_log.html" %}
 </div>
 <div id="audit-content" class="pb-6" aria-describedby="audit-scope-description">
 {% include "execution/partials/filter_tabs.html" %}

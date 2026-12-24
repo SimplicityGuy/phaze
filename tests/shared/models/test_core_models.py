@@ -40,6 +40,7 @@ def test_all_tables_defined() -> None:
         "tracklist_tracks",
         "discogs_links",
         "tag_write_log",
+        "cue_write_log",  # phaze-bujj6: one row per CUE generate click (migration 104)
         "pipeline_stage_control",
         "scheduling_ledger",
         "cloud_job",

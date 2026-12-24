@@ -84,7 +84,12 @@ async def _seed_generatable_selection(session: AsyncSession, agent: Agent, curre
         media,
         cue_sheet(("Track Artist 1", "Track Title 1", "10:00:00"), ("Track Artist 2", "Track Title 2", "20:00:00"), performer="DJ Example"),
     )
-    agent.last_status = {"lanes": {"meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": datetime.now(UTC).isoformat()}}}
+    now = datetime.now(UTC).isoformat()
+    agent.last_status = {
+        "lanes": {
+            "meta": {"selected_cue_v1": True, "selected_cue_v1_received_at": now, "cue_write_log_v1": True, "cue_write_log_v1_received_at": now}
+        }
+    }
     await session.commit()
     return media
 

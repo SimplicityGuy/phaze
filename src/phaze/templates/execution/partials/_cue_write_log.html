@@ -1,0 +1,31 @@
+{# phaze-bujj6 (review R5 F5): every CUE sheet generate click, with what the agent did about it.
+   A CUE write is the one archive write outside the execution table, so it gets its own list: the
+   newest rows of cue_write_log, every status. Context: cue_write_audit (services/cue_writer.py
+   get_recent_cue_writes), from routers/execution.py build_audit_log_context. #}
+{% set cue_status_labels = {'queued': 'Queued', 'written': 'Written', 'noop': 'Unchanged, no new file', 'failed': 'Failed'} %}
+<section data-cue-write-log class="mt-4 rounded-lg border border-gray-200 p-4 dark:border-phaze-border">
+    <h2 class="text-sm font-medium">CUE sheet writes</h2>
+    <p class="mt-1 text-xs text-muted">The most recent requests to write a CUE sheet beside a recording, newest first. "Unchanged" means the newest CUE sheet already had the same contents, so no new version was written.</p>
+    {% if cue_write_audit.degraded %}
+        <p role="status" class="mt-3 text-sm text-muted">CUE sheet writes could not be loaded.</p>
+    {% elif cue_write_audit.rows %}
+        <ul class="mt-3 space-y-2 text-sm">
+        {% for entry in cue_write_audit.rows %}
+            <li data-cue-write-row="{{ entry.id }}" data-cue-write-status="{{ entry.status }}" class="flex flex-col gap-y-1">
+                <span class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <a href="/files/{{ entry.file_id }}#history" class="min-w-0 break-words text-link hover:underline">{{ entry.original_filename }}</a>
+                    <span class="text-xs text-muted">{{ cue_status_labels.get(entry.status, entry.status) }} · queued {{ entry.created_at.strftime('%Y-%m-%d %H:%M:%S') }}{% if entry.written_at %} · reported {{ entry.written_at.strftime('%Y-%m-%d %H:%M:%S') }}{% endif %}</span>
+                </span>
+                {% if entry.cue_path %}
+                    <span class="min-w-0 break-all font-mono text-xs">{{ entry.cue_path }} (version {{ entry.cue_version }})</span>
+                {% endif %}
+                {% if entry.error_message %}
+                    <span class="min-w-0 break-words text-xs text-danger">{{ entry.error_message }}</span>
+                {% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+    {% else %}
+        <p class="mt-3 text-sm text-muted">No CUE sheet writes have been recorded.</p>
+    {% endif %}
+</section>

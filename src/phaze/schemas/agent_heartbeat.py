@@ -143,3 +143,10 @@ class HeartbeatRequest(BaseModel):
     Absent on older agents; absence forbids dispatch of that new payload shape. Optional capability
     is omitted from old-shape heartbeat storage and removed on agent retry to an older controller.
     """
+    cue_write_log_v1: bool | None = None
+    """This lane reports each CUE write's outcome to ``cue_write_log``.
+
+    An older agent forbids the ``log_id`` field the controller now puts on every CUE job, so the
+    controller dispatches a CUE write only to a meta lane that reports this. Same storage and
+    rolling-deploy handling as ``selected_cue_v1``.
+    """

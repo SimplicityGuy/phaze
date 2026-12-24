@@ -114,6 +114,7 @@ _EXPECTED_TABLES = frozenset(
         "companion_content_features",
         # phaze-bk5jp (migration 080): the FK-free junk-companion review queue, audit trail and tombstone.
         "companion_junk_review",
+        "cue_write_log",
         "dedup_resolution",
         "dedup_review_plan",
         "deployments",
@@ -398,6 +399,7 @@ def test_baseline_is_the_only_migration() -> None:
         "101_analysis_decodable_duration.py",
         "102_cloud_job_reanalysis_mark.py",
         "103_proposals_exec_batch_id.py",
+        "104_cue_write_log.py",
     ], f"unexpected chain files resurrected: {chain_files}"
 
 
@@ -429,7 +431,7 @@ async def test_alembic_version_is_head(migrated_engine: AsyncEngine) -> None:
     """A bare ``upgrade head`` lands at the current head (103: the proposals exec_batch_id claim column)."""
     async with migrated_engine.connect() as conn:
         version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert version == "103"
+    assert version == "104"
 
 
 @pytest.mark.asyncio
@@ -863,7 +865,7 @@ async def test_upgrade_downgrade_roundtrip() -> None:
         await asyncio.to_thread(upgrade_to, cfg, "head")
         async with engine.connect() as conn:
             version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-        assert version == "103"
+        assert version == "104"
     finally:
         if engine is not None:
             await engine.dispose()
