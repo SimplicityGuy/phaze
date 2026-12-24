@@ -254,10 +254,10 @@ just show-db-history         # Show migration history (alembic history)
 `src/phaze/models/__init__.py` so Alembic can discover them. New migrations now build on top
 of the `039` baseline rather than the retired `001`-`039` chain.
 
-### Post-baseline chain (040-105)
+### Post-baseline chain (040-106)
 
-`alembic/versions/` holds **67** files: the `039` baseline plus a linear chain to the current
-head, **`105`**.
+`alembic/versions/` holds **68** files: the `039` baseline plus a linear chain to the current
+head, **`106`**.
 
 | Rev | Change |
 |-----|--------|
@@ -326,9 +326,10 @@ head, **`105`**.
 | `102` | Add `cloud_job.reanalysis`, a `NOT NULL` boolean defaulting to `false`: `true` on a cloud hold that `phaze backfill reanalyze-completed` wrote, so its `--cancel` releases exactly its own holds; `false` for every other writer and every existing row |
 | `103` | Add nullable `proposals.exec_batch_id` (the Execute batch that claimed the row when `POST /execution/start` moved it `approved -> executing`) and `ix_proposals_exec_batch_id`, built `CONCURRENTLY` with the INVALID-leftover self-heal; the column is added `IF NOT EXISTS` so a re-run after an interrupted build reaches that self-heal. `NULL` on every existing row. The `executing` status itself needs no DDL (`proposals.status` is a bare `String(20)`) |
 | `104` | Create `cue_write_log` (one row per CUE generate click; `file_id` FK to `files`, CHECKed status and outcome columns, `uq_cue_write_log_one_queued_per_file` partial unique index on `file_id WHERE status = 'queued'`); a new table, so it starts empty and existing tables are untouched |
-| `105` | Add nullable `proposals.exec_started_at`, stamped by the agent's pre-move claim check when it lets a row's move begin; cancelling an Execute batch returns only rows where it is `NULL` to `approved`. Rows already `executing` at upgrade are backfilled as started (their claims were never recorded, so unknown reads as started and cancel leaves them to report); every other row is `NULL`. No index (readers filter by `exec_batch_id` first) — **head** |
+| `105` | Add nullable `proposals.exec_started_at`, stamped by the agent's pre-move claim check when it lets a row's move begin; cancelling an Execute batch returns only rows where it is `NULL` to `approved`. Rows already `executing` at upgrade are backfilled as started (their claims were never recorded, so unknown reads as started and cancel leaves them to report); every other row is `NULL`. No index (readers filter by `exec_batch_id` first) |
+| `106` | Add `ix_files_agent_id_current_path` on `files (agent_id, current_path)`, built `CONCURRENTLY` with the INVALID-leftover self-heal: the agent file upsert looks up every posted path against the rows' current paths, so a scan or watcher event at a moved file's new path updates that file instead of inserting it again. Deliberately not unique: rows sharing a current path can already exist, and must be counted and cleaned up before a constraint is considered — **head** |
 
-**Five migrations in this chain (`048`, `050`, `058`, `081`, `097`) build an index `CREATE INDEX
+**Seven migrations in this chain (`048`, `050`, `058`, `081`, `097`, `103`, `106`) build an index `CREATE INDEX
 CONCURRENTLY` on an autocommit connection rather than an ordinary `op.create_index`; each shares
 the same three load-bearing properties:**
 
