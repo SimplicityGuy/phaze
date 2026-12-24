@@ -362,8 +362,10 @@ async def move_file(
 
     The watcher posts here instead of to the plain upsert when the settled path was reached by a
     paired ``FileMovedEvent``. Rows are looked up on ``(agent_id, original_path)`` for the new path
-    and every previous path, and locked ``FOR UPDATE`` in ``original_path`` order -- the one global
-    order ``upsert_files`` and ``delete_scan_cascade`` already share (phaze-zfxy6).
+    and every previous path (plus any row whose ``current_path`` is the new path), and locked ``FOR
+    UPDATE`` in ``original_path`` order -- the one global order ``upsert_files`` and
+    ``delete_scan_cascade`` already share (phaze-zfxy6) -- after the path locks of every one of those
+    paths (``services/file_path_locks.py``, phaze-g6is1).
 
     - **No row at any previous path** (rsync's temp name, or a file never posted under its old
       name): ``file`` is upserted exactly as ``upsert_files`` would. Outcome ``upserted``.

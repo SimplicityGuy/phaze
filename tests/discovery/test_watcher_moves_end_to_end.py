@@ -240,6 +240,14 @@ async def _report(poster: Poster, proposal_id: uuid.UUID, new: Path) -> Proposal
     )
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason=(
+        "FSEvents (macOS) reports no event for a hard link's new name -- measured: os.link then os.unlink gave only the "
+        "source's modified and deleted events. Deployed agents run inotify (Linux), which reports the link as created; "
+        "the on_created test below covers every platform"
+    ),
+)
 @pytest.mark.parametrize("report_first", [True, False], ids=["report-then-watch", "watch-then-report"])
 async def test_an_executed_move_seen_by_the_watcher_keeps_one_row(
     tmp_path: Path,
@@ -255,8 +263,6 @@ async def test_an_executed_move_seen_by_the_watcher_keeps_one_row(
     ``os.unlink`` produced only the source's modified and deleted events -- so a macOS watcher never
     posts the destination, and the test below drives the same handler with the event inotify sends.
     """
-    if not sys.platform.startswith("linux"):
-        pytest.skip("FSEvents reports no event for a hard link's new name; the on_created test below covers this platform")
     agent, _token = seed_test_agent
     poster = await _live_poster(session, agent, authenticated_client)
     debouncer = Debouncer()
