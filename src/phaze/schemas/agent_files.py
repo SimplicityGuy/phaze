@@ -58,6 +58,10 @@ class FileUpsertResponse(BaseModel):
     upserted: int
     inserted: int
     enqueued: int
+    # phaze-g6is1: rows at a posted path whose content changed on disk but that were KEPT with their
+    # recorded hash and state, because they carry reviewed state (the upsert route's log names the
+    # reasons). Defaults to 0 so an agent reading an older controller's reply still parses it.
+    content_held: int = 0
 
 
 MOVE_LINEAGE_MAX: int = 4

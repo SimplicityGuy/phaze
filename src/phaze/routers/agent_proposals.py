@@ -41,6 +41,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
+from phaze.services.file_path_locks import point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
 
 
@@ -231,6 +232,7 @@ async def patch_proposal_state(
 
     response_file_state: str | None = None
     response_current_path: str | None = None
+    duplicates_retired = duplicates_kept = 0
 
     if body.file_state is not None and file_record is not None:
         # SIDECAR-03 cutover: the proposal outcome is NO LONGER mirrored into the FileRecord row's state.
@@ -243,7 +245,10 @@ async def patch_proposal_state(
         # what let this ship.
         response_file_state = body.file_state
         if body.current_path is not None:
-            file_record.current_path = body.current_path
+            # phaze-g6is1: under the path lock the agent file upsert also takes, so a scan or watcher post
+            # of the destination that raced this move cannot leave a second row there.
+            settled = await point_row_at_current_path(session, file_record, body.current_path)
+            duplicates_retired, duplicates_kept = settled.duplicates_retired, settled.duplicates_kept
             response_current_path = body.current_path
         else:
             response_current_path = file_record.current_path
@@ -256,4 +261,6 @@ async def patch_proposal_state(
         proposal_state=new.value,
         file_state=response_file_state,
         current_path=response_current_path,
+        duplicates_retired=duplicates_retired,
+        duplicates_kept=duplicates_kept,
     )

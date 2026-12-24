@@ -353,7 +353,17 @@ class PhazeAgentClient:
             "/api/internal/agent/files",
             json=payload.model_dump(mode="json"),
         )
-        return FileUpsertResponse.model_validate(response.json())
+        result = FileUpsertResponse.model_validate(response.json())
+        if result.content_held:
+            # phaze-g6is1: the controller kept these rows' recorded hash because they carry reviewed
+            # state; the files on disk no longer match it. Logged here so both the scan and the watcher say so.
+            logger.warning(
+                "agent_api upsert: controller kept the recorded content of moved files whose bytes changed on disk",
+                content_held=result.content_held,
+                chunk_size=len(payload.files),
+                see="the controller log names each file and the reasons",
+            )
+        return result
 
     async def move_file(self, payload: FileMoveRequest) -> FileMoveResponse:
         """POST /api/internal/agent/files/move -- a settled file that arrived by an in-tree move (phaze-oxn2m).
@@ -711,7 +721,16 @@ class PhazeAgentClient:
             f"/api/internal/agent/proposals/{proposal_id}/state",
             json=payload.model_dump(mode="json", exclude_unset=True),
         )
-        return ProposalStateResponse.model_validate(response.json())
+        result = ProposalStateResponse.model_validate(response.json())
+        if result.duplicates_kept:
+            # phaze-g6is1: a scan admitted this move's destination as a second row the controller could not retire.
+            logger.warning(
+                "agent_api proposal state: the moved file's destination is also held by another row; both were kept",
+                proposal_id=str(proposal_id),
+                duplicates_kept=result.duplicates_kept,
+                see="the controller log names the rows and the reasons",
+            )
+        return result
 
     async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: ProposalExecutionClaim) -> None:
         """POST /api/internal/agent/proposals/{id}/claim -- is this proposal still claimed for this batch? (phaze-hbfms).
