@@ -218,3 +218,34 @@ async def test_an_execution_that_finishes_with_failures_reports_them_and_still_c
     assert len(stream_requests) == 1, (
         f"complete_with_errors left the stream reconnecting ({len(stream_requests)} requests) — only 'complete' closes it"
     )
+
+
+async def test_cancelling_a_running_batch_goes_through_its_dialog_and_a_new_start_dispatches(page: Any, seed: Any) -> None:
+    """phaze-o63kv (review R1 F3): the batch card's Cancel opens an in-product dialog; confirming frees Execute again.
+
+    The seeded batch's job never runs (no agent consumes it), which is exactly the stuck batch the
+    finding describes: before cancel, a second Execute would have been refused for 24 hours.
+    """
+    await seed.approved_proposals(2)
+    native_dialogs: list[str] = []
+    page.on("dialog", lambda dialog: native_dialogs.append(dialog.type))
+    await open_shell(page, "/s/apply")
+    await _dispatch(page)
+    first = await _batch_id(page)
+
+    await page.locator("#apply-execute-response [data-cancel-batch]").click()
+    dialog = page.locator("#cancel-batch-confirm")
+    await dialog.wait_for(state="visible")
+    assert native_dialogs == [], f"a native browser dialog fired ({native_dialogs})"
+    await dialog.locator("form[hx-post] button").click()
+
+    # HX-Location re-renders the Apply workspace: no running batch, and both proposals ready again.
+    await page.wait_for_function("!document.querySelector('#apply-execute-response [sse-connect]')", timeout=30_000)
+    await settled(page)
+    trigger = page.locator('button[aria-label^="Review and execute"]')
+    assert not await trigger.is_disabled(), "Execute stayed disabled after the batch was cancelled"
+    assert "2 ready to execute" in await page.locator("#stage-workspace").inner_text()
+
+    await _dispatch(page)
+    assert await _batch_id(page) != first
+    assert "Dispatched 2 proposals" in await page.locator("#apply-execute-response").inner_text()

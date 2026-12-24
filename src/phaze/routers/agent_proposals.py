@@ -32,6 +32,7 @@ from typing import Annotated
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
@@ -96,11 +97,15 @@ async def claim_proposal_for_execution(
     403, before any state is read, when the proposal's file belongs to another agent -- the same
     cross-tenant guard as the state PATCH below, so a leaked id cannot be probed by 409 detail.
 
-    This is a read: it changes nothing, so asking twice is harmless. It holds no lock, because the
-    answer only has to stay true until the move, and :data:`phaze.models.proposal.TRANSITIONS` lets
-    nothing but this same job's own report take a row out of ``executing``. A later edge that
-    releases an ``executing`` row while its job may still run (phaze-o63kv) is what this check
-    then catches: the job's next proposal is refused here instead of moved.
+    phaze-o63kv: a 204 is also the moment the row's move BEGINS, so the answer is now a write. One
+    conditional ``UPDATE`` re-asserts every condition above and stamps ``exec_started_at``; cancelling
+    a batch releases only rows where that stamp is NULL. The two statements serialize on the row, so
+    either the claim stamps first (cancel leaves the row ``executing`` and the move finishes and
+    reports), or the cancel releases first (the stamp matches nothing and this answers 409). The
+    stamp is ``COALESCE``-d, so asking again for a row this batch already started -- a retry after a
+    lost response, or an SAQ replay -- is the same 204 with the first stamp kept. Wire shape unchanged:
+    an agent built before this bead parses the same 204 / 409 / 403, and a controller built before it
+    answered the same codes without the stamp (deploy the controller first, as phaze-hbfms says).
     """
     # populate_existing: the verdict is about the row as committed NOW, never an identity-map copy a
     # longer-lived session loaded before a dispatch, release or re-review changed it.
@@ -110,15 +115,40 @@ async def claim_proposal_for_execution(
     file_record = await session.get(FileRecord, proposal.file_id)
     if file_record is None or file_record.agent_id != agent.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="proposal does not belong to authenticated agent")
+    stamped = await session.execute(
+        update(RenameProposal)
+        .where(
+            RenameProposal.id == proposal_id,
+            RenameProposal.status == ProposalStatus.EXECUTING.value,
+            RenameProposal.exec_batch_id == body.batch_id,
+            RenameProposal.proposed_filename == body.proposed_filename,
+            func.coalesce(RenameProposal.proposed_path, "") == body.proposed_path,
+        )
+        .values(exec_started_at=func.coalesce(RenameProposal.exec_started_at, func.now()))
+        .returning(RenameProposal.id)
+    )
+    if stamped.first() is not None:
+        await session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    # Refused: name the reason from the row as committed now (the UPDATE above matched nothing, so it wrote nothing).
+    proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_claim_refusal_reason(proposal, body))
+
+
+def _claim_refusal_reason(proposal: RenameProposal | None, body: ProposalExecutionClaim) -> str:
+    """Why the claim check refused ``proposal``, in the words the agent records on its audit row."""
+    if proposal is None:
+        return "proposal no longer exists"
     if proposal.status != ProposalStatus.EXECUTING.value:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"proposal is {proposal.status}, not executing")
+        return f"proposal is {proposal.status}, not executing"
     if proposal.exec_batch_id != body.batch_id:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposal is claimed by a different batch")
+        return "proposal is claimed by a different batch"
     if proposal.proposed_filename != body.proposed_filename:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposed filename changed since dispatch")
+        return "proposed filename changed since dispatch"
     if (proposal.proposed_path or "") != body.proposed_path:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposed path changed since dispatch")
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return "proposed path changed since dispatch"
+    # The row matched every condition when re-read: it changed between the UPDATE and this read.
+    return "proposal changed while it was being claimed"
 
 
 @router.patch(

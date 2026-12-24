@@ -263,7 +263,7 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
             ~(RenameProposal.id == func.any(bindparam("invalid_proposal_ids", value=list(invalid), type_=ARRAY(PGUUID(as_uuid=True))))),
         )
-        .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, updated_at=func.now())
+        .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, exec_started_at=None, updated_at=func.now())
         .returning(
             RenameProposal.id,
             RenameProposal.created_at,

@@ -83,11 +83,85 @@ async def test_a_row_still_claimed_for_this_batch_and_destination_is_204(session
         first = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
         second = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
     assert (first.status_code, second.status_code) == (204, 204), (first.text, second.text)
-    # A read: asking changes nothing, so asking twice is harmless.
+    # phaze-o63kv: a yes stamps the move's start and changes nothing else, so asking twice is harmless.
     proposal_id = proposal.id
     session.expire_all()
     row = (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
     assert (row.status, row.exec_batch_id) == (ProposalStatus.EXECUTING.value, batch_id)
+    assert row.exec_started_at is not None
+
+
+async def test_a_retried_claim_for_the_same_batch_is_204_and_keeps_the_first_stamp(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
+    """phaze-o63kv: a claim retried after a lost response must not refuse a row this batch already started."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    proposal_id = proposal.id
+    async with _client(session, token) as ac:
+        first = await ac.post(f"/api/internal/agent/proposals/{proposal_id}/claim", json=_body(batch_id))
+        session.expire_all()
+        stamp = (await session.execute(select(RenameProposal.exec_started_at).where(RenameProposal.id == proposal_id))).scalar_one()
+        retried = await ac.post(f"/api/internal/agent/proposals/{proposal_id}/claim", json=_body(batch_id))
+    assert (first.status_code, retried.status_code) == (204, 204), retried.text
+    assert retried.content == b""  # the wire shape agents already parse: an empty 204
+    session.expire_all()
+    assert (await session.execute(select(RenameProposal.exec_started_at).where(RenameProposal.id == proposal_id))).scalar_one() == stamp
+
+
+async def test_a_refused_claim_stamps_nothing(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
+    """The stamp sits in the UPDATE's WHERE: a 409 leaves the row exactly as it was, so a cancel can still release it."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    proposal_id = proposal.id
+    async with _client(session, token) as ac:
+        response = await ac.post(f"/api/internal/agent/proposals/{proposal_id}/claim", json=_body(uuid.uuid4()))
+    assert response.status_code == 409
+    session.expire_all()
+    row = (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
+    assert (row.status, row.exec_batch_id, row.exec_started_at) == (ProposalStatus.EXECUTING.value, batch_id, None)
+
+
+async def test_a_claim_that_lands_after_a_cancel_released_the_row_is_409(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
+    """Cancel first, claim second: the released row is APPROVED, so the claim refuses and the file is not moved."""
+    from phaze.services.execution_cancel import release_unstarted_proposals
+
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    assert await release_unstarted_proposals(session, batch_id) == 1
+    await session.commit()
+    async with _client(session, token) as ac:
+        response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+    assert response.status_code == 409
+    assert response.json()["detail"] == "proposal is approved, not executing"
+
+
+async def test_a_cancel_that_lands_after_the_claim_leaves_the_started_row_executing(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str]
+) -> None:
+    """Claim first, cancel second: the row's move has begun, so cancel leaves it EXECUTING for the agent to report."""
+    from phaze.services.execution_cancel import count_started_proposals, release_unstarted_proposals
+
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    proposal_id = proposal.id
+    async with _client(session, token) as ac:
+        assert (await ac.post(f"/api/internal/agent/proposals/{proposal_id}/claim", json=_body(batch_id))).status_code == 204
+    assert await release_unstarted_proposals(session, batch_id) == 0
+    assert await count_started_proposals(session, batch_id) == 1
+    session.expire_all()
+    row = (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
+    assert (row.status, row.exec_batch_id) == (ProposalStatus.EXECUTING.value, batch_id)
+
+
+def test_a_row_that_matched_on_reread_gets_a_named_reason() -> None:
+    """The refusal reason is read back after the UPDATE matched nothing; a row that changed in between still gets a reason."""
+    batch_id = uuid.uuid4()
+    row = RenameProposal(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, proposed_filename="Artist - Set.mp3", proposed_path=None)
+    reason = agent_proposals._claim_refusal_reason(row, agent_proposals.ProposalExecutionClaim(**_body(batch_id, proposed_path="")))
+    assert reason == "proposal changed while it was being claimed"
 
 
 async def test_a_null_proposed_path_matches_the_empty_string_dispatch_sends(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
