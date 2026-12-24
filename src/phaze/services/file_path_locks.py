@@ -70,8 +70,7 @@ async def lock_file_paths(session: AsyncSession, pairs: Iterable[tuple[str, str]
     Released at commit or rollback. Call it before locking any ``files`` row in the same transaction.
     """
     keys = sorted({lock_key(agent_id, path) for agent_id, path in pairs})
-    if keys:
-        await session.execute(_LOCK_SQL, {"keys": keys, "lock_class": FILE_PATH_LOCK_CLASS})
+    await session.execute(_LOCK_SQL, {"keys": keys, "lock_class": FILE_PATH_LOCK_CLASS})
 
 
 @dataclass(slots=True)

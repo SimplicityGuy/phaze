@@ -292,3 +292,28 @@ async def test_the_execution_report_keeps_a_destination_row_it_cannot_prove_is_t
     rows = {r.id: r for r in await _rows(session)}
     assert set(rows) == {row_id, other_id}, "both rows are kept"
     assert rows[row_id].current_path == _NEW, "the move itself is still recorded"
+
+
+async def test_the_execution_report_leaves_a_row_that_was_moved_away_from_the_destination(client: AsyncClient, session: AsyncSession) -> None:
+    """A row discovered at the destination but since moved elsewhere is not the file there: neither retired nor counted."""
+    await _post(client, _record(_OLD))
+    (row,) = await _rows(session)
+    row_id, agent_id = row.id, row.agent_id
+    proposal_id = await _claimed_proposal(session, row_id)
+    session.add(
+        FileRecord(
+            agent_id=agent_id,
+            sha256_hash=_HASH,
+            original_path=_NEW,
+            original_filename="x.mp3",
+            current_path="/music/archive/x.mp3",
+            file_type="mp3",
+            file_size=4096,
+        )
+    )
+    await session.commit()
+
+    body = await _report_moved(client, proposal_id)
+
+    assert (body["duplicates_retired"], body["duplicates_kept"]) == (0, 0)
+    assert len(await _rows(session)) == 2
