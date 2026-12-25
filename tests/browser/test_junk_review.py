@@ -190,12 +190,17 @@ async def test_a_declined_quarantine_confirmation_queues_nothing(page: Any, seed
 
 
 async def test_the_bulk_quarantine_button_asks_first_and_names_the_checked_groups_files(page: Any, seed: Any) -> None:
-    rows = await seed.junk_group(count=2)
-    sha = rows[0].sha256_hash
-    card = f"#junk-group-{sha}"
+    """The prompt is built at click time: the page loads with nothing checked, and each click names the CURRENT selection.
+
+    An ``x-bind:hx-confirm`` evaluated once at init would say "0 approved copies in 0 selected groups" here.
+    """
+    first = await seed.junk_group(count=2)
+    second = await seed.junk_group(count=1)
+    cards = {rows[0].sha256_hash: f"#junk-group-{rows[0].sha256_hash}" for rows in (first, second)}
     await open_shell(page, "/s/junk")
-    await click_swap(page, f"{card} button:text-is('Approve')")
-    await page.check(f"{card} [data-junk-select]")
+    for card in cards.values():
+        await click_swap(page, f"{card} button:text-is('Approve')")
+    assert await page.locator("[data-junk-select]:checked").count() == 0, "the page must load with nothing checked"
 
     prompts: list[str] = []
 
@@ -204,13 +209,26 @@ async def test_the_bulk_quarantine_button_asks_first_and_names_the_checked_group
         await dialog.dismiss()
 
     page.on("dialog", decline)
-    await page.click("button:text-is('Quarantine approved in selected')")
-    await settled(page)
+    bulk = "button:text-is('Quarantine approved in selected')"
 
+    for card in cards.values():
+        await page.check(f"{card} [data-junk-select]")
+    await page.click(bulk)
+    await settled(page)
     assert len(prompts) == 1
-    assert "Quarantine 2 approved copies in 1 selected group" in prompts[0]
-    assert all(row.original_path in prompts[0] for row in rows)
-    assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must queue nothing"
+    assert "Quarantine 3 approved copies in 2 selected groups" in prompts[0]
+    assert all(row.original_path in prompts[0] for row in (*first, *second))
+
+    await page.uncheck(f"{cards[second[0].sha256_hash]} [data-junk-select]")
+    await page.click(bulk)
+    await settled(page)
+    assert len(prompts) == 2
+    assert "Quarantine 2 approved copies in 1 selected group" in prompts[1], "the prompt must follow the selection at click time"
+    assert all(row.original_path in prompts[1] for row in first)
+    assert second[0].original_path not in prompts[1]
+
+    for card in cards.values():
+        assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must queue nothing"
 
 
 async def test_the_quarantine_button_is_not_beside_undo_at_390_px(page: Any, seed: Any) -> None:

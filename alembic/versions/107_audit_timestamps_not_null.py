@@ -49,8 +49,8 @@ def _null_counts() -> list[tuple[str, str, int]]:
     bind = op.get_bind()
     found = []
     for table, column in COLUMNS:
-        # Identifiers come from the fixed COLUMNS tuple above, never from input.
-        count = bind.execute(sa.text(f"SELECT count(*) FROM {table} WHERE {column} IS NULL")).scalar_one()  # noqa: S608
+        tbl = sa.table(table, sa.column(column))
+        count = bind.execute(sa.select(sa.func.count()).select_from(tbl).where(tbl.c[column].is_(None))).scalar_one()
         if count:
             found.append((table, column, int(count)))
     return found

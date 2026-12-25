@@ -9,6 +9,12 @@
    control that queues the moves -- the operator's 2026-10-07 amendment recorded on phaze-l1j35. Bulk
    acts on the checked cards of THIS page only, all or nothing.
 
+   The bulk quarantine question is built at CLICK time in an htmx:confirm handler (issueRequest only after the
+   operator accepts). An x-bind:hx-confirm would be evaluated once at init, because quarantineQuestion() reads the
+   DOM and no reactive property, so it would name the selection as of page load. The per-group Quarantine button
+   (_junk_group.html) renders its question server-side per card and the card is redrawn on every decision, so it
+   cannot go stale.
+
    #junk-review-status and #junk-bulk-result are the polite live regions every decision response
    writes its outcome into. The bulk buttons gather [data-junk-select] checkboxes -- htmx includes only
    the checked ones. #}
@@ -39,7 +45,7 @@
             <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "reject"}'
                     hx-target="#junk-bulk-result" hx-swap="innerHTML" hx-disabled-elt="this" x-bind:disabled="selected === 0" disabled
                     class="{{ ui.btn('secondary', 'md') }}">Reject selected</button>
-            <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "quarantine"}' x-bind:hx-confirm="quarantineQuestion()"
+            <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "quarantine"}' x-on:htmx:confirm="$event.preventDefault(); if (confirm(quarantineQuestion())) $event.detail.issueRequest(true)"
                     hx-target="#junk-bulk-result" hx-swap="innerHTML" hx-disabled-elt="this" x-bind:disabled="selected === 0" disabled
                     class="{{ ui.btn('destructive', 'md') }}">Quarantine approved in selected</button>
         </div>
