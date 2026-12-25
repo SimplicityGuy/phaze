@@ -93,6 +93,11 @@ class ProposalStateResponse(BaseModel):
     proposal_state: str
     file_state: str | None = None
     current_path: str | None = None
+    # phaze-g6is1: rows a scan or watcher had already admitted at the new current path. Retired when the
+    # same file with nothing reviewed on it; otherwise kept beside the moved row (the controller log says
+    # why). Both default to 0 so an agent reading an older controller's reply still parses it.
+    duplicates_retired: int = 0
+    duplicates_kept: int = 0
 
 
 class ProposalExecutionClaim(BaseModel):

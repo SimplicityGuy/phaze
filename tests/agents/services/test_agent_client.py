@@ -291,6 +291,69 @@ async def test_upsert_files_posts_chunk_and_parses_response(client):  # type: ig
 
 
 @respx.mock
+@pytest.mark.parametrize("content_held", [0, 2])
+async def test_upsert_files_warns_when_the_controller_held_changed_content(client, content_held):  # type: ignore[no-untyped-def]
+    """phaze-g6is1: rows kept with their recorded hash are logged on the agent, for both the scan and the watcher."""
+    import structlog
+
+    from phaze.schemas.agent_files import FileUpsertChunk, FileUpsertRecord
+
+    record = FileUpsertRecord(
+        sha256_hash="0" * 64, original_path="/m/a.mp3", original_filename="a.mp3", current_path="/m/a.mp3", file_type="mp3", file_size=1000
+    )
+    respx.post(f"{_BASE_URL}/api/internal/agent/files").mock(
+        return_value=httpx.Response(200, json={"agent_id": "a1", "upserted": 1, "inserted": 0, "enqueued": 0, "content_held": content_held}),
+    )
+    with structlog.testing.capture_logs() as logs:
+        resp = await client.upsert_files(FileUpsertChunk(files=[record]))
+    assert resp.content_held == content_held
+    held = [entry for entry in logs if entry.get("content_held")]
+    assert [(entry["log_level"], entry["content_held"], entry["chunk_size"]) for entry in held] == ([("warning", 2, 1)] if content_held else [])
+
+
+@respx.mock
+async def test_upsert_files_reads_an_older_controllers_reply_without_content_held(client):  # type: ignore[no-untyped-def]
+    from phaze.schemas.agent_files import FileUpsertChunk, FileUpsertRecord
+
+    record = FileUpsertRecord(
+        sha256_hash="0" * 64, original_path="/m/a.mp3", original_filename="a.mp3", current_path="/m/a.mp3", file_type="mp3", file_size=1000
+    )
+    respx.post(f"{_BASE_URL}/api/internal/agent/files").mock(
+        return_value=httpx.Response(200, json={"agent_id": "a1", "upserted": 1, "inserted": 1, "enqueued": 0}),
+    )
+    assert (await client.upsert_files(FileUpsertChunk(files=[record]))).content_held == 0
+
+
+@respx.mock
+@pytest.mark.parametrize("kept", [0, 1])
+async def test_patch_proposal_state_warns_when_the_destination_row_was_kept(client, kept):  # type: ignore[no-untyped-def]
+    """phaze-g6is1: a second row the controller could not retire at a move's destination is logged on the agent."""
+    import structlog
+
+    from phaze.schemas.agent_proposals import ProposalStatePatch
+
+    proposal_id = uuid.uuid4()
+    respx.patch(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/state").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "proposal_id": str(proposal_id),
+                "proposal_state": "executed",
+                "file_state": "moved",
+                "current_path": "/m/b.mp3",
+                "duplicates_kept": kept,
+            },
+        ),
+    )
+    with structlog.testing.capture_logs() as logs:
+        resp = await client.patch_proposal_state(
+            proposal_id, ProposalStatePatch(proposal_state="executed", file_state="moved", current_path="/m/b.mp3")
+        )
+    assert (resp.duplicates_retired, resp.duplicates_kept) == (0, kept)
+    assert [entry["duplicates_kept"] for entry in logs if "duplicates_kept" in entry] == ([1] if kept else [])
+
+
+@respx.mock
 async def test_put_metadata_uses_path_id_and_parses_response(client):  # type: ignore[no-untyped-def]
     from phaze.schemas.agent_metadata import MetadataWriteRequest, MetadataWriteResponse
 

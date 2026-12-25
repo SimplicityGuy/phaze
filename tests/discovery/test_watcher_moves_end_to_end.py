@@ -18,12 +18,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import os
 import sys
 import time
 from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import select
+from watchdog.events import FileCreatedEvent
 from watchdog.observers import Observer
 
 import phaze.agent_watcher.__main__ as watcher_main
@@ -31,18 +33,24 @@ from phaze.agent_watcher.debouncer import Debouncer
 from phaze.agent_watcher.observer import WatcherEventHandler
 from phaze.agent_watcher.poster import Poster
 from phaze.models.file import FileRecord
+from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scan_batch import ScanBatch, ScanStatus
+from phaze.schemas.agent_proposals import ProposalStatePatch
 from phaze.services.agent_client import PhazeAgentClient
+from phaze.services.dedup import find_duplicate_groups
+from phaze.tasks.scan import scan_directory
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
+    import uuid
 
     from httpx import AsyncClient
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from phaze.models.agent import Agent
+    from phaze.schemas.agent_proposals import ProposalStateResponse
 
 
 pytestmark = pytest.mark.asyncio
@@ -208,3 +216,148 @@ async def test_a_rename_while_the_old_names_post_is_in_flight_still_yields_one_r
 
     rows = await _rows(session)
     assert [row.original_path for row in rows] == [str(new)]
+
+
+async def _execute_move_on_disk(session: AsyncSession, old: Path, new: Path) -> uuid.UUID:
+    """phaze-g6is1: execute's move as the engine does it -- hard link, unlink, then the state PATCH -- with an observer watching.
+
+    The engine never renames, so the watcher sees a NEW file at the destination (and the source going
+    away), not a move. Returns the claimed proposal's id; the caller sends the report with :func:`_report`.
+    """
+    (row,) = await _rows(session)
+    proposal = RenameProposal(file_id=row.id, proposed_filename=new.name, proposed_path=str(new.parent), status=ProposalStatus.EXECUTING)
+    session.add(proposal)
+    await session.commit()
+    proposal_id = proposal.id
+    os.link(old, new)
+    old.unlink()
+    return proposal_id
+
+
+async def _report(poster: Poster, proposal_id: uuid.UUID, new: Path) -> ProposalStateResponse:
+    return await poster._client.patch_proposal_state(
+        proposal_id, ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=str(new))
+    )
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason=(
+        "FSEvents (macOS) reports no event for a hard link's new name -- measured: os.link then os.unlink gave only the "
+        "source's modified and deleted events. Deployed agents run inotify (Linux), which reports the link as created; "
+        "the on_created test below covers every platform"
+    ),
+)
+@pytest.mark.parametrize("report_first", [True, False], ids=["report-then-watch", "watch-then-report"])
+async def test_an_executed_move_seen_by_the_watcher_keeps_one_row(
+    tmp_path: Path,
+    authenticated_client: AsyncClient,
+    seed_test_agent: tuple[Agent, str],
+    session: AsyncSession,
+    report_first: bool,
+) -> None:
+    """phaze-g6is1 (review R2 F2): the watcher's on_created for an applied move's destination updates the moved row.
+
+    Linux only: inotify reports the hard link's new name as a created file, which is what the deployed
+    agents run. FSEvents on macOS reports NO event for it at all -- measured: ``os.link`` then
+    ``os.unlink`` produced only the source's modified and deleted events -- so a macOS watcher never
+    posts the destination, and the test below drives the same handler with the event inotify sends.
+    """
+    agent, _token = seed_test_agent
+    poster = await _live_poster(session, agent, authenticated_client)
+    debouncer = Debouncer()
+    (tmp_path / "incoming").mkdir()
+    (tmp_path / "sorted").mkdir()
+    old, new = tmp_path / "incoming" / "set.mp3", tmp_path / "sorted" / "Artist - Set.mp3"
+
+    async with _watching(tmp_path, debouncer):
+        old.write_bytes(_FINAL)
+        await _until(lambda: debouncer.pending_count() == 1, "the new file to be reported")
+        await _sweep_and_post(debouncer, poster)
+        (first,) = await _rows(session)
+        first_id = first.id
+
+        proposal_id = await _execute_move_on_disk(session, old, new)
+        if report_first:
+            await _report(poster, proposal_id, new)
+        await _until(lambda: str(new) in debouncer._pending, "the hard link at the destination to be reported")
+        assert str(new) in await _sweep_and_post(debouncer, poster)
+        if not report_first:
+            assert len(await _rows(session)) == 2, "the watcher's post landed before the report: a second row, for now"
+            result = await _report(poster, proposal_id, new)
+            assert (result.duplicates_retired, result.duplicates_kept) == (1, 0)
+
+    rows = await _rows(session)
+    assert [(row.id, row.original_path, row.current_path) for row in rows] == [(first_id, str(old), str(new))]
+    assert rows[0].sha256_hash == hashlib.sha256(_FINAL).hexdigest()
+
+
+async def test_a_rescan_after_an_executed_move_keeps_one_row(
+    tmp_path: Path,
+    authenticated_client: AsyncClient,
+    seed_test_agent: tuple[Agent, str],
+    session: AsyncSession,
+) -> None:
+    """phaze-g6is1 (review R2 F2): the real scan task walking the tree after an applied move finds the moved row."""
+    agent, _token = seed_test_agent
+    agent_id = agent.id
+    poster = await _live_poster(session, agent, authenticated_client)
+    (tmp_path / "incoming").mkdir()
+    (tmp_path / "sorted").mkdir()
+    old, new = tmp_path / "incoming" / "set.mp3", tmp_path / "sorted" / "Artist - Set.mp3"
+    old.write_bytes(_FINAL)
+    await poster.post_one(str(old))
+    await _report(poster, await _execute_move_on_disk(session, old, new), new)
+    (moved,) = await _rows(session)
+    moved_id = moved.id
+    batch = ScanBatch(agent_id=agent_id, scan_path=str(tmp_path), status=ScanStatus.RUNNING.value, total_files=0, processed_files=0)
+    session.add(batch)
+    await session.commit()
+    batch_id = batch.id
+
+    result = await scan_directory({"api_client": poster._client}, scan_path=str(tmp_path), batch_id=str(batch_id), agent_id=agent_id)
+
+    assert result == {"status": "completed", "files_posted": 1}
+    rows = await _rows(session)
+    assert [(row.id, row.original_path, row.current_path) for row in rows] == [(moved_id, str(old), str(new))]
+    assert await find_duplicate_groups(session) == []
+
+
+@pytest.mark.parametrize("report_first", [True, False], ids=["report-then-watch", "watch-then-report"])
+async def test_the_watchers_on_created_for_an_executed_moves_destination_keeps_one_row(
+    tmp_path: Path,
+    authenticated_client: AsyncClient,
+    seed_test_agent: tuple[Agent, str],
+    session: AsyncSession,
+    report_first: bool,
+) -> None:
+    """phaze-g6is1: the production handler's ``on_created`` for the destination, on every platform.
+
+    The event is the one inotify sends for ``link()`` (see the Linux-only test above); everything after
+    it -- the handler, the debouncer, the poster and the real routes -- is production code.
+    """
+    agent, _token = seed_test_agent
+    poster = await _live_poster(session, agent, authenticated_client)
+    debouncer = Debouncer()
+    handler = WatcherEventHandler(loop=asyncio.get_running_loop(), debouncer_touch=debouncer.touch, debouncer_move=debouncer.move)
+    (tmp_path / "incoming").mkdir()
+    (tmp_path / "sorted").mkdir()
+    old, new = tmp_path / "incoming" / "set.mp3", tmp_path / "sorted" / "Artist - Set.mp3"
+    old.write_bytes(_FINAL)
+    await poster.post_one(str(old))
+    (first,) = await _rows(session)
+    first_id = first.id
+
+    proposal_id = await _execute_move_on_disk(session, old, new)
+    if report_first:
+        await _report(poster, proposal_id, new)
+    handler.on_created(FileCreatedEvent(src_path=str(new)))
+    await _until(lambda: str(new) in debouncer._pending, "the created event to reach the debouncer")
+    assert await _sweep_and_post(debouncer, poster) == [str(new)]
+    if not report_first:
+        result = await _report(poster, proposal_id, new)
+        assert (result.duplicates_retired, result.duplicates_kept) == (1, 0)
+
+    rows = await _rows(session)
+    assert [(row.id, row.original_path, row.current_path) for row in rows] == [(first_id, str(old), str(new))]
+    assert await find_duplicate_groups(session) == []
