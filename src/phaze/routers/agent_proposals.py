@@ -41,7 +41,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
-from phaze.services.file_path_locks import point_row_at_current_path
+from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
 
 
@@ -174,6 +174,14 @@ async def patch_proposal_state(
     # actually moved. Locking the proposal row serializes the two: the loser blocks until the winner
     # commits, then re-reads status=EXECUTED/FAILED, and its now-terminal from-state fails the guard
     # (409) instead of clobbering the authoritative record.
+    #
+    # phaze-9sftf.4: the new current path's lock comes first, before the proposal row lock. Path locks
+    # are per bucket, so an in-flight scan chunk of this agent almost always holds this one; waiting for it
+    # while holding no row lock keeps the one order (services/file_path_locks.py), and
+    # point_row_at_current_path below re-takes the same key without waiting (agent.id is the file's
+    # agent_id, or the 403 below answers first).
+    if body.file_state is not None and body.current_path is not None:
+        await lock_file_paths(session, [(agent.id, body.current_path)])
     proposal = await session.get(RenameProposal, proposal_id, with_for_update=True)
     if proposal is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="proposal not found")
