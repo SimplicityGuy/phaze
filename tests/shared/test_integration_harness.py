@@ -135,7 +135,7 @@ def test_clean_removes_only_this_checkouts_stale_runs(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert _removals(log) == ["rm -f phaze-integration-test-db-run_42 phaze-integration-test-valkey-run_42"]
+    assert _removals(log) == ["rm -f -v phaze-integration-test-db-run_42 phaze-integration-test-valkey-run_42"]
     assert "Leaving integration run run_77: another worktree owns it." in result.stdout
     assert "removed 1 stale run(s); left 0 active and 1 foreign run(s) alone" in result.stdout
     assert "phaze-test-db " not in log
@@ -183,7 +183,7 @@ def _start_run(tmp_path: Path, suite: str) -> subprocess.Popen[str]:
     )
 
 
-_RUN_9_REMOVAL = "rm -f phaze-integration-test-db-run_9 phaze-integration-test-valkey-run_9"
+_RUN_9_REMOVAL = "rm -f -v phaze-integration-test-db-run_9 phaze-integration-test-valkey-run_9"
 
 
 @pytest.mark.parametrize(("suite", "expected_exit"), [("pass", 0), ("fail", 3)])

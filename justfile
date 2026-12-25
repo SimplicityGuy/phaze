@@ -1283,7 +1283,7 @@ up-test-db:
                     exit 1
                 fi
             fi
-            docker rm -f "$valkey_container" >/dev/null 2>&1 || true
+            docker rm -f -v "$valkey_container" >/dev/null 2>&1 || true
             run_or_yield "$valkey_container" "recreated" \
                 -p "{{test_db_bind_ip}}:${valkey_port}:6379" \
                 {{test_valkey_image}} redis-server --databases "$valkey_databases"
@@ -1540,8 +1540,8 @@ down-test-db:
             exit 1
         fi
     fi
-    docker rm -f "{{test_db_container}}" >/dev/null 2>&1 || true
-    docker rm -f "{{test_valkey_container}}" >/dev/null 2>&1 || true
+    docker rm -f -v "{{test_db_container}}" >/dev/null 2>&1 || true
+    docker rm -f -v "{{test_valkey_container}}" >/dev/null 2>&1 || true
     echo "🧹 Removed {{test_db_container}} + {{test_valkey_container}}"
 
 # HOW TO RUN AND CLEAN UP INTEGRATION TESTS (operator decision 10c, 2026-10-28, bead phaze-aje5d:
