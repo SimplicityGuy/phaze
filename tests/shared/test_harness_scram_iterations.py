@@ -27,6 +27,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests._throwaway_docker import remove_container_with_volumes, volumes_still_present
+
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -102,7 +104,8 @@ def harness_postgres() -> Iterator[str]:
             pytest.skip("throwaway Postgres never became ready")
         yield container
     finally:
-        _docker("rm", "-f", container)
+        volumes = remove_container_with_volumes(container)
+        assert not volumes_still_present(volumes), f"{container} left anonymous volumes behind: {volumes}"
 
 
 def _stored_verifier(container: str) -> str:
@@ -166,7 +169,8 @@ def test_a_container_that_is_not_the_harness_is_refused_before_postgres_is_touch
     try:
         result = _run_script(container)
     finally:
-        _docker("rm", "-f", container)
+        volumes = remove_container_with_volumes(container)
+        assert not volumes_still_present(volumes), f"{container} left anonymous volumes behind: {volumes}"
 
     assert result.returncode == 1
     assert "is not the ephemeral test harness" in result.stderr

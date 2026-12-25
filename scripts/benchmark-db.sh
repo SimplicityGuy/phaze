@@ -79,7 +79,7 @@ case "${1:-}" in
     ;;
   down)
     [[ $# -eq 2 ]] || die "usage: $0 down CONTAINER"
-    "$docker_bin" rm -f "$2" >/dev/null 2>&1 || true
+    "$docker_bin" rm -f -v "$2" >/dev/null 2>&1 || true
     echo "🧹 Removed $2"
     ;;
   *)
