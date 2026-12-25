@@ -58,6 +58,7 @@ from sqlalchemy import select
 
 from phaze.models.agent import Agent
 from phaze.services.collision import detect_collisions
+from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import describe_violations
 from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
@@ -66,7 +67,11 @@ from phaze.services.execution_dispatch import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 
 
 # Copy-verify-delete is the executor's contract: the original is preserved on disk until the copy
@@ -112,6 +117,11 @@ class PreflightFile:
 
 def _destination(proposed_path: str, proposed_filename: str) -> str:
     return f"{proposed_path}/{proposed_filename}" if proposed_path else proposed_filename
+
+
+def _resolved_destination(item: ExecuteBatchProposalItem, scan_roots: Sequence[str]) -> str:
+    """The destination with its owning scan root, so the operator sees where the file lands (phaze-9sftf.5)."""
+    return display_destination(item.source_path, item.proposed_path, item.proposed_filename, scan_roots)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +228,7 @@ async def get_execution_preflight(
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     agent_names = await _resolve_agent_names(session, list(groups))
+    agent_roots = await _resolve_agent_scan_roots(session, list(groups))
 
     rename_in_place = 0
     moves = 0
@@ -233,7 +244,7 @@ async def get_execution_preflight(
 
     total = rename_in_place + moves
     listed = [
-        PreflightFile(agent_id, item.source_path, _destination(item.proposed_path, item.proposed_filename))
+        PreflightFile(agent_id, item.source_path, _resolved_destination(item, agent_roots.get(agent_id, ())))
         for agent_id, items in groups.items()
         for item in items
     ]
@@ -411,3 +422,12 @@ async def _resolve_agent_names(session: AsyncSession, agent_ids: list[str]) -> d
 
     result = await session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
     return {row.id: row.name for row in result.all()}
+
+
+async def _resolve_agent_scan_roots(session: AsyncSession, agent_ids: list[str]) -> dict[str, list[str]]:
+    """Map agent id -> its scan roots, in the order the agent resolves a source against them."""
+    if not agent_ids:
+        return {}
+
+    result = await session.execute(select(Agent.id, Agent.scan_roots).where(Agent.id.in_(agent_ids)))
+    return {row.id: list(row.scan_roots or []) for row in result.all()}

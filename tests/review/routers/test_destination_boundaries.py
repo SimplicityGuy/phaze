@@ -554,8 +554,9 @@ async def test_the_execute_confirm_dialog_lists_the_files_dispatch_will_claim_an
 
     # Each listed row names where the file is now and where it is going.
     assert len(listed) == 2
-    assert any("/music/in/" in row and "-live_set.flac → performances/artists/First/Artist - First.flac" in row for row in listed)
-    assert any("→ Artist - Second.flac" in row for row in listed)
+    assert any("/music/in/" in row and "-live_set.flac → /music/performances/artists/First/Artist - First.flac" in row for row in listed)
+    # The destination names its owning scan root (phaze-9sftf.5); an in-place rename stays in the source's own directory.
+    assert any("→ /music/in/Artist - Second.flac" in row for row in listed)
     # The invalid row is not listed as moving; it is counted as skipped, with the rule's own sentence.
     assert "Artist - Wrong.mp3" not in " ".join(listed)
     assert "Will not move: 1 approved operation" in dialog.get_text(" ", strip=True)

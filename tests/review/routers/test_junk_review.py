@@ -699,7 +699,13 @@ async def test_both_quarantine_buttons_ask_first_and_the_per_group_one_names_the
 
     # The bulk button builds its question from the checked cards, which carry the files it will name.
     bulk = next(b for b in soup.select("button") if b.get_text(strip=True) == "Quarantine approved in selected")
-    assert "quarantineQuestion()" in bulk["x-bind:hx-confirm"]
+    # Asked at CLICK time from an htmx:confirm handler: a bound hx-confirm is evaluated once at init and names the page-load selection.
+    assert "x-bind:hx-confirm" not in bulk.attrs
+    assert "hx-confirm" not in bulk.attrs
+    handler = bulk["x-on:htmx:confirm"]
+    assert "quarantineQuestion()" in handler
+    assert "preventDefault()" in handler
+    assert "issueRequest(true)" in handler
     card = soup.select_one("[data-junk-group]")
     assert card is not None
     assert card["data-quarantine-count"] == "2"

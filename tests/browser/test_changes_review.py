@@ -434,7 +434,9 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
         assert [token.split("|")[0] for token in tokens] == visible_ids
         assert str(uuid.UUID(int=501)) not in visible_ids
         assert "cap-source-0.mp3" in await rows.first.inner_text()
-        assert "/archive-mount/Reviewed/Event/cap-target-0.mp3" in await rows.first.inner_text()
+        # proposed_path is a RELATIVE folder the agent joins onto the file's owning scan root; the preview names that root so the
+        # operator sees where the file lands. The seeded agent's only root is /archive-mount/incoming, which contains the source.
+        assert "/archive-mount/incoming/Reviewed/Event/cap-target-0.mp3" in await rows.first.inner_text()
         await preview.scroll_into_view_if_needed()
         await page.screenshot(path=str(tmp_path / "a5-cap-dark-phone.png"), full_page=True)
         page.once("dialog", lambda dialog: dialog.accept())
