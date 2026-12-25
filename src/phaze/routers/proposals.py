@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
+from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisResult, AnalysisWindow
 from phaze.models.file import FileRecord
 from phaze.models.proposal import APPROVE_REJECT_FROM, UNDO_FROM, ProposalStatus, RenameProposal
@@ -28,6 +29,7 @@ from phaze.routers.shell import build_changes_review_context
 from phaze.routers.view_state import ListViewState
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids
+from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import (
     describe_violations,
     source_name_of,
@@ -726,6 +728,15 @@ async def bulk_approval_preview(
         view = view.with_(status="needs_review")
     preview = await preview_bulk_approval_page(session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100)
     eligible = preview.tokens
+    agent_ids = {proposal.file.agent_id for proposal in preview.proposals}
+    agent_roots = (
+        {
+            row.id: list(row.scan_roots or [])
+            for row in (await session.execute(select(Agent.id, Agent.scan_roots).where(Agent.id.in_(agent_ids)))).all()
+        }
+        if agent_ids
+        else {}
+    )
     context = {
         "threshold": threshold,
         "scope": scope,
@@ -741,7 +752,9 @@ async def bulk_approval_preview(
                 "before_filename": proposal.file.original_filename,
                 "before_destination": proposal.file.current_path,
                 "after_filename": proposal.proposed_filename,
-                "after_destination": str(Path(proposal.proposed_path or str(Path(proposal.file.current_path).parent)) / proposal.proposed_filename),
+                "after_destination": display_destination(
+                    proposal.file.current_path, proposal.proposed_path, proposal.proposed_filename, agent_roots.get(proposal.file.agent_id, ())
+                ),
                 "confidence": proposal.confidence,
             }
             for proposal in preview.proposals
