@@ -19,7 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.168.3",
+    "fastapi>=0.168.4",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -64,7 +64,7 @@ dependencies = [
     # Re-measure its verdicts and update that constant in the SAME commit as the bump. This comment
     # is a pointer, not a coupling -- nothing enforces it, and the cost of forgetting lands on
     # whoever gates next, ~23 minutes into a suite, in a file they did not touch (phaze-85zxu).
-    "litellm>=1.101.3,<1.102.0",
+    "litellm>=1.101.6,<1.102.0",
     "lxml>=6.2.1",
     "mutagen>=1.48.1",
     "numpy>=2.5.5",
@@ -83,9 +83,9 @@ dependencies = [
     # blocking-at-exit shape phaze-m1drf.2 §2 has to bound for a k8s analyze Job.
     "opentelemetry-api>=1.46.2",
     "opentelemetry-exporter-otlp-proto-http>=1.46.2",
-    "opentelemetry-sdk>=1.46.1",
+    "opentelemetry-sdk>=1.46.2",
 
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
     "pydantic-settings>=2.16.4",
 
     # Direct dep since v4.0.1: config.py reads the configured `.env` for `<VAR>_FILE`
@@ -98,7 +98,7 @@ dependencies = [
     # per-backend kr8s client. Already resolved transitively via the pinned kr8s -- declared
     # explicitly (hygiene) so a future kr8s dropping PyYAML cannot silently break the kubeconfig
     # parse. Floor at the currently-resolved 6.0.4.
-    "PyYAML>=6.0.4",
+    "PyYAML>=6.0.5",
     "rapidfuzz>=4.0.1",
     # Direct dep since Phase 36: dropping `saq[redis]` removes the transitive `redis`,
     # but `redis.asyncio` is imported directly across the codebase (cache_redis handle,
