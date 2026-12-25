@@ -52,6 +52,42 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
+# phaze-9sftf.3: the key under which a job remembers the file ITS OWN first attempt created. Without
+# it a retry (SAQ re-runs the whole job when the report 5xx'd) finds that file as the newest identical
+# version and reports ``noop`` for a write phaze did make. Keyed by log_id so a meta dict carried
+# across a re-enqueue can never replay another row's outcome.
+CUE_OUTCOME_META_KEY = "cue_write_outcome"
+
+
+def _recorded_outcome(ctx: dict[str, Any], log_id: uuid.UUID | None) -> tuple[Path, int] | None:
+    """The ``(path, version)`` this log_id's earlier attempt wrote, read back from the job's meta, or None."""
+    job = ctx.get("job")
+    recorded = (getattr(job, "meta", None) or {}).get(CUE_OUTCOME_META_KEY) if job is not None else None
+    if log_id is None or not isinstance(recorded, dict) or recorded.get("log_id") != str(log_id):
+        return None
+    try:
+        return Path(str(recorded["cue_path"])), int(recorded["cue_version"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+async def _remember_outcome(ctx: dict[str, Any], log_id: uuid.UUID | None, cue_path: Path, version: int) -> None:
+    """Persist a CREATED file's path and version in the job's meta BEFORE the report, so a retry replays it.
+
+    Best effort: the report that follows is still attempted when this write is not acknowledged. The
+    window it leaves (a crash between the file write and this update) is not closable without a
+    transaction spanning the archive and the queue.
+    """
+    job = ctx.get("job")
+    if job is None or log_id is None:
+        return
+    meta = dict(getattr(job, "meta", None) or {})
+    meta[CUE_OUTCOME_META_KEY] = {"log_id": str(log_id), "cue_path": str(cue_path), "cue_version": version}
+    try:
+        await job.update(meta=meta)
+    except Exception:
+        logger.warning("cue write outcome not persisted to job meta", log_id=str(log_id), exc_info=True)
+
 
 def _write_sync(audio_path: Path, content: str, scan_roots: list[str]) -> tuple[Path, int, bool]:
     """Containment-check the audio path, then write the next CUE version beside it unless the newest is identical.
@@ -130,8 +166,13 @@ async def write_cue_sheet(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # phaze-9dwb: the whole blocking sequence (exists() + iterdir() version scan, compare, create,
     # write) is ONE thread offload -- the same discipline the api used to lack. The agent's event
     # loop runs the Phase-46 liveness heartbeat, so a hung mount must not block it.
+    replayed = _recorded_outcome(ctx, payload.log_id)
     try:
-        cue_path, version, written = await asyncio.to_thread(_write_sync, Path(payload.audio_path), payload.content, scan_roots)
+        if replayed is not None:
+            # A retry of a job whose file this log_id already created: replay it, do not re-derive "noop".
+            (cue_path, version), written = replayed, True
+        else:
+            cue_path, version, written = await asyncio.to_thread(_write_sync, Path(payload.audio_path), payload.content, scan_roots)
     except (OSError, ValueError, RuntimeError) as exc:
         # Containment refusals (ValueError), disk errors and a lost version race all end the same
         # way: nothing new was written. Without a row to record that on, keep the old raise.
@@ -139,6 +180,8 @@ async def write_cue_sheet(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             raise
         return await _fail(ctx, payload, f"{type(exc).__name__}: {exc}")
 
+    if written and replayed is None:
+        await _remember_outcome(ctx, payload.log_id, cue_path, version)
     status = CueWriteStatus.WRITTEN if written else CueWriteStatus.NOOP
     await _report(ctx, payload.log_id, CueWriteResultPayload(status=status, cue_path=str(cue_path), cue_version=version))
     logger.info(

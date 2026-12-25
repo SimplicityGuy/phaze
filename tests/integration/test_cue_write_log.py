@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 import uuid
 
+import httpx
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import func, select
@@ -220,6 +221,73 @@ async def test_a_refused_dispatch_records_failed_and_lets_the_next_click_queue(c
         [row] = await _rows(session, rec)
         assert row.status == "failed" and "synthetic broker refusal" in row.error_message and row.written_at is not None
         assert "artifact queued" in await _click(client, rec)
+
+
+class _FakeJob:
+    """The slice of a SAQ job the task touches: ``meta`` that ``update`` persists across a retry."""
+
+    def __init__(self) -> None:
+        self.meta: dict[str, Any] = {}
+
+    async def update(self, **kwargs: Any) -> None:
+        self.meta = kwargs["meta"]
+
+
+async def test_a_retry_after_a_failed_report_records_the_file_the_first_attempt_wrote(client, session, seed_test_agent, tmp_path):
+    """phaze-9sftf.3 acceptance 1, 3, 4: write succeeds, the report 5xxs, SAQ retries; the row ends WRITTEN, not NOOP.
+
+    Real task, real files, real controller route. The retry replays the path and version the first
+    attempt persisted in job meta (not a timing heuristic), creates no second ``.vN.cue``, and the row
+    counts as applied work for scan/file delete.
+    """
+    from phaze.services.scan_deletion import _cue_write_is_applied_work
+
+    async with _recording(client, session, seed_test_agent, tmp_path) as rec:
+        await _click(client, rec)
+        kwargs = rec["router"].captures[0][2]
+        job = _FakeJob()
+        ctx = {**rec["ctx"], "job": job}
+        real_patch = ctx["api_client"].patch_cue_write
+        with (
+            patch.object(ctx["api_client"], "patch_cue_write", side_effect=httpx.ConnectError("synthetic transport failure")),
+            pytest.raises(httpx.ConnectError),
+        ):
+            await write_cue_sheet(ctx, **kwargs)
+        assert [row.status for row in await _rows(session, rec)] == ["queued"]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["recording.cue", "recording.mp3"]
+
+        ctx["api_client"].patch_cue_write = real_patch
+        result = await write_cue_sheet(ctx, **kwargs)
+
+        assert (result["status"], result["cue_filename"], result["cue_version"]) == ("written", "recording.cue", 1)
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["recording.cue", "recording.mp3"]
+        [row] = await _rows(session, rec)
+        assert (row.status, row.cue_path, row.cue_version) == ("written", str(rec["audio"].with_suffix(".cue")), 1)
+        retained = await session.scalar(select(func.count()).select_from(CueWriteLog).where(CueWriteLog.id == row.id, _cue_write_is_applied_work()))
+        assert retained == 1
+
+
+async def test_a_genuine_noop_is_still_a_noop_even_through_a_retry(client, session, seed_test_agent, tmp_path):
+    """phaze-9sftf.3 acceptance 2: identical content already on disk BEFORE this log_id's first attempt stays NOOP."""
+
+    async with _recording(client, session, seed_test_agent, tmp_path) as rec:
+        await _click(client, rec)
+        await write_cue_sheet(rec["ctx"], **rec["router"].captures[0][2])
+        await _click(client, rec)
+        kwargs = rec["router"].captures[1][2]
+        job = _FakeJob()
+        ctx = {**rec["ctx"], "job": job}
+        real_patch = ctx["api_client"].patch_cue_write
+        with (
+            patch.object(ctx["api_client"], "patch_cue_write", side_effect=httpx.ConnectError("synthetic transport failure")),
+            pytest.raises(httpx.ConnectError),
+        ):
+            await write_cue_sheet(ctx, **kwargs)
+        assert job.meta == {}  # nothing was created, so nothing is remembered
+        ctx["api_client"].patch_cue_write = real_patch
+        assert (await write_cue_sheet(ctx, **kwargs))["status"] == "noop"
+        assert [row.status for row in await _rows(session, rec)] == ["written", "noop"]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["recording.cue", "recording.mp3"]
 
 
 async def test_an_ambiguous_dispatch_stays_queued_so_a_retry_cannot_double_write(client, session, seed_test_agent, tmp_path):
