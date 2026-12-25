@@ -428,7 +428,12 @@ async def test_analysis_window_idempotent_insert_then_replace(
     assert r2.status_code == 200, r2.text
     rows2 = await _window_rows(session, file_id)
     assert len(rows2) == 3, "re-PUT must REPLACE windows, not append duplicates"
-    assert rows2[0].bpm == 121.0
+    # Keyed by (tier, window_index): fine 0 and coarse 0 tie on window_index alone, so a positional
+    # read depended on the plan's row order (phaze-soj2l put ix_analysis_window_file_tier_idx in the
+    # test schema, which returns coarse first).
+    by_key = {(row.tier, row.window_index): row for row in rows2}
+    assert set(by_key) == {("fine", 0), ("fine", 1), ("coarse", 0)}
+    assert (by_key["fine", 0].bpm, by_key["fine", 1].bpm, by_key["coarse", 0].mood) == (121.0, 123.0, "calm")
 
 
 @pytest.mark.asyncio
