@@ -260,6 +260,7 @@ inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap round
     <div class="p-5">
         <h2 id="{{ id }}-title" class="font-jura text-sm font-medium uppercase tracking-[0.15em]">{{ title }}</h2>
         <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">{{ message }}</p>
+        {% if caller is defined %}{{ caller() }}{% endif %}
         <div class="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <form method="dialog"><button class="{{ btn('secondary', 'md', 'w-full') }}">{{ cancel_label }}</button></form>
             <form hx-{{ method }}="{{ action }}"{% if target %} hx-target="{{ target }}"{% endif %} hx-swap="innerHTML" hx-on::after-request="if(event.detail.successful) this.closest('dialog').close()">

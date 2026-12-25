@@ -16,7 +16,7 @@
    word + glyph, never hue alone (WCAG 1.4.1). #}
 {% set sha = group.sha256_hash %}
 {% set card_id = "junk-group-" ~ sha %}
-<article id="{{ card_id }}"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %} data-junk-group data-conflict-swap aria-labelledby="{{ card_id }}-title"
+<article id="{{ card_id }}"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %} data-junk-group data-conflict-swap data-quarantine-count="{{ group.approved }}" data-quarantine-files='{{ (group.members | selectattr("status", "equalto", "approved") | map(attribute="original_path") | list) | tojson }}' aria-labelledby="{{ card_id }}-title"
          class="min-w-0 rounded-xl border border-gray-200 bg-white p-4 dark:border-phaze-border dark:bg-phaze-panel">
     {% if feedback_failed | default(false) and message | default('') %}<p role="alert" class="mb-3 text-sm text-danger">{{ message }}</p>{% endif %}
     <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
@@ -85,11 +85,6 @@
                 aria-label="Reject: keep every copy of this content ({{ group.signature }})"
                 class="{{ ui.btn('secondary', 'md') }}">Reject, keep files</button>
         {% endif %}
-        {% if group.approved %}
-        <button type="button" hx-post="/junk-review/{{ sha }}/quarantine" hx-vals='{{ _vals }}' hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="this"
-                aria-label="Quarantine the {{ group.approved | thousands }} approved {{ 'copy' if group.approved == 1 else 'copies' }}: {{ group.signature }}"
-                class="{{ ui.btn('destructive', 'md') }}">Quarantine approved</button>
-        {% endif %}
         {% if group.undoable %}
         <button type="button" hx-post="/junk-review/{{ sha }}/undo" hx-vals='{{ _vals }}' hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="this"
                 aria-label="Undo the decision on {{ group.signature }}"
@@ -102,5 +97,17 @@
             {% elif group.copies %}Decided.
             {% else %}No live copies remain in this group; quarantined or failed copies can no longer be undone.{% endif %}
         </p>
+        {% if group.approved %}
+        {# phaze-1o8sm (review R4 F1): the one control that moves archive files. It sits after the note, apart from Undo
+           (never beside it, at 390 px included), and asks first, naming the files the agent will move. #}
+        {% set _approved_paths = group.members | selectattr("status", "equalto", "approved") | map(attribute="original_path") | list %}
+        {% set _more = group.approved - (_approved_paths | length) %}
+        <div data-quarantine-zone class="mt-2 w-full border-t border-gray-200 pt-4 sm:mt-0 sm:w-auto sm:border-t-0 sm:pt-0 dark:border-phaze-border">
+        <button type="button" hx-post="/junk-review/{{ sha }}/quarantine" hx-vals='{{ _vals }}' hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="this"
+                hx-confirm="Quarantine {{ group.approved | thousands }} approved {{ 'copy' if group.approved == 1 else 'copies' }} of {{ group.signature }}? The agent moves {{ 'this file' if group.approved == 1 else 'these files' }} into the hidden quarantine folder, and this cannot be undone.{% for path in _approved_paths %}&#10;{{ path }}{% endfor %}{% if _more > 0 %}&#10;and {{ _more | thousands }} more.{% endif %}"
+                aria-label="Quarantine the {{ group.approved | thousands }} approved {{ 'copy' if group.approved == 1 else 'copies' }}: {{ group.signature }}"
+                class="{{ ui.btn('destructive', 'md') }}">Quarantine approved</button>
+        </div>
+        {% endif %}
     </div>
 </article>

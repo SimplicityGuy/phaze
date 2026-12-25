@@ -15,6 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.like_escape import LIKE_ESCAPE_CHAR, like_wildcard
 
 
@@ -156,6 +157,11 @@ class ProposalStats:
 
     This is a presentation contract only. ADR-0008 (changes review approval boundary)'s requirement that ``approved`` and ``executed``
     stay DISTINCT in the persisted data is untouched -- nothing here migrates or collapses a status.
+
+    ``executing`` (phaze-jm3z5) is the row an Execute batch has claimed and not yet reported on. It
+    is NOT folded into ``approved``, for the same reason ``executed`` is not: ``approved`` answers
+    "still to dispatch", and a claimed row has already been dispatched. It is its own term so the
+    identity becomes ``pending + approved + executing + executed + rejected + failed == total``.
     """
 
     total: int
@@ -165,6 +171,10 @@ class ProposalStats:
     rejected: int
     failed: int
     avg_confidence: float | None
+    # Last and defaulted, unlike its siblings: tests/review/services/test_review_workspace_boundary_parity.py
+    # replays a FROZEN historical services/review.py against this class, and that copy builds its degrade
+    # value without the field. Every current constructor passes it explicitly.
+    executing: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +297,11 @@ def _is_eligible_for_bulk_approval(
         return False
     if not _is_still_bulk_approvable(proposal, threshold=threshold):
         return False
-    return _matches_review_token(proposal, token)
+    if not _matches_review_token(proposal, token):
+        return False
+    # phaze-vecbf: a destination breaking a name or folder rule is never bulk-approved. Checked on the
+    # authorized snapshot (the token matched), and the write's updated_at predicate keeps it that one.
+    return not validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
 
 
 def _bulk_approve_statement(
@@ -562,6 +576,7 @@ async def get_proposal_stats(session: AsyncSession) -> ProposalStats:
         func.count().label("total"),
         func.count(case((RenameProposal.status == ProposalStatus.PENDING, 1))).label("pending"),
         func.count(case((RenameProposal.status == ProposalStatus.APPROVED, 1))).label("approved"),
+        func.count(case((RenameProposal.status == ProposalStatus.EXECUTING, 1))).label("executing"),
         func.count(case((RenameProposal.status == ProposalStatus.EXECUTED, 1))).label("executed"),
         func.count(case((RenameProposal.status == ProposalStatus.REJECTED, 1))).label("rejected"),
         func.count(case((RenameProposal.status == ProposalStatus.FAILED, 1))).label("failed"),
@@ -574,6 +589,7 @@ async def get_proposal_stats(session: AsyncSession) -> ProposalStats:
         total=row.total,
         pending=row.pending,
         approved=row.approved,
+        executing=row.executing,
         executed=row.executed,
         rejected=row.rejected,
         failed=row.failed,

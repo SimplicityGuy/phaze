@@ -432,7 +432,7 @@ def sighup_trigger(agent: AgentProcess) -> Trigger:
 
 def api_trigger(control: ControlPlane) -> Trigger:
     async def _apply(values: dict[str, Any]) -> None:
-        async with httpx.AsyncClient(base_url=control.base_url) as client:
+        async with httpx.AsyncClient(base_url=control.base_url, headers={"Origin": control.base_url}) as client:
             for key, value in values.items():
                 response = await client.post(f"/admin/runtime-config/{key}", data={"value": str(value)})
                 assert response.status_code == 200, (key, value, response.status_code, response.text)
@@ -640,7 +640,7 @@ async def test_retune_through_an_admin_api_override(launch_agent: Callable[..., 
     async def reject_invalid() -> None:
         stored = await control_plane.overrides()
         assert stored == RAISED
-        async with httpx.AsyncClient(base_url=control_plane.base_url) as client:
+        async with httpx.AsyncClient(base_url=control_plane.base_url, headers={"Origin": control_plane.base_url}) as client:
             # Refused by the control plane itself, before anything is stored for the agent to poll.
             zero_pool = await client.post("/admin/runtime-config/worker_process_pool_size", data={"value": "0"})
             assert zero_pool.status_code == 400, zero_pool.text

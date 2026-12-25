@@ -9,6 +9,12 @@
    control that queues the moves -- the operator's 2026-10-07 amendment recorded on phaze-l1j35. Bulk
    acts on the checked cards of THIS page only, all or nothing.
 
+   The bulk quarantine question is built at CLICK time in an htmx:confirm handler (issueRequest only after the
+   operator accepts). An x-bind:hx-confirm would be evaluated once at init, because quarantineQuestion() reads the
+   DOM and no reactive property, so it would name the selection as of page load. The per-group Quarantine button
+   (_junk_group.html) renders its question server-side per card and the card is redrawn on every decision, so it
+   cannot go stale.
+
    #junk-review-status and #junk-bulk-result are the polite live regions every decision response
    writes its outcome into. The bulk buttons gather [data-junk-select] checkboxes -- htmx includes only
    the checked ones. #}
@@ -17,7 +23,7 @@
 {% set _page = junk_page | default(1) %}
 {% set _page_size = junk_page_size | default(50) %}
 {% set subcount = "'" ~ (_total | thousands) ~ " groups awaiting a decision or a run'" %}
-{% call ws.workspace(title=page_name('junk'), subcount=subcount, x_data="{ selected: 0, count() { this.selected = document.querySelectorAll('#junk-group-list [data-junk-select]:checked').length } }") %}
+{% call ws.workspace(title=page_name('junk'), subcount=subcount, x_data="{ selected: 0, count() { this.selected = document.querySelectorAll('#junk-group-list [data-junk-select]:checked').length }, quarantineQuestion() { let total = 0, groups = 0, names = []; document.querySelectorAll('#junk-group-list [data-junk-select]:checked').forEach((box) => { const card = box.closest('[data-junk-group]'); const n = Number(card.dataset.quarantineCount || 0); if (!n) return; groups += 1; total += n; names.push(...JSON.parse(card.dataset.quarantineFiles || '[]')); }); const shown = names.slice(0, 15); const more = total - shown.length; return 'Quarantine ' + total + ' approved ' + (total === 1 ? 'copy' : 'copies') + ' in ' + groups + ' selected ' + (groups === 1 ? 'group' : 'groups') + '? The agents move these files into the hidden quarantine folder, and this cannot be undone.\\n' + shown.join('\\n') + (more > 0 ? '\\nand ' + more + ' more.' : ''); } }") %}
     <div class="border-b border-gray-200 px-4 py-4 sm:px-6 dark:border-phaze-border">
         <details id="junk-workflow-help">
             <summary class="cursor-pointer text-sm font-medium text-gray-800 focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-gray-200">How Junk review works</summary>
@@ -39,7 +45,7 @@
             <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "reject"}'
                     hx-target="#junk-bulk-result" hx-swap="innerHTML" hx-disabled-elt="this" x-bind:disabled="selected === 0" disabled
                     class="{{ ui.btn('secondary', 'md') }}">Reject selected</button>
-            <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "quarantine"}'
+            <button type="button" hx-post="/junk-review/bulk" hx-include="[data-junk-select]" hx-vals='{"action": "quarantine"}' x-on:htmx:confirm="$event.preventDefault(); if (confirm(quarantineQuestion())) $event.detail.issueRequest(true)"
                     hx-target="#junk-bulk-result" hx-swap="innerHTML" hx-disabled-elt="this" x-bind:disabled="selected === 0" disabled
                     class="{{ ui.btn('destructive', 'md') }}">Quarantine approved in selected</button>
         </div>

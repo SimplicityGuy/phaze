@@ -124,4 +124,7 @@ class FileRecord(TimestampMixin, Base):
         # (services.pipeline.cloud.get_cloud_staging_candidates, ORDER BY created_at, id + a row-value cursor).
         # Without it every page sorted the whole awaiting set under the drain's advisory lock.
         Index("ix_files_created_at_id", "created_at", "id"),
+        # phaze-g6is1 (migration 106): the agent file upsert finds the row a moved file now lives at by
+        # ``(agent_id, current_path)``, once per chunk. Not unique: rows sharing a current path predate the fix.
+        Index("ix_files_agent_id_current_path", "agent_id", "current_path"),
     )

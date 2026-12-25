@@ -5,12 +5,20 @@ calls that convert ``ProposalStatus.APPROVED`` rows into the per-agent,
 per-chunk ``ExecuteApprovedBatchPayload`` payloads that flow through
 ``AgentTaskRouter.enqueue_for_agent``.
 
-Three exports:
+Exports:
 
 - :func:`get_approved_proposals_grouped_by_agent` -- SELECT + GROUP BY
   ``FileRecord.agent_id``, dropping any proposal whose Agent has
   ``revoked_at IS NOT NULL`` (D-09 step 2). Returns
-  ``dict[str, list[ExecuteBatchProposalItem]]``.
+  ``dict[str, list[ExecuteBatchProposalItem]]``. Read-only: the Execute preflight's
+  view of what the next dispatch would claim.
+- :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
+  ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
+  ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
+- :func:`release_unsent_proposals` -- the dispatcher withdrawing its own claim on
+  rows whose job provably never reached the broker (``executing -> approved``).
+- :func:`list_batch_proposals` -- the proposals a batch has claimed and not yet reported on,
+  for the Execute page's in-flight card (phaze-4hhli).
 - :func:`count_revoked_skipped_proposals` -- companion counter. Returns the number
   of APPROVED proposals whose Agent is revoked, so the controller can render the
   ``"Agent X revoked; N proposals skipped"`` banner copy.
@@ -30,18 +38,27 @@ not unique, so without it a tied block orders arbitrarily (heap order).
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import ARRAY, CursorResult, bindparam, func, select, update
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
+import structlog
 
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.services.destination_validation import DestinationViolation, source_name_of, validate_proposed_destination
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterable
+    import uuid
+
     from sqlalchemy.ext.asyncio import AsyncSession
+
+
+logger = structlog.get_logger(__name__)
 
 
 _CHUNK_SIZE = 500
@@ -79,6 +96,20 @@ async def get_approved_proposals_grouped_by_agent(
     Returns an empty dict when (a) no proposals are ``APPROVED`` OR (b) every
     approved proposal's Agent is revoked.
     """
+    groups, _skipped = await get_approved_dispatch_selection(session)
+    return groups
+
+
+async def get_approved_dispatch_selection(
+    session: AsyncSession,
+) -> tuple[dict[str, list[ExecuteBatchProposalItem]], list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]]:
+    """The approved rows the next dispatch would claim, plus the approved rows it would leave unclaimed (phaze-1o8sm).
+
+    One read, one predicate (:func:`_row_violations`, the one the claim applies), so the Execute confirm
+    dialog's list and the dispatch cannot disagree about which rows move. The second element is every
+    approved row on a non-revoked agent whose destination breaks a name or folder rule, with the rules
+    it breaks, in the same order as the first.
+    """
     stmt = (
         select(RenameProposal, FileRecord)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
@@ -90,41 +121,243 @@ async def get_approved_proposals_grouped_by_agent(
         .order_by(FileRecord.agent_id, RenameProposal.created_at, RenameProposal.id)
     )
     result = await session.execute(stmt)
+    rows = [
+        _DispatchRow(proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash)
+        for proposal, file in result.all()
+    ]
+    violations = [(row, _row_violations(row)) for row in rows]
+    skipped = [(_wire_item(row), found) for row, found in violations if found]
+    return _group_items(row for row, found in violations if not found), skipped
 
-    groups: dict[str, list[ExecuteBatchProposalItem]] = defaultdict(list)
-    for proposal, file_record in result.all():
-        item = ExecuteBatchProposalItem(
-            proposal_id=proposal.id,
-            file_id=file_record.id,
-            # phaze-shzdj: the move SOURCE is FileRecord.CURRENT_path -- where the file is
-            # NOW -- and never FileRecord.original_path, which is written once at ingest and
-            # never again, so shipping it made the SECOND execution of an already-renamed
-            # file resolve a source that no longer exists (and derive owning_root + the
-            # in-place-rename parent from that same stale value). Operator, 2026-08-24:
-            # "original_path should never change. it's the ORIGINAL location of the file.
-            # the current_path is where the file is now." current_path is NOT NULL
-            # (models/file.py:42) and required at the ingest boundary
-            # (``phaze.schemas.agent_files``), so there is no NULL case to fall back from.
-            # phaze-xzjrr: the wire field is `source_path`, a ROLE name -- it was called
-            # `original_path` while it carried that column, and kept the name for one bead
-            # after phaze-xzjrr's parent switched the column, which is the misdescription
-            # this rename removed. THIS ASSIGNMENT IS THE SEAM: the JSON key produced here
-            # is what tasks/execution.py reads and what an agent implementor codes against.
-            # It is pinned end to end by
-            # test_the_wire_key_the_dispatcher_produces_is_the_one_the_executor_moves_from.
-            source_path=file_record.current_path,
-            # proposed_path is the RELATIVE destination directory; '' (null ->
-            # '') tells the executor to rename in place. proposed_filename is
-            # always present (non-nullable column) and is what the executor
-            # appends under the owning scan_root to build the real destination.
-            proposed_path=proposal.proposed_path or "",
-            proposed_filename=proposal.proposed_filename,
-            sha256_hash=file_record.sha256_hash,
+
+class _DispatchRow(NamedTuple):
+    """The seven values one wire item is built from, whether they came from the read or from the claim's RETURNING."""
+
+    proposal_id: uuid.UUID
+    proposed_path: str | None
+    proposed_filename: str
+    file_id: uuid.UUID
+    agent_id: str
+    current_path: str
+    sha256_hash: str
+
+
+def _row_violations(row: _DispatchRow) -> tuple[DestinationViolation, ...]:
+    """The name or folder rules one approved row breaks (phaze-vecbf). Such a row is never dispatched."""
+    return validate_proposed_destination(row.proposed_filename, row.proposed_path, source_name_of(row.current_path))
+
+
+def _log_refused(batch_id: uuid.UUID, refused: dict[uuid.UUID, tuple[DestinationViolation, ...]]) -> None:
+    for proposal_id, violations in refused.items():
+        logger.warning(
+            "dispatch: approved proposal left unclaimed, its destination breaks the name or folder rules",
+            proposal_id=str(proposal_id),
+            batch_id=str(batch_id),
+            violations=[violation.code for violation in violations],
         )
-        groups[file_record.agent_id].append(item)
+
+
+async def _invalid_approved_ids(session: AsyncSession) -> dict[uuid.UUID, tuple[DestinationViolation, ...]]:
+    """Every claimable row whose stored destination breaks a rule, with the rules it breaks.
+
+    Read as plain columns before the claim so those rows are never claimed at all: claiming and then
+    releasing one would rewrite its ``updated_at``, the token the operator's Undo carries.
+    """
+    stmt = (
+        select(RenameProposal.id, RenameProposal.proposed_path, RenameProposal.proposed_filename, FileRecord.current_path)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(
+            RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
+            Agent.revoked_at.is_(None),
+        )
+    )
+    invalid: dict[uuid.UUID, tuple[DestinationViolation, ...]] = {}
+    for proposal_id, proposed_path, proposed_filename, current_path in (await session.execute(stmt)).all():
+        violations = validate_proposed_destination(proposed_filename, proposed_path, source_name_of(current_path))
+        if violations:
+            invalid[proposal_id] = violations
+    return invalid
+
+
+def _wire_item(row: _DispatchRow) -> ExecuteBatchProposalItem:
+    """The one wire item a dispatch row becomes, for the claim, the read and the preflight alike."""
+    return ExecuteBatchProposalItem(
+        proposal_id=row.proposal_id,
+        file_id=row.file_id,
+        # phaze-shzdj: the move SOURCE is FileRecord.CURRENT_path -- where the file is
+        # NOW -- and never FileRecord.original_path, which is written once at ingest and
+        # never again, so shipping it made the SECOND execution of an already-renamed
+        # file resolve a source that no longer exists (and derive owning_root + the
+        # in-place-rename parent from that same stale value). Operator, 2026-08-24:
+        # "original_path should never change. it's the ORIGINAL location of the file.
+        # the current_path is where the file is now." current_path is NOT NULL
+        # (models/file.py:42) and required at the ingest boundary
+        # (``phaze.schemas.agent_files``), so there is no NULL case to fall back from.
+        # phaze-xzjrr: the wire field is `source_path`, a ROLE name -- it was called
+        # `original_path` while it carried that column, and kept the name for one bead
+        # after phaze-xzjrr's parent switched the column, which is the misdescription
+        # this rename removed. THIS ASSIGNMENT IS THE SEAM: the JSON key produced here
+        # is what tasks/execution.py reads and what an agent implementor codes against.
+        # It is pinned end to end by
+        # test_the_wire_key_the_dispatcher_produces_is_the_one_the_executor_moves_from.
+        source_path=row.current_path,
+        # proposed_path is the RELATIVE destination directory; '' (null ->
+        # '') tells the executor to rename in place. proposed_filename is
+        # always present (non-nullable column) and is what the executor
+        # appends under the owning scan_root to build the real destination.
+        proposed_path=row.proposed_path or "",
+        proposed_filename=row.proposed_filename,
+        sha256_hash=row.sha256_hash,
+    )
+
+
+def _group_items(rows: Iterable[_DispatchRow]) -> dict[str, list[ExecuteBatchProposalItem]]:
+    """Build the per-agent wire items, in ``rows`` order.
+
+    Shared by :func:`get_approved_proposals_grouped_by_agent` and :func:`claim_approved_proposals`
+    so the read and the claim can never build two different payloads for one proposal.
+    """
+    groups: dict[str, list[ExecuteBatchProposalItem]] = defaultdict(list)
+    for row in rows:
+        groups[row.agent_id].append(_wire_item(row))
     # Convert defaultdict -> plain dict so callers cannot accidentally mutate
     # by simply reading missing keys.
     return dict(groups)
+
+
+async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -> dict[str, list[ExecuteBatchProposalItem]]:
+    """Claim every dispatchable APPROVED proposal for ``batch_id``; returns the claimed rows grouped by agent. Does NOT commit.
+
+    phaze-jm3z5 (review R1 F1): a dispatched proposal used to stay APPROVED until its agent reported,
+    so undo, edit and reject all still succeeded while ``saq_jobs`` held a job carrying the OLD
+    source, destination and filename -- and the agent then moved the file anyway. The claim gives a
+    dispatched row its own status, ``executing``, which none of those operator transitions accept.
+
+    ONE conditional ``UPDATE ... FROM files, agents ... RETURNING``: the status guard sits in the
+    ``WHERE``, so a row an operator undid a moment earlier is simply not claimed, and two concurrent
+    dispatches can never claim one row (READ COMMITTED re-checks the guard against the row a
+    concurrent claim just committed). The population is exactly
+    :func:`get_approved_proposals_grouped_by_agent`'s -- APPROVED, on a non-revoked agent -- and the
+    returned groups are ordered the same way, ``(agent_id, created_at, id)``, so chunk boundaries do
+    not depend on which of the two built them.
+
+    The caller commits the claim BEFORE any Redis or broker I/O (the agent's report must find the
+    row ``executing``), and owns releasing whatever never reaches the broker
+    (:func:`release_unsent_proposals`).
+
+    phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a row whose stored destination breaks a name
+    or folder rule (:mod:`phaze.services.destination_validation`) is left APPROVED and unclaimed, and
+    each one is logged with the rules it breaks. Approval already refuses such a row; this is the
+    backstop for rows approved before the rules existed. The claimed rows are validated again, and
+    one that fails (rewritten between the read and the claim) is put back inside this transaction.
+    """
+    invalid = await _invalid_approved_ids(session)
+    _log_refused(batch_id, invalid)
+    stmt = (
+        update(RenameProposal)
+        .where(
+            RenameProposal.file_id == FileRecord.id,
+            FileRecord.agent_id == Agent.id,
+            Agent.revoked_at.is_(None),
+            RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
+            ~(RenameProposal.id == func.any(bindparam("invalid_proposal_ids", value=list(invalid), type_=ARRAY(PGUUID(as_uuid=True))))),
+        )
+        .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, exec_started_at=None, updated_at=func.now())
+        .returning(
+            RenameProposal.id,
+            RenameProposal.created_at,
+            RenameProposal.proposed_path,
+            RenameProposal.proposed_filename,
+            FileRecord.id.label("file_id"),
+            FileRecord.agent_id,
+            FileRecord.current_path,
+            FileRecord.sha256_hash,
+        )
+    )
+    claimed = sorted((await session.execute(stmt)).all(), key=lambda row: (row.agent_id, row.created_at, row.id))
+    rows = [
+        _DispatchRow(row.id, row.proposed_path, row.proposed_filename, row.file_id, row.agent_id, row.current_path, row.sha256_hash)
+        for row in claimed
+    ]
+    late = {row.proposal_id: violations for row in rows if (violations := _row_violations(row))}
+    if late:
+        _log_refused(batch_id, late)
+        await session.execute(
+            update(RenameProposal)
+            .where(RenameProposal.id.in_(list(late)), RenameProposal.exec_batch_id == batch_id)
+            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None)
+        )
+    return _group_items(row for row in rows if row.proposal_id not in late)
+
+
+_RELEASE_PAGE = 1_000
+"""Proposal ids per ``IN`` list in :func:`release_unsent_proposals`: one bind each, far under asyncpg's 32,767 cap."""
+
+
+async def release_unsent_proposals(session: AsyncSession, batch_id: uuid.UUID, proposal_ids: Collection[uuid.UUID]) -> int:
+    """Withdraw ``batch_id``'s claim on rows whose job provably never reached the broker. COMMITS. Returns how many moved.
+
+    ``executing -> approved``, ``exec_batch_id`` cleared, so the operator's approval stands and the
+    next Execute dispatches the row again. This is the dispatcher withdrawing its own claim, NOT a
+    review transition, which is why it is not an edge in :data:`~phaze.models.proposal.TRANSITIONS`
+    (see the comment there). The guard is the caller's knowledge that no job for these rows exists
+    -- a refused start, a chunk whose enqueue failed before the broker connection was live, or a
+    chunk the loop never reached. An AMBIGUOUS enqueue is never passed here: its job may exist.
+
+    ``WHERE status = 'executing' AND exec_batch_id = batch_id`` keeps a row the agent already
+    reported on, or a row another batch has since claimed, untouched. The session is rolled back
+    first: this runs on the dispatch's failure paths too, where the caller's transaction state is
+    not known.
+    """
+    await session.rollback()
+    ids = list(proposal_ids)
+    released = 0
+    for start in range(0, len(ids), _RELEASE_PAGE):
+        result = await session.execute(
+            update(RenameProposal)
+            .where(
+                RenameProposal.id.in_(ids[start : start + _RELEASE_PAGE]),
+                RenameProposal.status == ProposalStatus.EXECUTING.value,
+                RenameProposal.exec_batch_id == batch_id,
+            )
+            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, updated_at=func.now())
+        )
+        # An UPDATE's rowcount is the rows it changed (asyncpg reports the command tag), so nothing is fetched.
+        released += cast("CursorResult[Any]", result).rowcount
+    await session.commit()
+    return released
+
+
+class BatchProposalRow(NamedTuple):
+    """One proposal a batch has claimed, as the Execute page names it."""
+
+    proposal_id: uuid.UUID
+    original_filename: str
+    proposed_filename: str
+
+
+_BATCH_LISTING_CAP = 50
+"""Proposals named on the in-flight batch card; the card says how many more there are."""
+
+
+async def list_batch_proposals(session: AsyncSession, batch_id: uuid.UUID, *, limit: int = _BATCH_LISTING_CAP) -> tuple[list[BatchProposalRow], int]:
+    """The proposals ``batch_id`` has claimed and the agent has not yet reported on, plus their full count.
+
+    Read-only. ``WHERE status = 'executing' AND exec_batch_id = batch_id`` is exactly the claim
+    :func:`claim_approved_proposals` made (phaze-jm3z5), so a row the agent has since reported on
+    drops out of the listing -- the card names what is still in flight, not what ever was.
+    """
+    in_batch = (RenameProposal.exec_batch_id == batch_id, RenameProposal.status == ProposalStatus.EXECUTING.value)
+    total = (await session.execute(select(func.count()).select_from(RenameProposal).where(*in_batch))).scalar_one()
+    result = await session.execute(
+        select(RenameProposal.id, FileRecord.original_filename, RenameProposal.proposed_filename)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .where(*in_batch)
+        .order_by(RenameProposal.created_at, RenameProposal.id)
+        .limit(limit)
+    )
+    return [BatchProposalRow(r.id, r.original_filename, r.proposed_filename) for r in result.all()], int(total)
 
 
 async def count_revoked_skipped_proposals(session: AsyncSession) -> int:

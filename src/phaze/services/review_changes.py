@@ -9,7 +9,8 @@ from sqlalchemy.orm import selectinload
 import structlog
 
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
+from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_queries import Pagination, ProposalStats
 
 
@@ -82,19 +83,26 @@ class ChangesReviewReader(Protocol):
     ) -> ProposalWorkspacePage: ...
 
 
+# ADR-0008 (changes review approval boundary): the operator's *Approved* covers every row whose move
+# was authorized -- still to dispatch, claimed by a running batch (EXECUTING, phaze-jm3z5), or done.
+# Every ProposalStatus member is mapped here; _REVIEW_STATUS_FOR is total over the enum, so a status
+# added later fails loudly at import rather than falling through to a default bucket.
 _CHANGES_STATUS_MAP: dict[str, tuple[ProposalStatus, ...]] = {
     "needs_review": (ProposalStatus.PENDING,),
-    "approved": (ProposalStatus.APPROVED, ProposalStatus.EXECUTED),
+    "approved": (ProposalStatus.APPROVED, ProposalStatus.EXECUTING, ProposalStatus.EXECUTED),
     "blocked": (ProposalStatus.FAILED,),
     "rejected": (ProposalStatus.REJECTED,),
 }
+_REVIEW_STATUS_FOR: dict[ProposalStatus, str] = {status: label for label, statuses in _CHANGES_STATUS_MAP.items() for status in statuses}
+if set(_REVIEW_STATUS_FOR) != set(ProposalStatus):  # pragma: no cover - an import-time guard; the enum test proves it holds
+    raise RuntimeError(f"_CHANGES_STATUS_MAP does not map {sorted(set(ProposalStatus) - set(_REVIEW_STATUS_FOR))}")
 
 
 async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
     count_stmt = select(
         func.count().label("all"),
         func.count(case((RenameProposal.status == ProposalStatus.PENDING.value, 1))).label("needs_review"),
-        func.count(case((RenameProposal.status.in_((ProposalStatus.APPROVED.value, ProposalStatus.EXECUTED.value)), 1))).label("approved"),
+        func.count(case((RenameProposal.status.in_([status.value for status in _CHANGES_STATUS_MAP["approved"]]), 1))).label("approved"),
         func.count(case((RenameProposal.status == ProposalStatus.FAILED.value, 1))).label("blocked"),
         func.count(case((RenameProposal.status == ProposalStatus.REJECTED.value, 1))).label("rejected"),
     ).select_from(RenameProposal)
@@ -121,6 +129,19 @@ def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, i
     return warnings
 
 
+def destination_violation_messages(proposal: RenameProposal) -> list[str]:
+    """Each name or folder rule a live proposal breaks, as the sentence its row shows (phaze-vecbf).
+
+    Operator decision "Block at approve" (2026-12-14, epic phaze-9sftf): a stored row that breaks a rule stays, shows why, and
+    cannot be approved, singly or in bulk, until it is edited. A terminal row is a record of what
+    happened and is not judged. Needs ``proposal.file`` loaded.
+    """
+    if ProposalStatus(proposal.status) in TERMINAL_STATUSES:
+        return []
+    violations = validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
+    return [violation.message for violation in violations]
+
+
 def _build_changes_review_row(
     proposal: RenameProposal,
     collision_ids: set[str],
@@ -129,8 +150,9 @@ def _build_changes_review_row(
     threshold: int = 90,
 ) -> dict[str, Any]:
     raw_status = ProposalStatus(proposal.status)
-    review_status = next((label for label, values in _CHANGES_STATUS_MAP.items() if raw_status in values), "blocked")
+    review_status = _REVIEW_STATUS_FOR[raw_status]
     conflicts = ["Destination collides with another pending or approved operation; approval is blocked."] if str(proposal.id) in collision_ids else []
+    violations = destination_violation_messages(proposal)
     return {
         "id": proposal.id,
         "file_id": proposal.file_id,
@@ -144,8 +166,13 @@ def _build_changes_review_row(
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
         "other_warnings": _changes_review_warnings(proposal, threshold=threshold, include_confidence=False),
         "conflicts": conflicts,
+        "violations": violations,
         "bulk_eligible": (
-            raw_status == ProposalStatus.PENDING and proposal.confidence is not None and proposal.confidence >= threshold / 100 and not conflicts
+            raw_status == ProposalStatus.PENDING
+            and proposal.confidence is not None
+            and proposal.confidence >= threshold / 100
+            and not conflicts
+            and not violations
         ),
         "updated_at": proposal.updated_at,
         "review_token": f"{proposal.id}|{proposal.updated_at.isoformat()}|{proposal_review_digest(proposal)}",
@@ -279,5 +306,5 @@ class SqlChangesReviewReader:
             return ProposalWorkspacePage(
                 rows=[],
                 pagination=Pagination(page=1, page_size=page_size, total=0),
-                stats=ProposalStats(total=0, pending=0, approved=0, executed=0, rejected=0, failed=0, avg_confidence=None),
+                stats=ProposalStats(total=0, pending=0, approved=0, executing=0, executed=0, rejected=0, failed=0, avg_confidence=None),
             )

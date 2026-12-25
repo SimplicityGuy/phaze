@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
+from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisResult, AnalysisWindow
 from phaze.models.file import FileRecord
 from phaze.models.proposal import APPROVE_REJECT_FROM, UNDO_FROM, ProposalStatus, RenameProposal
@@ -28,6 +29,14 @@ from phaze.routers.shell import build_changes_review_context
 from phaze.routers.view_state import ListViewState
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids
+from phaze.services.destination_display import display_destination
+from phaze.services.destination_validation import (
+    describe_violations,
+    source_name_of,
+    validate_proposed_destination,
+    validate_proposed_filename,
+    validate_proposed_path,
+)
 from phaze.services.proposal_queries import (
     ProposalEditRefusedError,
     ProposalPendingConflictError,
@@ -42,7 +51,7 @@ from phaze.services.proposal_queries import (
     update_proposal_fields,
     update_proposal_status,
 )
-from phaze.services.review_changes import _changes_review_warnings
+from phaze.services.review_changes import _changes_review_warnings, destination_violation_messages
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
@@ -126,11 +135,15 @@ _V7_ROW_FACETS: dict[str, str] = {
 
 # phaze-3tj4: map a proposal's real status to the v7 diff-row lifecycle string so a mutation route
 # renders the row's actual affordances instead of hardcoding "pending". The reject route names its
-# state "skipped" (see reject_proposal above), so REJECTED maps there.
+# state "skipped" (see reject_proposal above), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
+# own row state, which renders no Undo/Edit/Skip (the routes refuse it). The map is total over the
+# enum and read with [] below, never .get(..., default): a status missing here is a KeyError, not a
+# row silently rendered with "pending" affordances.
 _ROW_STATE_FOR_STATUS: dict[ProposalStatus, str] = {
     ProposalStatus.PENDING: "pending",
     ProposalStatus.APPROVED: "approved",
     ProposalStatus.REJECTED: "skipped",
+    ProposalStatus.EXECUTING: "executing",
     ProposalStatus.EXECUTED: "executed",
     ProposalStatus.FAILED: "failed",
 }
@@ -213,6 +226,7 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
     before, after, edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet)
     pid = proposal.id
     threshold_query = f"?threshold={threshold}" if threshold != 90 else ""
+    violations = destination_violation_messages(proposal)
     return {
         "row_id_prefix": row_id_prefix,
         "pid": pid,
@@ -227,13 +241,19 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
         "row_state": row_state,
         "confidence": proposal.confidence,
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
+        # phaze-vecbf: a row breaking a name or folder rule shows why and offers Edit, not Approve.
+        "violations": violations,
+        "bulk_invalid": bool(violations),
+        "show_approve": not violations,
         "consequences": (
             "Rename in place on the owning file server."
             if proposal.proposed_path is None
             else "Rename and move on the owning file server; execution remains separately gated."
         ),
         "eligibility_reason": (
-            "Eligible for selected bulk approval."
+            "Excluded: the proposed name or folder breaks a rule; edit it before approving."
+            if violations and ProposalStatus(proposal.status) == ProposalStatus.PENDING
+            else "Eligible for selected bulk approval."
             if ProposalStatus(proposal.status) == ProposalStatus.PENDING
             and proposal.confidence is not None
             and proposal.confidence >= threshold / 100
@@ -341,6 +361,17 @@ async def approve_proposal(
         raise HTTPException(status_code=400, detail="A reviewed proposal version is required")
     if str(proposal_id) in await get_review_collision_ids(session):
         raise HTTPException(status_code=409, detail="Destination collides with another pending or approved proposal")
+    # phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a stored row that breaks a name or folder
+    # rule stays, but cannot be approved. The row read here is the one the guarded UPDATE below will
+    # transition only if its updated_at still equals the reviewed token, so a concurrent rewrite
+    # cannot slip an unchecked destination past this check.
+    stored = await _stored_destination(session, proposal_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    filename, path, current_path = stored
+    violations = validate_proposed_destination(filename, path, source_name_of(current_path))
+    if violations:
+        raise HTTPException(status_code=409, detail=f"Cannot approve: {describe_violations(violations)} Edit the proposal first.")
     proposal = await _guarded_status_update(
         session,
         proposal_id,
@@ -467,49 +498,49 @@ async def proposal_timeline(
     )
 
 
-def _reject_if_invalid_common(value: str) -> None:
-    """Shared guard for both facets: non-empty, no control chars, no ``..`` traversal (T-60-02).
+def _validate_proposed_value(proposed: str, *, is_path: bool, source_name: str) -> str:
+    """Validate + normalize an operator-edited ``proposed`` value (D-05, T-60-02, phaze-vecbf).
 
-    phaze-bk9el.10: split out of ``_validate_proposed_value`` (flagged ``complex_method``, CCN 9)
-    so the two facets' checks are no longer one function's branches -- a pure extraction, every
-    check byte-identical to the code it replaces.
+    Whitespace around the value is dropped, and a folder loses its trailing ``/`` and doubled ``//``.
+    Everything else is checked as typed by the one destination validator
+    (:mod:`phaze.services.destination_validation`) for the facet being edited, and every broken rule
+    is named in the ``400``: a hostile or mistaken edit never reaches the row a later move consumes.
+    A leading ``/`` is refused rather than stripped (review R5 F3: ``/etc/cron.d`` used to be stored
+    as the relative ``etc/cron.d`` with no notice). Only the edited facet is checked, so an operator
+    can repair a stored proposal one field at a time.
     """
+    value = proposed.strip()
     if not value:
         raise HTTPException(status_code=400, detail="Proposed value must not be empty")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
-        raise HTTPException(status_code=400, detail="Proposed value must not contain control characters")
-    if ".." in value:
-        raise HTTPException(status_code=400, detail="Proposed value must not contain '..'")
-
-
-def _normalize_proposed_path(value: str) -> str:
-    """The path facet's own normalization: mirror ``services/proposal.py``'s ``store_proposals``
-    sanitize (``strip('/')`` + collapse ``//``). Split out of ``_validate_proposed_value``
-    alongside :func:`_reject_if_invalid_common` (phaze-bk9el.10) -- same behavior, its own name.
-    """
-    value = value.strip("/")
-    while "//" in value:
-        value = value.replace("//", "/")
-    if not value:
-        raise HTTPException(status_code=400, detail="Proposed path must not be empty")
+    if is_path:
+        value = value.rstrip("/")
+        while "//" in value:
+            value = value.replace("//", "/")
+        if not value:
+            raise HTTPException(status_code=400, detail="Proposed path must not be empty")
+        violations = validate_proposed_path(value)
+    else:
+        violations = validate_proposed_filename(value, source_name)
+    if violations:
+        raise HTTPException(status_code=400, detail=describe_violations(violations))
     return value
 
 
-def _validate_proposed_value(proposed: str, *, is_path: bool) -> str:
-    """Validate + normalize an operator-edited ``proposed`` value (D-05, T-60-02).
+async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> tuple[str, str | None, str] | None:
+    """``(proposed_filename, proposed_path, current_path)`` of one proposal, or None when it does not exist.
 
-    Rejects empty/whitespace-only values, any ``..`` (path-traversal), and NUL/control chars;
-    the filename facet additionally rejects any ``/``. The path facet mirrors ``store_proposals``
-    normalization (``strip('/')`` + collapse ``//``). Raises ``HTTPException(400)`` on any
-    violation so a hostile edit can never reach the persisted row a later physical move consumes.
+    Read as plain columns, not as an ORM entity: the session is ``expire_on_commit=False``, so an
+    entity loaded here would sit in the identity map and the route's later re-select would hand back
+    its pre-write attributes (status, ``updated_at``) instead of the row it just wrote.
     """
-    value = proposed.strip()
-    _reject_if_invalid_common(value)
-    if not is_path:
-        if "/" in value:
-            raise HTTPException(status_code=400, detail="Proposed filename must not contain '/'")
-        return value
-    return _normalize_proposed_path(value)
+    row = (
+        await session.execute(
+            select(RenameProposal.proposed_filename, RenameProposal.proposed_path, FileRecord.current_path)
+            .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+            .where(RenameProposal.id == proposal_id)
+        )
+    ).one_or_none()
+    return None if row is None else (row[0], row[1], row[2])
 
 
 @router.patch("/{proposal_id}/edit", response_class=HTMLResponse, description="Persist an operator edit to a proposal BEFORE approve.")
@@ -531,7 +562,10 @@ async def edit_proposal(
     partial keeps this endpoint's own test green.
     """
     is_path = facet == "path"
-    value = _validate_proposed_value(proposed, is_path=is_path)
+    stored = await _stored_destination(session, proposal_id)
+    if stored is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    value = _validate_proposed_value(proposed, is_path=is_path, source_name=source_name_of(stored[2]))
     # phaze-3tj4: edits are only legal on PENDING rows. Without this guard an edit that lands after
     # a concurrent approval rewrote the proposed_path an APPROVED row feeds into execution_dispatch,
     # redirecting a reviewed move to an unreviewed destination (and edits to terminal EXECUTED/FAILED
@@ -552,7 +586,7 @@ async def edit_proposal(
     # never re-rendered with pending affordances it no longer has.
     row_id_prefix, facet = _row_target(request, proposal_id)
     return _diff_row_response(
-        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS.get(ProposalStatus(proposal.status), "pending"), threshold=threshold
+        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
     )
 
 
@@ -694,6 +728,15 @@ async def bulk_approval_preview(
         view = view.with_(status="needs_review")
     preview = await preview_bulk_approval_page(session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100)
     eligible = preview.tokens
+    agent_ids = {proposal.file.agent_id for proposal in preview.proposals}
+    agent_roots = (
+        {
+            row.id: list(row.scan_roots or [])
+            for row in (await session.execute(select(Agent.id, Agent.scan_roots).where(Agent.id.in_(agent_ids)))).all()
+        }
+        if agent_ids
+        else {}
+    )
     context = {
         "threshold": threshold,
         "scope": scope,
@@ -709,7 +752,9 @@ async def bulk_approval_preview(
                 "before_filename": proposal.file.original_filename,
                 "before_destination": proposal.file.current_path,
                 "after_filename": proposal.proposed_filename,
-                "after_destination": str(Path(proposal.proposed_path or str(Path(proposal.file.current_path).parent)) / proposal.proposed_filename),
+                "after_destination": display_destination(
+                    proposal.file.current_path, proposal.proposed_path, proposal.proposed_filename, agent_roots.get(proposal.file.agent_id, ())
+                ),
                 "confidence": proposal.confidence,
             }
             for proposal in preview.proposals

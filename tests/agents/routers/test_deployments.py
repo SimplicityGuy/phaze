@@ -4,10 +4,12 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from phaze.config import ControlSettings
 from phaze.database import get_session
 from phaze.models.deployment import Deployment
 from phaze.routers import admin_agents, deployments
@@ -19,6 +21,19 @@ _ANALYZE_ID = "c" * 64
 _META_ID = "d" * 64
 _CLOUD_ID = "f" * 64
 _DIGEST = "sha256:" + "e" * 64
+_TOKEN = "reporter-token-for-tests"
+_AUTH = {"Authorization": f"Bearer {_TOKEN}"}
+
+
+def _pin_token(monkeypatch: pytest.MonkeyPatch, token: str | None) -> None:
+    """Pin the router's settings to a ControlSettings with (or without) the reporter token."""
+    settings = ControlSettings.model_construct(deployment_report_token=SecretStr(token) if token is not None else None)
+    monkeypatch.setattr("phaze.routers.deployments.get_settings", lambda: settings)
+
+
+@pytest.fixture(autouse=True)
+def _reporter_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    _pin_token(monkeypatch, _TOKEN)
 
 
 def _app(session: AsyncSession) -> FastAPI:
@@ -35,6 +50,7 @@ async def test_mixed_versions_and_unknown_metadata_survive_refresh(session: Asyn
     async with AsyncClient(transport=ASGITransport(app=_app(session)), base_url="http://test") as client:
         first = await client.post(
             "/api/internal/deployments",
+            headers=_AUTH,
             json={
                 "host": "host-prod",
                 "containers": [
@@ -81,9 +97,11 @@ async def test_snapshot_removes_only_stopped_containers_on_reporting_host(sessio
     async with AsyncClient(transport=ASGITransport(app=_app(session)), base_url="http://test") as client:
         for host, container_id in (("host-prod", _API_ID), ("host-store", _ANALYZE_ID)):
             assert (
-                await client.post("/api/internal/deployments", json={"host": host, "containers": [{"container_id": container_id, "service": "api"}]})
+                await client.post(
+                    "/api/internal/deployments", headers=_AUTH, json={"host": host, "containers": [{"container_id": container_id, "service": "api"}]}
+                )
             ).status_code == 204
-        assert (await client.post("/api/internal/deployments", json={"host": "host-prod", "containers": []})).status_code == 204
+        assert (await client.post("/api/internal/deployments", headers=_AUTH, json={"host": "host-prod", "containers": []})).status_code == 204
         rows = (await session.execute(select(Deployment))).scalars().all()
         assert [row.container_id for row in rows] == [_ANALYZE_ID]
 
@@ -97,4 +115,51 @@ async def test_inventory_rejects_unbounded_and_non_phaze_data(session: AsyncSess
             {"host": "host-prod", "containers": [{"container_id": _API_ID, "service": "postgres"}]},
             {"host": "host-prod", "containers": [{"container_id": _API_ID, "service": "api", "image_ref": "user:password@registry/phaze:tag"}]},
         ):
-            assert (await client.post("/api/internal/deployments", json=report)).status_code == 422
+            assert (await client.post("/api/internal/deployments", headers=_AUTH, json=report)).status_code == 422
+
+
+_REPORT = {"host": "host-prod", "containers": [{"container_id": _API_ID, "service": "api"}]}
+
+
+async def _rows(session: AsyncSession) -> list[Deployment]:
+    return list((await session.execute(select(Deployment))).scalars().all())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="no-token"),
+        pytest.param({"Authorization": "Bearer wrong-token"}, id="wrong-token"),
+        pytest.param({"Authorization": f"Basic {_TOKEN}"}, id="wrong-scheme"),
+        pytest.param({"Authorization": "Bearer "}, id="empty-bearer"),
+    ],
+)
+async def test_report_without_the_right_token_is_refused_and_writes_nothing(session: AsyncSession, headers: dict[str, str]) -> None:
+    """A missing or wrong reporter token gets 401 and the inventory is untouched."""
+    async with AsyncClient(transport=ASGITransport(app=_app(session)), base_url="http://test") as client:
+        response = await client.post("/api/internal/deployments", headers=headers, json=_REPORT)
+    assert response.status_code == 401
+    assert await _rows(session) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unset", [None, ""], ids=["unset", "empty"])
+async def test_unset_server_token_refuses_every_report_even_a_matching_empty_one(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, unset: str | None
+) -> None:
+    """Fail closed: with no server token configured nothing is accepted, including a bearer built from nothing."""
+    _pin_token(monkeypatch, unset)
+    async with AsyncClient(transport=ASGITransport(app=_app(session)), base_url="http://test") as client:
+        for headers in ({}, _AUTH, {"Authorization": "Bearer "}):
+            assert (await client.post("/api/internal/deployments", headers=headers, json=_REPORT)).status_code == 401
+    assert await _rows(session) == []
+
+
+@pytest.mark.asyncio
+async def test_right_token_writes_the_inventory(session: AsyncSession) -> None:
+    """The dedicated bearer is accepted and the inventory is written."""
+    async with AsyncClient(transport=ASGITransport(app=_app(session)), base_url="http://test") as client:
+        response = await client.post("/api/internal/deployments", headers=_AUTH, json=_REPORT)
+    assert response.status_code == 204
+    assert [row.container_id for row in await _rows(session)] == [_API_ID]

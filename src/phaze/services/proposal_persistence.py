@@ -5,11 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 import uuid
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 import structlog
 
+from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.date_convention import CONTEXT_KEY as DATE_CONVENTION_CONTEXT_KEY
+from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.pg_text import sanitize_pg_text
 
 
@@ -23,6 +25,13 @@ if TYPE_CHECKING:
 
 # Preserve the facade's historical logger name so warning attribution is unchanged.
 logger = structlog.get_logger("phaze.services.proposal")
+
+DESTINATION_VIOLATIONS_KEY = "destination_violations"
+"""``context_used`` key holding the rules the model's proposal broke when it was stored (phaze-vecbf).
+
+The row itself keeps the model's values unaltered; approval re-runs the validator on the stored
+values, so this list is the record of what the model proposed, not the gate.
+"""
 
 
 def _sanitize_json(value: Any) -> Any:
@@ -54,6 +63,7 @@ async def store_proposals(
     ownership.
     """
     count = 0
+    current_paths = await _current_paths(session, file_ids)
     for proposal in batch_response.proposals:
         idx = proposal.file_index
         if not (0 <= idx < len(file_ids)):
@@ -85,6 +95,16 @@ async def store_proposals(
             while "//" in path_raw:
                 path_raw = path_raw.replace("//", "/")
 
+        # phaze-vecbf: a proposal that breaks a name or folder rule is stored as the model wrote it and
+        # flagged here; approval refuses it until the operator edits it (review R1 F6).
+        current_path = current_paths.get(fid)
+        violations = validate_proposed_destination(
+            proposal.proposed_filename, path_raw or None, source_name_of(current_path) if current_path is not None else None
+        )
+        if violations:
+            context_used[DESTINATION_VIOLATIONS_KEY] = [violation.code for violation in violations]
+            logger.warning("proposal breaks the destination rules; stored blocked", file_id=fid, violations=[v.code for v in violations])
+
         row = {
             "id": uuid.uuid4(),
             "file_id": uuid.UUID(fid),
@@ -111,3 +131,12 @@ async def store_proposals(
         await session.execute(stmt)
         count += 1
     return count
+
+
+async def _current_paths(session: AsyncSession, file_ids: list[str]) -> dict[str, str]:
+    """Map each file id to its ``current_path``: the file a move starts from, whose extension the name must keep."""
+    ids = [uuid.UUID(fid) for fid in file_ids]
+    if not ids:
+        return {}
+    rows = (await session.execute(select(FileRecord.id, FileRecord.current_path).where(FileRecord.id.in_(ids)))).all()
+    return {str(file_id): current_path for file_id, current_path in rows}

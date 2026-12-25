@@ -82,16 +82,18 @@ async def test_workspace_renders_filter_tabs_and_search(
     # Assert on each tab's DESTINATION rather than its visible word: "All"/"Pending" etc. occur in
     # unrelated chrome all over the shell, so a label-substring check would pass against a page with
     # no tabs at all.
-    for value in ("all", "pending", "approved", "executed", "failed", "rejected"):
+    for value in ("all", "pending", "approved", "executing", "executed", "failed", "rejected"):
         assert f"status={value}" in body, f"the {value} tab must render with its own filter URL"
 
     assert 'name="q"' in body, "the adopted search box must render"
     assert 'placeholder="Search by filename..."' in body
 
-    # The count badges are corpus-wide, not page-wide: 6 total / 3 pending / 2 approved / 0 executed
-    # / 0 failed (Blocked) / 1 rejected.
+    # The count badges are corpus-wide, not page-wide: 6 total / 3 pending / 2 approved / 0 executing
+    # (phaze-jm3z5) / 0 executed / 0 failed (Blocked) / 1 rejected.
     badges = [chunk.split(">", 1)[1].split("<")[0].strip() for chunk in body.split('data-not-status-pill="count chip"')[1:]]
-    assert badges == ["6", "3", "2", "0", "0", "1"], f"tab counts must be total/pending/approved/executed/failed/rejected, got {badges}"
+    assert badges == ["6", "3", "2", "0", "0", "0", "1"], (
+        f"tab counts must be total/pending/approved/executing/executed/failed/rejected, got {badges}"
+    )
 
 
 @pytest.mark.asyncio
@@ -208,7 +210,7 @@ async def test_executed_proposals_are_counted_by_a_tab_and_not_only_by_all(
     total, per_status = badges[0], badges[1:]
     assert total == 7, f"the corpus is 3 pending + 2 approved + 1 executed + 1 rejected, got All={total}"
     assert sum(per_status) == total, f"the per-status badges {per_status} do not account for All={total}"
-    assert per_status[2] == 1, "the executed proposal must be counted by the Executed tab"
+    assert per_status[3] == 1, "the executed proposal must be counted by the Executed tab"
 
     # And the tab is a real filter, not a badge with nowhere to go.
     only_executed = (await client.get("/s/propose?status=executed", headers=_LIST_TARGET)).text
@@ -243,7 +245,7 @@ async def test_failed_proposals_have_a_blocked_tab(
     total, per_status = badges[0], badges[1:]
     assert total == 7, f"the corpus is 3 pending + 2 approved + 1 failed + 1 rejected, got All={total}"
     assert sum(per_status) == total, f"the per-status badges {per_status} do not account for All={total}"
-    assert per_status[3] == 1, "the failed proposal must be counted by the Blocked tab"
+    assert per_status[4] == 1, "the failed proposal must be counted by the Blocked tab"
 
     # And the tab is a real filter, not a badge with nowhere to go.
     only_blocked = (await client.get("/s/propose?status=failed", headers=_LIST_TARGET)).text
@@ -297,7 +299,7 @@ async def test_tab_click_updates_active_underline_and_aria_current(
     tabs_markup = approved.split("</nav>")[0]
     assert tabs_markup.count('aria-current="page"') == 1, "exactly one tab may be announced current"
     blocks = {block.split("status=")[1].split("&")[0]: block for block in tabs_markup.split("<button")[1:]}
-    assert set(blocks) == {"all", "pending", "approved", "executed", "failed", "rejected"}
+    assert set(blocks) == {"all", "pending", "approved", "executing", "executed", "failed", "rejected"}
 
     assert 'aria-current="page"' in blocks["approved"], "the clicked (now-active) tab must be aria-current"
     assert "border-b-2 border-action-brand" in blocks["approved"], "the clicked tab must carry the active underline"

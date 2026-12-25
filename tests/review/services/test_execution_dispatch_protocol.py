@@ -196,8 +196,8 @@ async def test_a_failing_seed_leaves_no_claim_outstanding() -> None:
 async def test_nothing_is_enqueued_before_the_claim_is_held() -> None:
     """The claim is the single-dispatch guard (phaze-fa2p) -- it must precede the first enqueue.
 
-    Approved proposals stay APPROVED for the whole dispatch, so any chunk enqueued before the
-    sentinel is held is a chunk a concurrent POST can duplicate.
+    The sentinel is the one-batch-at-a-time guard (the row claim of phaze-jm3z5 now also keeps a
+    second POST off the same rows), so no chunk may be enqueued before it is held.
     """
     redis = _RecordingRedis()
     scripts, _mocks = _scripts(redis)
@@ -353,7 +353,8 @@ async def test_the_session_is_committed_before_any_redis_or_broker_call(monkeypa
     redis.pipe.execute = _watched_execute  # type: ignore[method-assign]
 
     monkeypatch.setattr(execution, "detect_collisions", AsyncMock(return_value=[]))
-    monkeypatch.setattr(execution, "get_approved_proposals_grouped_by_agent", AsyncMock(return_value={"agent-a": [_proposal("agent-a")]}))
+    monkeypatch.setattr(execution, "release_unsent_proposals", AsyncMock(return_value=0))
+    monkeypatch.setattr(execution, "claim_approved_proposals", AsyncMock(return_value={"agent-a": [_proposal("agent-a")]}))
     monkeypatch.setattr(execution, "count_revoked_skipped_proposals", AsyncMock(return_value=0))
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -657,7 +658,8 @@ async def test_the_progress_card_matches_the_pre_refactor_context_exactly(
     scripts, _mocks = _scripts(redis)
     monkeypatch.setattr(execution, "_dispatch_scripts", lambda: scripts)
     monkeypatch.setattr(execution, "detect_collisions", AsyncMock(return_value=[]))
-    monkeypatch.setattr(execution, "get_approved_proposals_grouped_by_agent", AsyncMock(return_value=groups))
+    monkeypatch.setattr(execution, "release_unsent_proposals", AsyncMock(return_value=0))
+    monkeypatch.setattr(execution, "claim_approved_proposals", AsyncMock(return_value=groups))
     monkeypatch.setattr(execution, "count_revoked_skipped_proposals", AsyncMock(return_value=4))
 
     app = FastAPI()
@@ -690,3 +692,180 @@ async def test_the_progress_card_matches_the_pre_refactor_context_exactly(
         },
     )
     assert response.text == expected
+
+
+# phaze-jm3z5: release of claimed rows whose job provably never reached the broker
+#
+# The route claims rows (approved -> executing) and commits BEFORE the protocol runs; the protocol
+# owns knowing which claimed ids reached the broker. These pin that the release callback receives
+# exactly the ids whose job cannot exist, on every exit -- and never an id whose job may exist.
+
+
+class _ReleaseRecorder:
+    """``release_unsent`` double: records each call's id set."""
+
+    def __init__(self) -> None:
+        self.calls: list[frozenset[uuid.UUID]] = []
+
+    async def __call__(self, proposal_ids: frozenset[uuid.UUID]) -> None:
+        self.calls.append(proposal_ids)
+
+
+def _ids(*items: ExecuteBatchProposalItem) -> frozenset[uuid.UUID]:
+    return frozenset(item.proposal_id for item in items)
+
+
+async def test_a_clean_dispatch_releases_nothing() -> None:
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis)
+    release = _ReleaseRecorder()
+    batch_id = uuid.uuid4()
+
+    outcome = await dispatch_approved_batch(
+        redis_client=redis,  # type: ignore[arg-type]
+        task_router=_task_router(),
+        groups={"agent-a": [_proposal("agent-a"), _proposal("agent-a")], "agent-b": [_proposal("agent-b")]},
+        agent_names={},
+        scripts=scripts,
+        batch_id=batch_id,
+        release_unsent=release,
+    )
+
+    assert outcome.kind is DispatchOutcomeKind.STARTED
+    assert outcome.batch_id == batch_id, "the protocol must use the id the caller stamped on the claimed rows"
+    assert release.calls == []
+
+
+async def test_a_refused_dispatch_releases_every_claimed_row() -> None:
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis, claim_result=0)
+    release = _ReleaseRecorder()
+    a1, a2, b1 = _proposal("agent-a"), _proposal("agent-a"), _proposal("agent-b")
+
+    outcome = await dispatch_approved_batch(
+        redis_client=redis,  # type: ignore[arg-type]
+        task_router=_task_router(),
+        groups={"agent-a": [a1, a2], "agent-b": [b1]},
+        agent_names={},
+        scripts=scripts,
+        release_unsent=release,
+    )
+
+    assert outcome.kind is DispatchOutcomeKind.REFUSED
+    assert release.calls == [_ids(a1, a2, b1)]
+
+
+async def test_a_partial_dispatch_releases_only_the_chunk_that_never_enqueued() -> None:
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis)
+    release = _ReleaseRecorder()
+    a1, b1 = _proposal("agent-a"), _proposal("agent-b")
+
+    async def _enqueue(**kwargs: Any) -> None:
+        if kwargs["agent_id"] == "agent-b":
+            raise RuntimeError("broker refused before the connection was live")
+
+    outcome = await dispatch_approved_batch(
+        redis_client=redis,  # type: ignore[arg-type]
+        task_router=_task_router(side_effect=_enqueue),
+        groups={"agent-a": [a1], "agent-b": [b1]},
+        agent_names={},
+        scripts=scripts,
+        release_unsent=release,
+    )
+
+    assert outcome.kind is DispatchOutcomeKind.PARTIAL
+    assert release.calls == [_ids(b1)]
+
+
+async def test_an_ambiguous_enqueue_is_never_released() -> None:
+    """The job may exist: releasing the row would let the next Execute dispatch it a second time."""
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis)
+    release = _ReleaseRecorder()
+    a1, b1 = _proposal("agent-a"), _proposal("agent-b")
+
+    async def _enqueue(**kwargs: Any) -> None:
+        if kwargs["agent_id"] == "agent-a":
+            raise AmbiguousEnqueueError("connection dropped after the INSERT was sent")
+        raise RuntimeError("definitely never sent")
+
+    await dispatch_approved_batch(
+        redis_client=redis,  # type: ignore[arg-type]
+        task_router=_task_router(side_effect=_enqueue),
+        groups={"agent-a": [a1], "agent-b": [b1]},
+        agent_names={},
+        scripts=scripts,
+        release_unsent=release,
+    )
+
+    assert release.calls == [_ids(b1)]
+
+
+async def test_an_interrupted_enqueue_keeps_the_in_flight_chunk_and_releases_the_rest() -> None:
+    """A cancellation mid-await: the in-flight chunk may have committed (phaze-19u7g); the later ones never started."""
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis)
+    release = _ReleaseRecorder()
+    a1, b1, c1 = _proposal("agent-a"), _proposal("agent-b"), _proposal("agent-c")
+
+    async def _enqueue(**kwargs: Any) -> None:
+        if kwargs["agent_id"] == "agent-b":
+            raise KeyboardInterrupt  # a BaseException, like a CancelledError landing mid-await
+
+    with pytest.raises(KeyboardInterrupt):
+        await dispatch_approved_batch(
+            redis_client=redis,  # type: ignore[arg-type]
+            task_router=_task_router(side_effect=_enqueue),
+            groups={"agent-a": [a1], "agent-b": [b1], "agent-c": [c1]},
+            agent_names={},
+            scripts=scripts,
+            release_unsent=release,
+        )
+
+    assert release.calls == [_ids(c1)]
+
+
+@pytest.mark.parametrize("fault", ["seed", "claim"])
+async def test_a_redis_fault_before_any_enqueue_releases_every_claimed_row(fault: str) -> None:
+    """No job was enqueued, so none can exist: the claim is withdrawn and the fault still propagates."""
+    redis = _RecordingRedis()
+    scripts, mocks = _scripts(redis)
+    if fault == "seed":
+        redis.pipe.fail_on_execute = RuntimeError("redis fault")
+    else:
+        mocks["claim"].side_effect = RuntimeError("redis fault")
+    release = _ReleaseRecorder()
+    a1, a2 = _proposal("agent-a"), _proposal("agent-a")
+    router = _task_router()
+
+    with pytest.raises(RuntimeError, match="redis fault"):
+        await dispatch_approved_batch(
+            redis_client=redis,  # type: ignore[arg-type]
+            task_router=router,
+            groups={"agent-a": [a1, a2]},
+            agent_names={},
+            scripts=scripts,
+            release_unsent=release,
+        )
+
+    router.enqueue_for_agent.assert_not_awaited()
+    assert release.calls == [_ids(a1, a2)]
+
+
+async def test_an_empty_dispatch_releases_nothing() -> None:
+    release = _ReleaseRecorder()
+    redis = _RecordingRedis()
+    scripts, _mocks = _scripts(redis)
+
+    outcome = await dispatch_approved_batch(
+        redis_client=redis,  # type: ignore[arg-type]
+        task_router=_task_router(),
+        groups={},
+        agent_names={},
+        scripts=scripts,
+        release_unsent=release,
+    )
+
+    assert outcome.kind is DispatchOutcomeKind.EMPTY
+    assert release.calls == []

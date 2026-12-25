@@ -124,6 +124,10 @@ _KEY_BUILDERS: dict[str, Callable[[dict[str, Any]], str]] = {
     # correctly a distinct job. Keying on file_id would make an undo silently collapse into the
     # write it is reverting.
     "write_file_tags": lambda k: str(k["log_id"]),
+    # phaze-bujj6: keyed on the pre-minted CueWriteLog id, for the same reason as write_file_tags. Each
+    # click mints a new row, so a re-generate is still a distinct job; a duplicate dispatch of ONE
+    # click dedups, and the ledger row lets orphan recovery re-drive a job lost before it reported.
+    "write_cue_sheet": lambda k: str(k["log_id"]),
     # phaze-5fta.3: a CONSTANT key -- the whole (release_group, date_order) key space is one
     # logical unit of work, and the task's only kwarg (batch_size) is a memory knob that does not
     # change what is computed. Keying it collapses an operator double-click into one full-corpus

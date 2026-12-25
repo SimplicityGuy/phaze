@@ -37,6 +37,9 @@ HOSTILE = [
 
 @pytest.mark.parametrize("headers", HOSTILE)
 async def test_hostile_valid_pins_have_no_mutation_or_enqueue(client, session, headers):
+    # The `client` fixture defaults to the app's own Origin (phaze-zfbb0); these cases mean the
+    # evidence in `headers` and nothing else, including none at all.
+    del client.headers["Origin"]
     media, companion, selected = await selected_inventory(session)
     link = DiscogsLink(source_observation_id=selected.observation_id, source_track_position=1, discogs_release_id="synthetic", confidence=90)
     session.add(link)
@@ -153,6 +156,7 @@ async def test_only_trusted_asgi_proxy_handling_changes_effective_scheme():
 
 
 async def test_explicit_json_api_retains_contract_without_simple_type_downgrade(client, session):
+    del client.headers["Origin"]  # header-less is the contract under test (phaze-zfbb0 default)
     media, _companion, selected = await selected_inventory(session)
     observation = await session.get(ProviderSourceObservation, selected.observation_id)
     body = {"media_id": str(media.id), "raw_observation_id": str(observation.parent_id)}

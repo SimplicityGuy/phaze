@@ -27,7 +27,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import RenameProposal
 from phaze.routers import agent_exec_batches, agent_execution, agent_proposals
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
-from phaze.services.agent_client import AgentApiServerError
+from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
 from phaze.tasks import execution
 from tests.db_guard import integration_dsns
 from tests.review.tasks._execution_contract_scenarios import _patch_settings
@@ -40,9 +40,17 @@ if TYPE_CHECKING:
 
 
 class _RouteClient:
-    def __init__(self, client: AsyncClient, failed_proposal: uuid.UUID | None) -> None:
+    def __init__(self, client: AsyncClient, failed_proposal: uuid.UUID | None, agent_token: str) -> None:
         self.client = client
         self.failed_proposal = failed_proposal
+        # phaze-hbfms: the pre-move claim check goes through the REAL client (its 4xx -> exception
+        # mapping is what the task branches on) against the REAL route, and every call is counted.
+        self.real = PhazeAgentClient(base_url=str(client.base_url), token=agent_token, _client=client)
+        self.claims: list[uuid.UUID] = []
+
+    async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: Any) -> None:
+        self.claims.append(proposal_id)
+        await self.real.claim_execution_proposal(proposal_id, payload)
 
     async def _send(self, method: str, path: str, payload: Any) -> None:
         response = await self.client.request(method, path, json=payload.model_dump(mode="json", exclude_unset=True))
@@ -86,6 +94,7 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
     files = []
     proposals = []
     items = []
+    batch_id = uuid.uuid4()
     for index in range(2):
         source = tmp_path / f"source-{index}.mp3"
         source.write_bytes(f"synthetic audio {index}".encode())
@@ -100,7 +109,10 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
             file_size=source.stat().st_size,
             sha256_hash=digest,
         )
-        proposal = RenameProposal(id=uuid.uuid4(), file_id=file.id, proposed_filename=f"dest-{index}.mp3", proposed_path="", status="approved")
+        # Seeded as dispatch leaves a row (phaze-jm3z5): claimed, ``executing``, for this batch.
+        proposal = RenameProposal(
+            id=uuid.uuid4(), file_id=file.id, proposed_filename=f"dest-{index}.mp3", proposed_path="", status="executing", exec_batch_id=batch_id
+        )
         session.add(file)
         session.add(proposal)
         files.append(file)
@@ -116,7 +128,7 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
             )
         )
     await session.commit()
-    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id=agent.id, proposals=items)
+    payload = ExecuteApprovedBatchPayload(batch_id=batch_id, agent_id=agent.id, proposals=items)
     queue = Queue.from_url(integration_dsns()[0], name=f"committed-report-{uuid.uuid4().hex}")
     await queue.connect()
     job = await queue.enqueue("execute_approved_batch", retries=3, **payload.model_dump(mode="json"))
@@ -151,7 +163,7 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://synthetic", headers={"Authorization": f"Bearer {token}"}) as client:
-            api = _RouteClient(client, proposals[1].id if fault == "callback" else None)
+            api = _RouteClient(client, proposals[1].id if fault == "callback" else None, token)
             actual_update = job.update
 
             async def interrupted_update(**kwargs: Any) -> None:
@@ -176,13 +188,13 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
                     assert Path(items[0].source_path).read_bytes() == b"synthetic audio 0"
                     assert not (tmp_path / "dest-0.mp3").exists()
                     await session.refresh(proposals[0])
-                    assert proposals[0].status == "approved"
+                    assert proposals[0].status == "executing"
                 assert len(moves) == expected_moves
                 if fault in {"intent", "failed_metadata"}:
                     assert Path(items[1].source_path).read_bytes() == b"synthetic audio 1"
                     assert not (tmp_path / "dest-1.mp3").exists()
                 await session.refresh(proposals[1])
-                assert proposals[1].status == "approved"
+                assert proposals[1].status == "executing"
                 assert (await redis.hgetall(key))["status"] == "running"
                 assert await redis.exists(agent_exec_batches.ACTIVE_DISPATCH_KEY)
                 # The in-memory job is discarded. SAQ itself deserializes the
@@ -207,6 +219,14 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
                 await execution.execute_approved_batch({"api_client": api, "job": reloaded}, **payload.model_dump(mode="json"))
             assert result["status"] == ("completed_with_errors" if first_fails else "completed")
             assert len(moves) == (1 if first_fails else 2)
+            # phaze-hbfms: replay never re-asks for a proposal whose file work began (a moved:,
+            # move_intent_hash: or failed_step: key is durable) -- re-asking could only refuse a move
+            # that may already have happened. The one second ask is p1 under the "intent" fault: its
+            # write-ahead key was never persisted, so no file operation began, and asking again is
+            # the first question for the move the replay is about to make. The duplicate callback
+            # replay (third run) asks nothing at all.
+            expected_claims = {proposals[0].id: 1, proposals[1].id: 2 if fault == "intent" else 1}
+            assert {pid: api.claims.count(pid) for pid in expected_claims} == expected_claims
             for index, (file, proposal) in enumerate(zip(files, proposals, strict=True)):
                 await session.refresh(file)
                 await session.refresh(proposal)

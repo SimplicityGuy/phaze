@@ -38,7 +38,8 @@
                          works from either row state; rename/move pass none and stay defaulted patch.
      * edit_facet     -- "filename" or "path"; posted as the hidden `facet` field on SAVE EDIT.
      * row_state      -- "pending" (default) shows Approve/Edit/Skip; "approved"/"applied" show the
-                         emerald lifecycle word + a neutral UNDO (Pattern 6). get_pending_proposal_rows
+                         emerald lifecycle word + a neutral UNDO (Pattern 6); "executing"
+                         (phaze-jm3z5) and "queued" show a neutral word and no UNDO. get_pending_proposal_rows
                          returns only PENDING rows, so the workspaces render the pending branch.
                          (phaze-7tiqp removed the `oob` parameter this partial used to accept. Its
                          one producer was the bulk-approve-high-confidence response, which marked
@@ -96,6 +97,7 @@
      bulkCue() {
         if ({{ (row_state != "pending") | tojson }}) return "Disabled: this decision is already resolved.";
         if ({{ bulk_collision | tojson }} === true) return "Excluded: destination conflict; approval is blocked.";
+        if ({{ (bulk_invalid | default(false)) | tojson }}) return "Excluded: the proposed name or folder breaks a rule; edit it before approving.";
         if (this.confidenceWarning()) return "Excluded: " + this.confidenceWarning();
         return {{ bulk_collision | tojson }} === null
             ? "Confidence meets " + this.bulkFloor() + "%; preview must confirm destinations and reviewed versions."
@@ -119,8 +121,11 @@
            perform it) but no on-disk outcome has been reported yet. Neutral-gray like 'skipped', and
            it deliberately carries NO undo control: there is nothing on disk to revert, and the
            before-tags snapshot an undo needs does not exist until the agent reports it. #}
-        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('blocked ✕' if row_state == 'blocked' else 'approved'))))) %}
-        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued') else 'text-ok ') %}
+        {# phaze-jm3z5: 'executing' is a rename/move claimed by a running Execute batch. Same shape as
+           'queued': neutral word, NO undo -- the job already carries this row's source, destination and
+           filename, so the undo/edit/skip routes refuse it until the agent reports. #}
+        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
+        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued', 'executing') else 'text-ok ') %}
         <div class="flex items-center gap-1.5 shrink-0 ml-4">
             <span class="font-jura text-[11px] font-medium uppercase tracking-wider {{ _life_tint }}">{{ _life_word }}</span>
             {% if row_state in ('applied', 'approved', 'skipped') or (row_state == 'blocked' and show_undo|default(false)) %}
@@ -225,6 +230,12 @@
         {% for warning in warnings %}<p>Warning: {{ warning }}</p>{% endfor %}
     </div>
     {% endif %}
+    {% if violations is defined and violations %}
+    {# phaze-vecbf: the name or folder rules this proposal breaks. Approval refuses it until it is edited. #}
+    <div data-destination-violations class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
+        {% for violation in violations %}<p>Blocked: {{ violation }}</p>{% endfor %}
+    </div>
+    {% endif %}
     {% if conflicts is defined and conflicts %}
     <div class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
         {% for conflict in conflicts %}<p>Conflict: {{ conflict }}</p>{% endfor %}
@@ -235,7 +246,7 @@
     {% endif %}
     {% if live_bulk_eligibility | default(false) %}
     <p class="mt-1 text-xs text-muted"><span class="font-semibold">Bulk eligibility:</span>
-        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
+        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
     </p>
     {% elif eligibility_reason is defined and eligibility_reason %}
     <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>

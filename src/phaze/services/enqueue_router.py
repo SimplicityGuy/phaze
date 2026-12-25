@@ -103,8 +103,9 @@ LANE_TASKS: dict[str, frozenset[str]] = {
             "execute_approved_batch",
             # phaze-6bkk (DIST-01): the three archive-touching operations the api/controller used to
             # attempt in-process against a media path their containers do not mount. All three are
-            # short, per-file, and I/O-light -- the same profile as execute_approved_batch, so they
-            # share its lane rather than competing with CPU-bound analysis.
+            # short, per-file, and I/O-light, so they share the meta lane rather than competing with
+            # CPU-bound analysis. (execute_approved_batch shares it too, but is NOT short: one job
+            # moves up to 500 files with no wall-clock limit -- phaze-3me4j.)
             "write_file_tags",
             "write_cue_sheet",
             "read_companion_files",

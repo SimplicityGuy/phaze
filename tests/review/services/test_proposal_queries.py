@@ -125,7 +125,7 @@ class TestPagination:
 
 class TestProposalStats:
     def test_dataclass_fields(self):
-        stats = ProposalStats(total=10, pending=5, approved=3, executed=0, rejected=2, failed=0, avg_confidence=0.75)
+        stats = ProposalStats(total=10, pending=5, approved=3, executing=0, executed=0, rejected=2, failed=0, avg_confidence=0.75)
         assert stats.total == 10
         assert stats.avg_confidence == 0.75
 

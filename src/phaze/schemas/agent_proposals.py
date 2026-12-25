@@ -2,8 +2,10 @@
 
 Per D-28: joint Proposal + FileRecord state transition in one transaction
 with server-side state-machine validation. Allowed transitions:
-- ProposalStatus.APPROVED -> EXECUTED  (file_state is optional; typically MOVED)
-- ProposalStatus.APPROVED -> FAILED    (file_state is optional; typically UNCHANGED or omitted)
+- ProposalStatus.EXECUTING -> EXECUTED  (file_state is optional; typically MOVED)
+- ProposalStatus.EXECUTING -> FAILED    (file_state is optional; typically UNCHANGED or omitted)
+- ProposalStatus.APPROVED -> EXECUTED / FAILED, for a job queued before dispatch claimed rows
+  as EXECUTING (phaze-jm3z5)
 - Same-state PATCH (e.g., EXECUTED -> EXECUTED) is 200 idempotent no-op.
 - Any other transition (e.g., EXECUTED -> FAILED, REJECTED -> EXECUTED) is 409.
 
@@ -91,3 +93,34 @@ class ProposalStateResponse(BaseModel):
     proposal_state: str
     file_state: str | None = None
     current_path: str | None = None
+    # phaze-g6is1: rows a scan or watcher had already admitted at the new current path. Retired when the
+    # same file with nothing reviewed on it; otherwise kept beside the moved row (the controller log says
+    # why). Both default to 0 so an agent reading an older controller's reply still parses it.
+    duplicates_retired: int = 0
+    duplicates_kept: int = 0
+
+
+class ProposalExecutionClaim(BaseModel):
+    """Body of the agent's pre-move check: the batch and reviewed destination one queued execute job carries."""
+
+    # phaze-hbfms (review R1 F1). The execute job's payload is frozen at dispatch (D-23: the agent
+    # reads no state back mid-job), so before the agent touches a file it asks the controller whether
+    # the proposal is STILL claimed for this batch with this destination. The controller answers 204
+    # only when the row is ``executing``, its ``exec_batch_id`` is ``batch_id``, and its reviewed
+    # ``proposed_filename`` and ``proposed_path`` equal what the job is about to write; anything else
+    # is 409, and the agent moves nothing for that proposal.
+    #
+    # ``proposed_path`` is sent exactly as the job carries it: dispatch folds a NULL column to ``""``
+    # (``execution_dispatch.get_approved_proposals_grouped_by_agent``), and the controller folds the
+    # same way before comparing.
+    #
+    # Neither string carries a ``max_length``: both are compared with unbounded ``Text`` columns
+    # (wire-bounds rule 2), and a cap would turn one over-long stored name into a 422 that fails the
+    # whole job closed, where today that name fails only its own proposal at step ``copy``
+    # (``check_destination_name_fits``).
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: uuid.UUID
+    proposed_path: str
+    proposed_filename: str

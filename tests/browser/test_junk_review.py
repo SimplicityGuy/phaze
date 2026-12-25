@@ -123,7 +123,17 @@ async def test_approve_then_run_swaps_the_card_and_announces_each_outcome(page: 
     focused = await page.evaluate("document.activeElement && document.activeElement.id")
     assert focused == f"junk-group-{sha}-title", f"focus did not follow the swap to the refreshed card (on {focused!r})"
 
+    prompts: list[str] = []
+
+    async def accept(dialog: Any) -> None:
+        prompts.append(dialog.message)
+        await dialog.accept()
+
+    page.on("dialog", accept)
     await click_swap(page, f"{card} button:text-is('Quarantine approved')")
+    assert len(prompts) == 1, f"Quarantine approved must ask exactly once before it queues anything (asked {len(prompts)} times)"
+    assert "Quarantine 2 approved copies" in prompts[0]
+    assert all(row.original_path in prompts[0] for row in rows), "the confirmation must name the files it will move"
 
     status = await page.locator("#junk-review-status").inner_text()
     assert "of 2 copies approved" in status, f"the run's outcome never reached the live region: {status!r}"
@@ -159,3 +169,80 @@ async def test_a_group_that_changed_after_render_is_refused_and_redrawn(page: An
     body = await page.locator(card).text_content() or ""
     assert "3 pending" in body, f"the refused card was not redrawn with what is really there: {body[:300]!r}"
     assert await page.locator(f"{card} button:text-is('Approve')").count() == 1, "the redrawn card lost its Approve control"
+
+
+async def test_a_declined_quarantine_confirmation_queues_nothing(page: Any, seed: Any) -> None:
+    rows = await seed.junk_group(count=2)
+    sha = rows[0].sha256_hash
+    card = f"#junk-group-{sha}"
+    await open_shell(page, "/s/junk")
+    await click_swap(page, f"{card} button:text-is('Approve')")
+
+    async def decline(dialog: Any) -> None:
+        await dialog.dismiss()
+
+    page.on("dialog", decline)
+    await page.click(f"{card} button:text-is('Quarantine approved')")
+    await settled(page)
+
+    assert await page.locator(f"{card} button:text-is('Quarantine approved')").count() == 1, "declining must leave the card as it was"
+    assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must leave the approval undoable"
+
+
+async def test_the_bulk_quarantine_button_asks_first_and_names_the_checked_groups_files(page: Any, seed: Any) -> None:
+    """The prompt is built at click time: the page loads with nothing checked, and each click names the CURRENT selection.
+
+    An ``x-bind:hx-confirm`` evaluated once at init would say "0 approved copies in 0 selected groups" here.
+    """
+    first = await seed.junk_group(count=2)
+    second = await seed.junk_group(count=1)
+    cards = {rows[0].sha256_hash: f"#junk-group-{rows[0].sha256_hash}" for rows in (first, second)}
+    await open_shell(page, "/s/junk")
+    for card in cards.values():
+        await click_swap(page, f"{card} button:text-is('Approve')")
+    assert await page.locator("[data-junk-select]:checked").count() == 0, "the page must load with nothing checked"
+
+    prompts: list[str] = []
+
+    async def decline(dialog: Any) -> None:
+        prompts.append(dialog.message)
+        await dialog.dismiss()
+
+    page.on("dialog", decline)
+    bulk = "button:text-is('Quarantine approved in selected')"
+
+    for card in cards.values():
+        await page.check(f"{card} [data-junk-select]")
+    await page.click(bulk)
+    await settled(page)
+    assert len(prompts) == 1
+    assert "Quarantine 3 approved copies in 2 selected groups" in prompts[0]
+    assert all(row.original_path in prompts[0] for row in (*first, *second))
+
+    await page.uncheck(f"{cards[second[0].sha256_hash]} [data-junk-select]")
+    await page.click(bulk)
+    await settled(page)
+    assert len(prompts) == 2
+    assert "Quarantine 2 approved copies in 1 selected group" in prompts[1], "the prompt must follow the selection at click time"
+    assert all(row.original_path in prompts[1] for row in first)
+    assert second[0].original_path not in prompts[1]
+
+    for card in cards.values():
+        assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must queue nothing"
+
+
+async def test_the_quarantine_button_is_not_beside_undo_at_390_px(page: Any, seed: Any) -> None:
+    """Review R4 F1: the destructive control sat 8 px from Undo. Now it is a separate block, well apart at phone width."""
+    rows = await seed.junk_group(count=2)
+    sha = rows[0].sha256_hash
+    card = f"#junk-group-{sha}"
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await open_shell(page, "/s/junk")
+    await click_swap(page, f"{card} button:text-is('Approve')")
+
+    undo = await page.locator(f"{card} button:text-is('Undo')").bounding_box()
+    quarantine = await page.locator(f"{card} button:text-is('Quarantine approved')").bounding_box()
+
+    assert undo is not None and quarantine is not None
+    vertical_gap = quarantine["y"] - (undo["y"] + undo["height"])
+    assert vertical_gap >= 24, f"Quarantine approved sits {vertical_gap:.0f}px below Undo; it must not be adjacent to it"

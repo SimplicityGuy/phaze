@@ -948,11 +948,15 @@ async def test_edit_rejects_whitespace_only_value(client: AsyncClient, session: 
 
 @pytest.mark.asyncio
 async def test_edit_path_facet_collapses_double_slashes(client: AsyncClient, session: AsyncSession) -> None:
-    """The path facet mirrors store_proposals normalization: strip('/') + collapse '//' (T-60-02)."""
+    """The path facet drops trailing '/' and collapses '//' (T-60-02).
+
+    phaze-vecbf: a LEADING '/' is no longer stripped -- an absolute folder is refused (review R5 F3),
+    see ``test_edit_refuses_each_invalid_value_with_the_named_violation`` in test_destination_boundaries.py.
+    """
     proposal = await create_test_proposal(session, proposed_path="Artist/Event")
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "//New Artist//New Event//", "facet": "path"},
+        data={"proposed": "New Artist//New Event//", "facet": "path"},
     )
     assert response.status_code == 200
 

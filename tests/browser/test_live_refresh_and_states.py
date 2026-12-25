@@ -104,7 +104,7 @@ async def test_a_blocked_proposal_warns_in_the_workspace_it_blocks(page: Any, se
     # _dest_key_columns -- and dest_path is built from proposed_path AND proposed_filename. Both
     # must match for two proposals to land on one destination; sharing only the directory is not a
     # collision, it is two files in a folder.
-    collision_dir = "/archive-mount/organized/Example Artist/Example Festival (2024)"
+    collision_dir = "organized/Example Artist/Example Festival (2024)"
     collision_name = "01 - Opening Set.mp3"
     for source in ("<set-01>.mp3", "<set-02>.mp3"):
         await seed.proposal(

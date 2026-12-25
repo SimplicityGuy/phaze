@@ -42,11 +42,6 @@ _UNKEYED_TASKS: frozenset[str] = frozenset(
         # keyed elsewhere / optional per 35-RESEARCH Q4 (batch execution carries its own
         # idempotency at the approved-batch layer, not the job key).
         "execute_approved_batch",
-        # phaze-6bkk: a re-generate is genuinely NEW work -- it writes the next `.vN.cue` version
-        # beside the audio file rather than replacing the previous one -- so collapsing a second
-        # generate onto the first would silently drop a version the operator asked for. Same
-        # reasoning as scan_directory.
-        "write_cue_sheet",
         # phaze-6bkk: request/response via saq.Queue.apply. A deterministic key would let a second
         # caller's enqueue dedup onto an in-flight job it has no handle on, so it would wait out
         # its full timeout and then propose with no companion context. Distinct jobs, always.
@@ -88,6 +83,19 @@ async def test_write_file_tags_key_is_the_audit_row_not_the_file() -> None:
     undo = Job(function="write_file_tags", kwargs={"log_id": uuid.uuid4(), "file_id": fid})
     await apply_deterministic_key(undo)
     assert undo.key != job.key
+
+
+async def test_write_cue_sheet_key_is_the_cue_write_log_row() -> None:
+    """phaze-bujj6: one click is one row is one key; a second click for the same file is a distinct job."""
+    log_id = uuid.uuid4()
+    fid = uuid.uuid4()
+    job = Job(function="write_cue_sheet", kwargs={"log_id": log_id, "file_id": fid})
+    await apply_deterministic_key(job)
+    assert job.key == f"write_cue_sheet:{log_id}"
+
+    again = Job(function="write_cue_sheet", kwargs={"log_id": uuid.uuid4(), "file_id": fid})
+    await apply_deterministic_key(again)
+    assert again.key != job.key
 
 
 async def test_extract_file_metadata_key() -> None:

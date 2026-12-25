@@ -220,7 +220,7 @@ async def test_cross_fs_copy_failure_leaves_no_partial_destination(tmp_path: Pat
     assert not dest.exists()
     # phaze-otoqj: the tmp name is now unique per attempt (pid+uuid4 suffix), so glob for the
     # family of names rather than the single deterministic one.
-    assert not list((tmp_path / "out").glob(f"concert.mkv{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "out").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
     # The source is untouched -- no data loss.
     assert orig.read_bytes() == b"v" * (4 * 1024 * 1024)
     # Reported as a failure at the 'copy' step.
@@ -402,7 +402,7 @@ async def test_cross_fs_copy_refuses_a_destination_occupied_during_the_copy(tmp_
     # ...and this move lost nothing either: the source is intact and the temp file is cleaned up.
     assert src.read_bytes() == b"the file being moved"
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"<track-01>.mp3{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
 
 
 async def test_cross_fs_copy_publishes_to_a_free_destination(tmp_path: Path) -> None:
@@ -417,7 +417,7 @@ async def test_cross_fs_copy_publishes_to_a_free_destination(tmp_path: Path) -> 
 
     assert dst.read_bytes() == b"payload" * 1000
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"<track-02>.mp3{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
     assert src.exists()  # the caller owns the unlink, not this primitive
 
 
@@ -443,7 +443,7 @@ async def test_cross_fs_copy_refuses_when_the_filesystem_has_no_hard_links(tmp_p
     assert not dst.exists()
     assert src.read_bytes() == b"content"
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"<track-03>.mp3{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
 
 
 @pytest.mark.parametrize("same_fs", [True, False], ids=["same-fs", "cross-fs"])
@@ -546,20 +546,20 @@ async def test_same_fs_move_completes_a_crashed_link_claim_rather_than_no_op_ren
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
     api = _make_api_client_mock()
-    orig = tmp_path / "orig" / "<track-05>.mp3"
+    orig = tmp_path / "orig" / "track-05.mp3"
     orig.parent.mkdir(parents=True, exist_ok=True)
     orig.write_bytes(b"already claimed")
     dest_dir = tmp_path / "moved"
     dest_dir.mkdir(parents=True, exist_ok=True)
     # The residue of a crashed claim: dst is a hard link to the still-present source.
-    execmod.os.link(orig, dest_dir / "<track-05>.mp3")
+    execmod.os.link(orig, dest_dir / "track-05.mp3")
     assert orig.stat().st_nlink == 2
 
-    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "moved", "<track-05>.mp3")])
+    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "moved", "track-05.mp3")])
     result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
-    assert (dest_dir / "<track-05>.mp3").read_bytes() == b"already claimed"
+    assert (dest_dir / "track-05.mp3").read_bytes() == b"already claimed"
     assert not orig.exists(), "the crashed claim must be completed forward, not left dangling"
 
 
@@ -661,8 +661,12 @@ def test_unique_tmp_path_differs_across_attempts_at_the_same_destination(tmp_pat
     second = execmod._unique_tmp_path(dst)
 
     assert first != second
-    assert first.name.startswith(f"dest.bin{execmod._COPY_TMP_SUFFIX}")
-    assert second.name.startswith(f"dest.bin{execmod._COPY_TMP_SUFFIX}")
+    # phaze-i2eqh: the staging name carries no part of the destination name, so its length
+    # cannot push it past NAME_MAX -- a fixed-length uuid plus the family suffix.
+    assert first.name.endswith(execmod._COPY_TMP_SUFFIX)
+    assert second.name.endswith(execmod._COPY_TMP_SUFFIX)
+    assert "dest.bin" not in first.name
+    assert len(first.name) == len(second.name) == len(execmod._unique_tmp_path(dst.with_name("x" * 240)).name)
     assert first.parent == dst.parent == second.parent
 
 
@@ -766,7 +770,7 @@ def test_concurrent_cross_fs_copies_to_one_destination_never_share_one_staging_i
     assert src_a.read_bytes() == content_a
     assert src_b.read_bytes() == content_b
     # No orphaned temp files left behind by either attempt.
-    assert not list((tmp_path / "out").glob(f"dest.bin{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "out").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
 
 
 async def test_cross_fs_copy_post_publish_hash_mismatch_fails_loudly_without_deleting_source(

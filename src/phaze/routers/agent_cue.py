@@ -7,7 +7,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
+from phaze.enums.cue_write import CueWriteStatus
 from phaze.models.agent import Agent
+from phaze.models.cue_write_log import CueWriteLog
 from phaze.models.file import FileRecord
 from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_tasks import CueSourceCheck
@@ -27,6 +29,13 @@ async def check_cue_source(
     owned = await session.scalar(select(FileRecord.id).where(FileRecord.id == body.file_id, FileRecord.agent_id == agent.id))
     if owned is None:
         raise HTTPException(status_code=403, detail="Recording is not owned by this agent")
+    if body.log_id is not None:
+        # phaze-bujj6: the job's row must still be waiting for it. A row that already reported (a
+        # duplicate job, or a replay after the outcome landed) or that belongs to another file
+        # refuses the write, so one click never yields a second file.
+        row_status = await session.scalar(select(CueWriteLog.status).where(CueWriteLog.id == body.log_id, CueWriteLog.file_id == body.file_id))
+        if row_status != CueWriteStatus.QUEUED:
+            raise HTTPException(status_code=409, detail="This CUE write is no longer queued")
     if not await is_applied(session, body.file_id):
         raise HTTPException(status_code=409, detail="Recording is no longer applied")
     try:

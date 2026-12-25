@@ -435,3 +435,89 @@ async def test_scratch_liveness_accepts_empty_file_ids(client):  # type: ignore[
     assert sent["file_ids"] == []
     assert result.live_file_ids == []
     assert result.push_file_active is False
+
+
+@respx.mock
+async def test_claim_execution_proposal_posts_the_job_values_and_returns_on_204(client):  # type: ignore[no-untyped-def]
+    """claim_execution_proposal -> POST /api/internal/agent/proposals/{id}/claim with the job's batch and destination (phaze-hbfms)."""
+    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+
+    proposal_id = uuid.uuid4()
+    batch_id = uuid.uuid4()
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=httpx.Response(204))
+    claim = ProposalExecutionClaim(batch_id=batch_id, proposed_path="", proposed_filename="Artist - Set.mp3")
+
+    assert await client.claim_execution_proposal(proposal_id, claim) is None
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content) == {"batch_id": str(batch_id), "proposed_path": "", "proposed_filename": "Artist - Set.mp3"}
+
+
+@pytest.mark.parametrize(
+    ("response", "status_code", "detail"),
+    [
+        (httpx.Response(409, json={"detail": "proposal is approved, not executing"}), 409, "proposal is approved, not executing"),
+        (httpx.Response(404, json={"detail": "Not Found"}), 404, "Not Found"),
+        (httpx.Response(409, text="not json"), 409, None),
+        (httpx.Response(422, json=[{"loc": ["body"]}]), 422, None),
+        (httpx.Response(422, json={"detail": [{"loc": ["body", "batch_id"]}]}), 422, None),
+    ],
+    ids=["409-detail", "404-old-controller", "non-json", "non-dict", "non-str-detail"],
+)
+@respx.mock
+async def test_a_client_error_carries_its_status_and_detail(client, response, status_code, detail):  # type: ignore[no-untyped-def]
+    """The execute task tells 409 (one proposal's outcome) from 404 (fail closed) by these two attributes, never by parsing the message."""
+    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+
+    proposal_id = uuid.uuid4()
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=response)
+    with pytest.raises(AgentApiClientError) as caught:
+        await client.claim_execution_proposal(
+            proposal_id, ProposalExecutionClaim(batch_id=uuid.uuid4(), proposed_path="Clean", proposed_filename="clean.mp3")
+        )
+    assert (caught.value.status_code, caught.value.detail) == (status_code, detail)
+    assert route.call_count == 1  # a 4xx is never retried (D-12)
+
+
+@respx.mock
+async def test_patch_cue_write_uses_correct_url_and_body(client):  # type: ignore[no-untyped-def]
+    """phaze-bujj6: patch_cue_write -> PATCH /api/internal/agent/cue-writes/{log_id}; log_id rides the path only."""
+    from phaze.enums.cue_write import CueWriteStatus
+    from phaze.schemas.agent_cue_writes import CueWriteResultPayload, CueWriteResultResponse
+
+    log_id = uuid.uuid4()
+    route = respx.patch(f"{_BASE_URL}/api/internal/agent/cue-writes/{log_id}").mock(
+        return_value=httpx.Response(200, json={"agent_id": "fileserver-01", "log_id": str(log_id), "status": "noop", "applied": True}),
+    )
+
+    result = await client.patch_cue_write(log_id, CueWriteResultPayload(status=CueWriteStatus.NOOP, cue_path="/synthetic/set.cue", cue_version=1))
+
+    sent = json.loads(route.calls[0].request.content)
+    assert sent == {"status": "noop", "cue_path": "/synthetic/set.cue", "cue_version": 1, "error_message": None}
+    assert isinstance(result, CueWriteResultResponse) and result.status == CueWriteStatus.NOOP
+
+
+@respx.mock
+async def test_check_cue_source_omits_an_absent_log_id_for_an_older_controller(client):  # type: ignore[no-untyped-def]
+    """phaze-bujj6: an older controller forbids the ``log_id`` key, so a job without one must not send ``null``."""
+    from phaze.schemas.agent_tasks import CueSourceBinding, CueSourceCheck
+
+    binding = CueSourceBinding(
+        observation_id=uuid.uuid4(),
+        selection_token=uuid.uuid4(),
+        media_sha256="a" * 64,
+        source_sha256="b" * 64,
+        source_revision=None,
+        parser_version="1",
+        target_mapping_digest="c" * 64,
+        content_sha256="d" * 64,
+    )
+    route = respx.post(f"{_BASE_URL}/api/internal/agent/cue-source-check").mock(return_value=httpx.Response(204))
+    check = CueSourceCheck(file_id=uuid.uuid4(), audio_path="/synthetic/set.mp3", source_binding=binding)
+    await client.check_cue_source(check)
+    log_id = uuid.uuid4()
+    await client.check_cue_source(check.model_copy(update={"log_id": log_id}))
+
+    first, second = (json.loads(call.request.content) for call in route.calls)
+    assert "log_id" not in first and first["source_binding"]["source_revision"] is None
+    assert second["log_id"] == str(log_id)

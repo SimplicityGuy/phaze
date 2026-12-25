@@ -49,6 +49,34 @@ def _agent_settings(scan_roots: list[str]) -> Any:
 
 class TestWriteCueSheetTask:
     @pytest.mark.asyncio
+    async def test_a_legacy_job_with_a_mismatched_hash_still_raises_and_writes_nothing(self, tmp_path: Path) -> None:
+        """phaze-bujj6: a job queued before cue_write_log (no ``log_id``) has no row to report to.
+
+        Its content-hash refusal therefore keeps the old behaviour -- it raises, so SAQ records the
+        failure -- and never reaches the controller (an empty ctx has no ``api_client`` to call).
+        """
+        audio = tmp_path / "<set-01>.mp3"
+        audio.write_text("fake audio")
+        binding = {
+            "observation_id": str(uuid.uuid4()),
+            "selection_token": str(uuid.uuid4()),
+            "media_sha256": "a" * 64,
+            "source_sha256": "b" * 64,
+            "source_revision": None,
+            "parser_version": "1",
+            "target_mapping_digest": "c" * 64,
+            "content_sha256": "d" * 64,  # not the sha256 of _CUE
+        }
+
+        with (
+            patch("phaze.tasks.cue_write.get_settings", return_value=_agent_settings([str(tmp_path)])),
+            pytest.raises(ValueError, match="does not match the reviewed artifact"),
+        ):
+            await write_cue_sheet({}, **{**_kwargs(audio), "tracklist_id": None, "source_binding": binding})
+
+        assert not (tmp_path / "<set-01>.cue").exists()
+
+    @pytest.mark.asyncio
     async def test_writes_the_cue_beside_the_audio_file(self, tmp_path: Path) -> None:
         audio = tmp_path / "<set-01>.mp3"
         audio.write_text("fake audio")
@@ -72,12 +100,28 @@ class TestWriteCueSheetTask:
         audio = tmp_path / "<set-01>.mp3"
         audio.write_text("fake audio")
 
+        changed = {**_kwargs(audio), "content": _CUE.replace("TRACK 01", "REM regenerated\nTRACK 01", 1)}
+        assert changed["content"] != _CUE
         with patch("phaze.tasks.cue_write.get_settings", return_value=_agent_settings([str(tmp_path)])):
             first = await write_cue_sheet({}, **_kwargs(audio))
-            second = await write_cue_sheet({}, **_kwargs(audio))
+            second = await write_cue_sheet({}, **changed)
 
-        assert (first["cue_filename"], first["cue_version"]) == ("<set-01>.cue", 1)
-        assert (second["cue_filename"], second["cue_version"]) == ("<set-01>.v2.cue", 2)
+        assert (first["cue_filename"], first["cue_version"], first["status"]) == ("<set-01>.cue", 1, "written")
+        assert (second["cue_filename"], second["cue_version"], second["status"]) == ("<set-01>.v2.cue", 2, "written")
+
+    @pytest.mark.asyncio
+    async def test_regenerating_identical_content_writes_no_new_version(self, tmp_path: Path) -> None:
+        """phaze-bujj6 (review R5 F5): the same sheet again is a noop naming the newest file, not a ``.v2.cue``."""
+        audio = tmp_path / "<set-01>.mp3"
+        audio.write_text("fake audio")
+
+        with patch("phaze.tasks.cue_write.get_settings", return_value=_agent_settings([str(tmp_path)])):
+            first = await write_cue_sheet({}, **_kwargs(audio))
+            again = await write_cue_sheet({}, **_kwargs(audio))
+
+        assert (again["cue_filename"], again["cue_version"], again["status"]) == ("<set-01>.cue", 1, "noop")
+        assert first["status"] == "written"
+        assert sorted(entry.name for entry in tmp_path.iterdir()) == ["<set-01>.cue", "<set-01>.mp3"]
 
     @pytest.mark.asyncio
     async def test_path_outside_scan_roots_is_refused(self, tmp_path: Path) -> None:
@@ -174,7 +218,7 @@ class TestWriteCueSheetTask:
             patch("phaze.tasks.cue_write.get_settings", return_value=_agent_settings([str(tmp_path)])),
             patch("phaze.tasks.cue_write.asyncio.to_thread", new_callable=AsyncMock) as to_thread,
         ):
-            to_thread.return_value = (tmp_path / "<set-01>.cue", 1)
+            to_thread.return_value = (tmp_path / "<set-01>.cue", 1, True)
             await write_cue_sheet({}, **_kwargs(audio))
 
         to_thread.assert_awaited_once()

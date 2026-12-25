@@ -240,7 +240,12 @@ async def _one_stage_scalars(session: AsyncSession, stage: Stage, file_id: uuid.
 
 
 async def _has_approved_proposal(session: AsyncSession, file_id: uuid.UUID) -> bool:
-    """file_id-scoped single-row probe: does an APPROVED proposal exist? (apply's ELIG-02 gate)."""
+    """file_id-scoped single-row probe: does an APPROVED proposal exist? (apply's ELIG-02 gate).
+
+    phaze-jm3z5: deliberately APPROVED only, not EXECUTING. Apply eligibility means "the next Execute
+    would dispatch this", and a claimed row is already in a running batch -- it is not dispatchable
+    again until the agent reports or the claim is released (back to APPROVED).
+    """
     row = (
         await session.execute(
             select(RenameProposal.id).where(RenameProposal.file_id == file_id, RenameProposal.status == ProposalStatus.APPROVED.value)

@@ -10,6 +10,13 @@ the database layer, or SQLAlchemy (D-23 and the agent import-boundary guard).
 Filesystem failures remain isolated per proposal. A committed move's inventory
 report must succeed before its progress acknowledgement; either lost report or
 lost ``sub_batch_terminal`` event raises for replay.
+
+Before touching a proposal's file the task asks the controller whether that
+proposal is still claimed for this batch with this destination (phaze-hbfms,
+:func:`_claim_refusal`). A 409 is that one proposal's outcome -- recorded with its
+reason, nothing moved, the job carries on with the next proposal. Any other
+answer, a 404 from a controller older than the check above all, fails the job
+closed before the file is touched.
 """
 
 from __future__ import annotations
@@ -23,17 +30,19 @@ import uuid
 import structlog
 
 from phaze.config import AgentSettings, get_settings
+from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
-from phaze.schemas.agent_proposals import ProposalStatePatch
+from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
+from phaze.services.agent_client import AgentApiClientError
 from phaze.services.containment import resolve_contained_twin as _resolve_and_check_containment
 from phaze.tasks import execution_filesystem as _filesystem
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from phaze.services.agent_client import PhazeAgentClient
@@ -54,6 +63,15 @@ _COMMIT_MARKER_SUFFIX = _filesystem.COMMIT_MARKER_SUFFIX
 
 _MOVED_FLAG_PREFIX = "moved:"
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
+_CLAIM_REFUSED_PREFIX = "claim_refused:"
+
+# How many SAQ heartbeat touches fit in one heartbeat deadline (phaze-3me4j). 3 tolerates a dropped
+# touch, the same cadence ``process_file`` keeps (``tasks/functions._HEARTBEAT_TOUCHES_PER_DEADLINE``).
+_HEARTBEAT_TOUCHES_PER_DEADLINE = 3
+
+# The progress event's ``failed_at_step`` for a proposal the controller refused before any file
+# operation. Not a ``FailedAtStep``: those name steps of a move, and this proposal never began one.
+_CLAIM_STEP: Literal["claim"] = "claim"
 
 
 class ExecCommittedReportError(RuntimeError):
@@ -66,6 +84,17 @@ class ExecOutcomePersistenceError(RuntimeError):
 
 class ExecBatchTerminalReportError(RuntimeError):
     """The sub-batch completion event could not be delivered, so SAQ must replay."""
+
+
+class ExecClaimUnavailableError(RuntimeError):
+    """The controller gave no claim verdict (404, auth, 5xx, transport), so nothing may move (phaze-hbfms).
+
+    A 404 means a controller older than the claim route: the agent was deployed first. Moving
+    anyway would reopen review R1 F1; failing that one proposal terminally would strand an
+    operator's approval over a rollout-order mistake. So the job fails before the file is touched,
+    and SAQ's retry or dead letter costs availability, never integrity -- the same trade the
+    ``source_path`` wire rename makes (``schemas/agent_tasks.ExecuteBatchProposalItem``).
+    """
 
 
 class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
@@ -98,6 +127,9 @@ class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
 
     def unique_tmp_path(self, dst: Path) -> Path:
         return _unique_tmp_path(dst)
+
+    def check_destination_name_fits(self, proposed: Path) -> None:
+        _check_destination_name_fits(proposed)
 
     def same_filesystem(self, src: Path, dst_dir: Path) -> bool:
         return _same_filesystem(src, dst_dir)
@@ -169,6 +201,14 @@ def _committed_copy_marker_path(proposed: Path, proposal_id: uuid.UUID) -> Path:
 
 def _unique_tmp_path(dst: Path) -> Path:
     return _filesystem.LocalFilesystemPrimitives.unique_tmp_path(_FACADE_FILESYSTEM_PRIMITIVES, dst)
+
+
+def _commit_marker_present(proposed: Path, proposal_id: uuid.UUID) -> bool:
+    return _filesystem.LocalFilesystemPrimitives.commit_marker_present(_FACADE_FILESYSTEM_PRIMITIVES, proposed, proposal_id)
+
+
+def _check_destination_name_fits(proposed: Path) -> None:
+    _filesystem.LocalFilesystemPrimitives.check_destination_name_fits(_FACADE_FILESYSTEM_PRIMITIVES, proposed)
 
 
 def _moved_flag_key(proposal_id: uuid.UUID) -> str:
@@ -299,7 +339,7 @@ async def _post_exec_batch_progress_terminal(
     ctx: _ReportContext,
     *,
     terminal_step: Literal["deleted", "failed"],
-    failed_at_step: FailedAtStep | None = None,
+    failed_at_step: FailedAtStep | Literal["claim"] | None = None,
 ) -> None:
     try:
         await ctx.api.post_exec_batch_progress(
@@ -370,6 +410,72 @@ async def _report_failure(
     await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=failed_step)
 
 
+async def _report_claim_refused(ctx: _ReportContext, reason: str) -> None:
+    """Record a refused claim: an audit row with the reason, and a failed progress event -- never a proposal state.
+
+    The proposal's state is deliberately NOT patched. The controller refused because the row is no
+    longer this job's -- released to ``approved``, re-reviewed, or claimed by another batch -- and a
+    ``failed`` report would either 409 or, on a row released back to ``approved``, turn the
+    operator's live approval into a terminal FAILED that nothing can leave.
+    """
+    await _finalize_execution_log(
+        ctx,
+        ExecutionLogPatch(status=ExecutionStatus.FAILED, error_message=reason),
+        start_logged=False,
+        terminal_label="refused",
+    )
+    await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=_CLAIM_STEP)
+
+
+async def _claim_refusal(
+    api: PhazeAgentClient,
+    item: ExecuteBatchProposalItem,
+    payload: ExecuteApprovedBatchPayload,
+    job: Any | None,
+) -> str | None:
+    """Ask the controller whether ``item`` is still this batch's to move; ``None`` means yes, a string is the refusal.
+
+    Review R1 F1, agent half: the job is frozen at dispatch, and the controller's only answer used to
+    come in reply to the post-move report, after the file had already moved.
+
+    Replay never re-asks for a proposal whose file work began. A proposal whose ``moved:`` or ``move_intent_hash:`` key
+    is in the job's metadata passed this check on an earlier attempt and may already be on disk at
+    its destination; its proposal row stays ``executing`` until this job reports, so re-asking could
+    only refuse a move that has already happened and leave it unreported. The same holds for a
+    ``failed_step:`` key, whose failure report is replayed as it was recorded. A refusal is persisted
+    under ``claim_refused:`` and replayed from there, so a refused proposal is asked once. A proposal
+    with none of these keys never reached its first file operation, so it is asked again -- the check
+    is a read, and a fresh answer before the first write is the safer one.
+    """
+    job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
+    refused_key = f"{_CLAIM_REFUSED_PREFIX}{item.proposal_id}"
+    if refused_key in job_meta:
+        return str(job_meta[refused_key])
+    for prefix in (_MOVED_FLAG_PREFIX, _MOVE_INTENT_PREFIX, "failed_step:"):
+        if f"{prefix}{item.proposal_id}" in job_meta:
+            return None
+    claim = ProposalExecutionClaim(batch_id=payload.batch_id, proposed_path=item.proposed_path, proposed_filename=item.proposed_filename)
+    try:
+        await api.claim_execution_proposal(item.proposal_id, claim)
+    except AgentApiClientError as exc:
+        if exc.status_code != 409:
+            raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
+        reason = f"claim: refused by the controller, nothing was moved: {exc.detail or 'no longer claimed for this batch'}"[:500]
+    except Exception as exc:
+        raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
+    else:
+        return None
+    logger.warning("execute_approved_batch: proposal %s not moved: %s", item.proposal_id, reason)
+    if job is not None:
+        updated_job_meta = dict(getattr(job, "meta", None) or {})
+        updated_job_meta[refused_key] = reason
+        try:
+            await job.update(meta=updated_job_meta)
+        except Exception as persist_exc:
+            raise ExecOutcomePersistenceError("claim refusal metadata was not acknowledged") from persist_exc
+    return reason
+
+
 async def _compute_proposed(
     item: ExecuteBatchProposalItem,
     scan_roots: list[str],
@@ -381,28 +487,37 @@ async def _compute_proposed(
     intent_key = f"{_MOVE_INTENT_PREFIX}{item.proposal_id}"
     intent_hash = job_meta.get(intent_key)
     had_intent = intent_hash is not None
+    hashed_now = False
     moved = job_meta.get(_moved_flag_key(item.proposal_id)) is not None
     if job is not None and intent_hash is None and not moved:
         # Write ahead of the destructive operation: a restart between rename and
         # moved:* persistence must still identify THIS proposal's destination.
         source, root = _resolve_and_check_containment(item.source_path, scan_roots)
         destination = _resolve_destination(item, source, root, scan_roots)
-        legacy_marker = not source.exists() and _committed_copy_marker_path(destination, item.proposal_id).exists()
+        # phaze-i2eqh: refuse a name the destination cannot hold before hashing the source,
+        # so the failure is attributed to step "copy" and costs no read of a multi-GB set.
+        _check_destination_name_fits(destination)
+        legacy_marker = not source.exists() and _commit_marker_present(destination, item.proposal_id)
         if not legacy_marker:
             step.current = "verify"
-            intent_hash = await asyncio.to_thread(_hash_move_source, source)
+            intent_hash = await _filesystem.offload_io(_hash_move_source, source)
             if item.sha256_hash is not None and intent_hash != item.sha256_hash:
                 raise ValueError("sha256 mismatch for move source")
+            hashed_now = True
             job_meta[intent_key] = intent_hash
             try:
                 await job.update(meta=job_meta)
             except Exception as exc:
                 raise ExecOutcomePersistenceError("move intent metadata was not acknowledged") from exc
     checked_item = item.model_copy(update={"sha256_hash": intent_hash}) if intent_hash is not None else item
+    # phaze-3me4j (review R1 F4): the source was read in full just above, so the engine must not
+    # read it again to learn the same hash. Only this attempt's own hash counts: a replay's stored
+    # intent hash may be hours old, and the engine re-verifies the source against it.
     request = _filesystem.FilesystemMoveRequest(
         item=checked_item,
         scan_roots=scan_roots,
         replay_corroborated=moved or had_intent,
+        source_verified=hashed_now,
     )
     step.current = "copy"
     result = await _filesystem_engine().move(request, step)
@@ -424,6 +539,7 @@ def _hash_move_source(source: Path) -> str:
             raise ValueError("move source is not a regular file")
         for chunk in iter(lambda: handle.read(_COPY_CHUNK_BYTES), b""):
             digest.update(chunk)
+            _filesystem.report_io_progress(len(chunk))
     return digest.hexdigest()
 
 
@@ -450,6 +566,12 @@ async def _execute_one(
         status=ExecutionStatus.IN_PROGRESS,
     )
     report_ctx = _ReportContext(api, item, execution_log_id, progress_request_id, payload, is_last, start_log)
+    # phaze-hbfms: the claim check precedes every write, the audit row included, so a controller that
+    # gives no verdict leaves nothing behind but the job's failure.
+    refusal = await _claim_refusal(api, item, payload, job)
+    if refusal is not None:
+        await _report_claim_refused(report_ctx, refusal)
+        return False
     start_logged = True
     try:
         await api.post_execution_log(start_log)
@@ -498,6 +620,30 @@ async def _execute_one(
                 raise ExecOutcomePersistenceError("terminal failure metadata was not acknowledged") from persist_exc
         await _report_failure(report_ctx, failed_step, formatted_error, start_logged=start_logged)
         return False
+
+
+def _touch_interval_sec(job: Any) -> float:
+    """Seconds between heartbeat touches: a third of the job's own SAQ heartbeat deadline.
+
+    A job enqueued before execute jobs carried a heartbeat has none (0); it still gets touched at
+    the current policy's cadence, which costs nothing.
+    """
+    deadline = getattr(job, "heartbeat", 0)
+    if isinstance(deadline, bool) or not isinstance(deadline, int | float) or deadline <= 0:
+        deadline = EXECUTE_JOB_HEARTBEAT_SEC
+    return deadline / _HEARTBEAT_TOUCHES_PER_DEADLINE
+
+
+def _job_toucher(job: Any) -> Callable[[], Awaitable[None]]:
+    """Best-effort SAQ touch: ``Queue.update`` stamps ``touched``, which is what ``Job.stuck`` reads under ``timeout=0``."""
+
+    async def touch() -> None:
+        try:
+            await job.update()
+        except Exception:  # best-effort liveness; a broker hiccup must not fail a job that is working
+            logger.debug("execute_approved_batch: SAQ heartbeat touch dropped (best-effort)")
+
+    return touch
 
 
 def _load_or_seed_uuids(
@@ -559,20 +705,28 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
     processed = 0
     errors = 0
     total = len(payload.proposals)
-    for index, item in enumerate(payload.proposals):
-        ok = await _execute_one(
-            api,
-            item,
-            scan_roots,
-            payload,
-            index == total - 1,
-            log_ids[item.proposal_id],
-            request_ids[item.proposal_id],
-            job,
-        )
-        processed += 1
-        if not ok:
-            errors += 1
+    # phaze-3me4j (review R1 F4): the job runs with timeout=0 and a heartbeat, so it must touch
+    # itself while it makes progress -- bytes hashed or copied inside a proposal, and each
+    # proposal finished. Every touch is made from this coroutine, never alongside a meta write.
+    liveness = _filesystem.IoLiveness(_job_toucher(job), _touch_interval_sec(job)) if job is not None else None
+    with _filesystem.io_liveness(liveness):
+        for index, item in enumerate(payload.proposals):
+            ok = await _execute_one(
+                api,
+                item,
+                scan_roots,
+                payload,
+                index == total - 1,
+                log_ids[item.proposal_id],
+                request_ids[item.proposal_id],
+                job,
+            )
+            processed += 1
+            if not ok:
+                errors += 1
+            if liveness is not None:
+                liveness.advance(1)
+                await liveness.maybe_touch()
 
     final_status = "completed" if errors == 0 else "completed_with_errors"
     logger.info(

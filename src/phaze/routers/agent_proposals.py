@@ -1,7 +1,12 @@
-"""PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status transition (Phase 26 D-28; Phase 86 SIDECAR-03 cutover).
+"""Agent proposal endpoints: the pre-move claim check, and the proposal-status transition.
 
-Allowed transitions (single source of truth):
-  ProposalStatus.APPROVED -> {EXECUTED, FAILED}
+POST /api/internal/agent/proposals/{proposal_id}/claim (phaze-hbfms) -- see :func:`claim_proposal_for_execution`.
+
+PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status transition (Phase 26 D-28; Phase 86 SIDECAR-03 cutover).
+
+Allowed transitions (derived from ``phaze.models.proposal.TRANSITIONS``, the single source of truth):
+  ProposalStatus.EXECUTING -> {EXECUTED, FAILED}   (a row claimed at dispatch, phaze-jm3z5)
+  ProposalStatus.APPROVED  -> {EXECUTED, FAILED}   (a job queued before EXECUTING existed)
 
 Side effect on the FileRecord (when body.file_state is provided):
   EXECUTED + file_state="moved"     -> FileRecord.current_path=body.current_path (the real move destination)
@@ -26,24 +31,31 @@ can resolve `Annotated[AsyncSession, Depends(get_session)]` at app-build time
 from typing import Annotated
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
-from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_proposals import ProposalStatePatch, ProposalStateResponse
+from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
+from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
 
 
 router = APIRouter(prefix="/api/internal/agent/proposals", tags=["agent-internal"])
 
 
-# D-28 allowed transitions. Single source of truth -- exhaustive over from-states.
+# D-28 allowed transitions: the agent may only REPORT an outcome, so the targets are the two terminal
+# statuses, and each target's from-states come from the model's TRANSITIONS table (phaze-jm3z5) --
+# EXECUTING for a row claimed at dispatch, and APPROVED for a job queued before that claim existed
+# (the deploy-boundary case the epic's design keeps landing). Nothing else reaches either target.
 _PROPOSAL_TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
-    ProposalStatus.APPROVED: frozenset({ProposalStatus.EXECUTED, ProposalStatus.FAILED}),
+    source: frozenset(target for target in (ProposalStatus.EXECUTED, ProposalStatus.FAILED) if source in allowed_from(target))
+    for source in ProposalStatus
+    if source in allowed_from(ProposalStatus.EXECUTED) | allowed_from(ProposalStatus.FAILED)
 }
 
 # phaze-d55hu: bound the persisted failure detail to the same wire bound the sibling failure
@@ -52,6 +64,92 @@ _PROPOSAL_TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
 # `tests/shared/schemas/test_wire_bounds_contract.py` registers this exact field as a deliberate
 # exception), so this is the DoS-via-huge-string guard, not a column-width echo.
 _ERROR_MESSAGE_MAX = 2000
+
+
+@router.post(
+    "/{proposal_id}/claim",
+    status_code=status.HTTP_204_NO_CONTENT,
+    description="204 when the proposal is still claimed for this batch with this reviewed destination; 409 otherwise.",
+)
+async def claim_proposal_for_execution(
+    proposal_id: uuid.UUID,
+    body: ProposalExecutionClaim,
+    agent: Annotated[Agent, Depends(get_authenticated_agent)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    """Answer the agent's last question before it touches a file: is this proposal still mine to move? (phaze-hbfms).
+
+    Review R1 F1, agent half. The execute job is frozen at dispatch, and the agent's only report used
+    to come AFTER the move, so a proposal the controller no longer wanted moved was moved anyway and
+    the 409 arrived too late to stop anything. ``tasks/execution._execute_one`` now asks here first.
+
+    204 only when the row is ``executing``, its ``exec_batch_id`` is the job's batch, and its reviewed
+    ``proposed_filename`` and ``proposed_path`` (NULL folded to ``""``, as dispatch folds it) equal
+    what the job is about to write. Every other answer is a 409 whose detail names the reason -- the
+    agent records it on the proposal's audit row and moves on to the next proposal:
+
+    * the row is gone (404 would be indistinguishable from a controller that predates this route,
+      which the agent must treat as "fail the job closed", so a missing row is a 409 instead);
+    * the row is not ``executing`` -- released back to ``approved`` and perhaps re-reviewed, or
+      already terminal;
+    * the row is claimed by a different batch (released and re-dispatched);
+    * the destination differs from the job's.
+
+    403, before any state is read, when the proposal's file belongs to another agent -- the same
+    cross-tenant guard as the state PATCH below, so a leaked id cannot be probed by 409 detail.
+
+    phaze-o63kv: a 204 is also the moment the row's move BEGINS, so the answer is now a write. One
+    conditional ``UPDATE`` re-asserts every condition above and stamps ``exec_started_at``; cancelling
+    a batch releases only rows where that stamp is NULL. The two statements serialize on the row, so
+    either the claim stamps first (cancel leaves the row ``executing`` and the move finishes and
+    reports), or the cancel releases first (the stamp matches nothing and this answers 409). The
+    stamp is ``COALESCE``-d, so asking again for a row this batch already started -- a retry after a
+    lost response, or an SAQ replay -- is the same 204 with the first stamp kept. Wire shape unchanged:
+    an agent built before this bead parses the same 204 / 409 / 403, and a controller built before it
+    answered the same codes without the stamp (deploy the controller first, as phaze-hbfms says).
+    """
+    # populate_existing: the verdict is about the row as committed NOW, never an identity-map copy a
+    # longer-lived session loaded before a dispatch, release or re-review changed it.
+    proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
+    if proposal is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="proposal no longer exists")
+    file_record = await session.get(FileRecord, proposal.file_id)
+    if file_record is None or file_record.agent_id != agent.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="proposal does not belong to authenticated agent")
+    stamped = await session.execute(
+        update(RenameProposal)
+        .where(
+            RenameProposal.id == proposal_id,
+            RenameProposal.status == ProposalStatus.EXECUTING.value,
+            RenameProposal.exec_batch_id == body.batch_id,
+            RenameProposal.proposed_filename == body.proposed_filename,
+            func.coalesce(RenameProposal.proposed_path, "") == body.proposed_path,
+        )
+        .values(exec_started_at=func.coalesce(RenameProposal.exec_started_at, func.now()))
+        .returning(RenameProposal.id)
+    )
+    if stamped.first() is not None:
+        await session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    # Refused: name the reason from the row as committed now (the UPDATE above matched nothing, so it wrote nothing).
+    proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_claim_refusal_reason(proposal, body))
+
+
+def _claim_refusal_reason(proposal: RenameProposal | None, body: ProposalExecutionClaim) -> str:
+    """Why the claim check refused ``proposal``, in the words the agent records on its audit row."""
+    if proposal is None:
+        return "proposal no longer exists"
+    if proposal.status != ProposalStatus.EXECUTING.value:
+        return f"proposal is {proposal.status}, not executing"
+    if proposal.exec_batch_id != body.batch_id:
+        return "proposal is claimed by a different batch"
+    if proposal.proposed_filename != body.proposed_filename:
+        return "proposed filename changed since dispatch"
+    if (proposal.proposed_path or "") != body.proposed_path:
+        return "proposed path changed since dispatch"
+    # The row matched every condition when re-read: it changed between the UPDATE and this read.
+    return "proposal changed while it was being claimed"
 
 
 @router.patch(
@@ -71,11 +169,19 @@ async def patch_proposal_state(
     #
     # phaze-jlu6: take a row lock (SELECT ... FOR UPDATE) so the read-check-write transition guard
     # is atomic. Without it two concurrent PATCHes (the phaze-fa2p double-dispatch: one job reports
-    # EXECUTED, the other FAILED) both read cur=APPROVED, both pass the APPROVED->{EXECUTED,FAILED}
+    # EXECUTED, the other FAILED) both read cur=EXECUTING, both pass the EXECUTING->{EXECUTED,FAILED}
     # guard, and the last committer silently overwrites the winner -- a FAILED row whose file has
     # actually moved. Locking the proposal row serializes the two: the loser blocks until the winner
     # commits, then re-reads status=EXECUTED/FAILED, and its now-terminal from-state fails the guard
     # (409) instead of clobbering the authoritative record.
+    #
+    # phaze-9sftf.4: the new current path's lock comes first, before the proposal row lock. Path locks
+    # are per bucket, so an in-flight scan chunk of this agent almost always holds this one; waiting for it
+    # while holding no row lock keeps the one order (services/file_path_locks.py), and
+    # point_row_at_current_path below re-takes the same key without waiting (agent.id is the file's
+    # agent_id, or the 403 below answers first).
+    if body.file_state is not None and body.current_path is not None:
+        await lock_file_paths(session, [(agent.id, body.current_path)])
     proposal = await session.get(RenameProposal, proposal_id, with_for_update=True)
     if proposal is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="proposal not found")
@@ -134,6 +240,7 @@ async def patch_proposal_state(
 
     response_file_state: str | None = None
     response_current_path: str | None = None
+    duplicates_retired = duplicates_kept = 0
 
     if body.file_state is not None and file_record is not None:
         # SIDECAR-03 cutover: the proposal outcome is NO LONGER mirrored into the FileRecord row's state.
@@ -146,7 +253,10 @@ async def patch_proposal_state(
         # what let this ship.
         response_file_state = body.file_state
         if body.current_path is not None:
-            file_record.current_path = body.current_path
+            # phaze-g6is1: under the path lock the agent file upsert also takes, so a scan or watcher post
+            # of the destination that raced this move cannot leave a second row there.
+            settled = await point_row_at_current_path(session, file_record, body.current_path)
+            duplicates_retired, duplicates_kept = settled.duplicates_retired, settled.duplicates_kept
             response_current_path = body.current_path
         else:
             response_current_path = file_record.current_path
@@ -159,4 +269,6 @@ async def patch_proposal_state(
         proposal_state=new.value,
         file_state=response_file_state,
         current_path=response_current_path,
+        duplicates_retired=duplicates_retired,
+        duplicates_kept=duplicates_kept,
     )

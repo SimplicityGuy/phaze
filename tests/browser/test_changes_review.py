@@ -209,7 +209,7 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
     from urllib.parse import parse_qs
 
     high = await seed.proposal(
-        filename="slider-high.mp3", proposed_filename="Renamed High.mp3", proposed_path="/music/Reviewed/Event", confidence=0.99
+        filename="slider-high.mp3", proposed_filename="Renamed High.mp3", proposed_path="music/Reviewed/Event", confidence=0.99
     )
     low = await seed.proposal(filename="slider-low.mp3", confidence=0.95)
     async with page_at(viewport="phone", theme=theme) as page:
@@ -225,10 +225,10 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
         assert await slider.evaluate("el => getComputedStyle(el).transitionDuration") == "0s"
         row = preview.locator(f'[data-preview-proposal="{high.id}"]')
         assert "slider-high.mp3" in await row.inner_text() and "Renamed High.mp3" in await row.inner_text()
-        assert "/music/Reviewed/Event/Renamed High.mp3" in await row.inner_text()
+        assert "music/Reviewed/Event/Renamed High.mp3" in await row.inner_text()
         tokens = await preview.locator('input[name="review_tokens"]').evaluate_all("elements => elements.map(el => el.value)")
         assert len(tokens) == 1 and tokens[0].startswith(str(high.id) + "|")
-        high.proposed_path = "/music/Changed/Unreviewed"
+        high.proposed_path = "music/Changed/Unreviewed"
         high.updated_at += timedelta(seconds=10)
         await seed.session.commit()
         requests: list[Any] = []
@@ -416,7 +416,7 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
                 id=uuid.UUID(int=index + 1),
                 file_id=file_id,
                 proposed_filename=f"cap-target-{index}.mp3",
-                proposed_path="/archive-mount/Reviewed/Event",
+                proposed_path="Reviewed/Event",
                 confidence=0.99,
                 status=ProposalStatus.PENDING.value,
             )
@@ -434,7 +434,9 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
         assert [token.split("|")[0] for token in tokens] == visible_ids
         assert str(uuid.UUID(int=501)) not in visible_ids
         assert "cap-source-0.mp3" in await rows.first.inner_text()
-        assert "/archive-mount/Reviewed/Event/cap-target-0.mp3" in await rows.first.inner_text()
+        # proposed_path is a RELATIVE folder the agent joins onto the file's owning scan root; the preview names that root so the
+        # operator sees where the file lands. The seeded agent's only root is /archive-mount/incoming, which contains the source.
+        assert "/archive-mount/incoming/Reviewed/Event/cap-target-0.mp3" in await rows.first.inner_text()
         await preview.scroll_into_view_if_needed()
         await page.screenshot(path=str(tmp_path / "a5-cap-dark-phone.png"), full_page=True)
         page.once("dialog", lambda dialog: dialog.accept())
@@ -510,10 +512,8 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     target = await seed.proposal(filename="live-floor.mp3", confidence=0.95)
     unknown = await seed.proposal(filename="live-unknown.mp3", confidence=None)
     resolved = await seed.proposal(filename="live-resolved.mp3", confidence=0.99, status=ProposalStatus.APPROVED)
-    collision = await seed.proposal(
-        filename="live-collision.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="/synthetic/collision"
-    )
-    await seed.proposal(filename="live-collision-other.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="/synthetic/collision")
+    collision = await seed.proposal(filename="live-collision.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
+    await seed.proposal(filename="live-collision-other.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
     await open_shell(page, "/s/rename?status=all")
     slider = page.get_by_label("Minimum confidence:", exact=False)
     cue = page.locator(f"#changes-eligibility-{target.id}")

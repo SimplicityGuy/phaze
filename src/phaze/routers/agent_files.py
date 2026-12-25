@@ -12,14 +12,14 @@ request schema has no agent_id field, so accidental body forgery returns
 422 `extra_forbidden`.
 """
 
-from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast
 import unicodedata
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import Executable, Row, func, literal_column, select
+from sqlalchemy import Executable, and_, exists, func, literal_column, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
@@ -30,6 +30,7 @@ from phaze.models.agent import Agent
 from phaze.models.cloud_job import CloudJob, CloudJobStatus
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
+from phaze.models.proposal import ProposalStatus
 from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_analysis import PresignDownloadMetadata, PresignDownloadResponse
@@ -38,6 +39,7 @@ from phaze.services import backend_breaker, s3_staging
 from phaze.services.agent_upsert import file_row, repoint_file
 from phaze.services.companion import MEDIA_TYPES
 from phaze.services.companion_autolink import request_association
+from phaze.services.file_path_locks import lock_file_paths
 from phaze.services.live_sentinel import ensure_live_sentinel
 from phaze.services.scan_deletion import delete_file_cascade, invalidate_content_state, retention_blockers
 
@@ -110,8 +112,35 @@ async def _resolve_batch_id(session: AsyncSession, agent: Agent, batch_id: uuid.
     return await ensure_live_sentinel(session, agent.id)
 
 
-async def _upsert_rows(session: AsyncSession, raw_records: list[dict[str, Any]]) -> Sequence[Row[Any]]:
-    """``INSERT ... ON CONFLICT DO UPDATE`` the rows on ``(agent_id, original_path)``; returns ``(id, file_type, original_path, inserted)``."""
+# phaze-g6is1: the retention reasons every row a current-path match finds carries by construction. Such a
+# row was moved by phaze's own execution, so ``relocated`` and ``proposal:executed`` are always present;
+# they protect ``original_path`` and the execution record, and a current-path refresh touches neither
+# (``invalidate_content_state`` keeps every non-pending proposal). Any OTHER reason holds a content change.
+_INHERENT_TO_AN_EXECUTED_MOVE: frozenset[str] = frozenset({"relocated", f"proposal:{ProposalStatus.EXECUTED.value}"})
+
+
+class UpsertedRow(NamedTuple):
+    """One row a file upsert touched: ``inserted`` is False for an update of an existing row."""
+
+    id: uuid.UUID
+    file_type: str
+    original_path: str
+    inserted: bool
+
+
+@dataclass(slots=True)
+class UpsertOutcome:
+    """What :func:`_upsert_rows` did. ``content_held`` counts moved rows whose posted hash differs but that were kept."""
+
+    rows: list[UpsertedRow] = field(default_factory=list)
+    content_held: int = 0
+
+
+async def _upsert_rows(session: AsyncSession, raw_records: list[dict[str, Any]]) -> UpsertOutcome:
+    """Upsert the rows, updating a moved file's row when a posted path is its ``current_path`` (phaze-g6is1).
+
+    Every other path is ``INSERT ... ON CONFLICT DO UPDATE`` on ``(agent_id, original_path)``, as before.
+    """
     # RESEARCH Pitfall 4: same-chunk dedup on (original_path) -- last write wins.
     # Postgres rejects multiple rows targeting the same conflict-target within one stmt.
     deduped: dict[str, dict[str, Any]] = {}
@@ -130,6 +159,14 @@ async def _upsert_rows(session: AsyncSession, raw_records: list[dict[str, Any]])
     # is `(agent_id, original_path)`; the cascade only has `batch_id`), so both now use it,
     # giving the two lockers one global acquisition order and making the cycle impossible.
     records = sorted(deduped.values(), key=lambda rec: rec["original_path"])
+
+    # phaze-g6is1: the path locks first, before any files row lock (services/file_path_locks.py), so a
+    # post racing execution's current_path PATCH for the same path runs strictly before or after it.
+    await lock_file_paths(session, [(rec["agent_id"], rec["original_path"]) for rec in records])
+    outcome = UpsertOutcome()
+    records = await _update_rows_at_their_current_path(session, records, outcome)
+    if not records:
+        return outcome
 
     # UPSERT with insert-detection (RESEARCH Pattern 2; D-12 + D-21).
     # Mirrors ``services.ingestion``. `inserted` (xmax = 0) is retained so the
@@ -162,7 +199,105 @@ async def _upsert_rows(session: AsyncSession, raw_records: list[dict[str, Any]])
         literal_column("(xmax = 0)").label("inserted"),
     )
     result = await session.execute(upsert_stmt)
-    return result.all()
+    outcome.rows.extend(UpsertedRow(row.id, row.file_type, row.original_path, bool(row.inserted)) for row in result.all())
+    return outcome
+
+
+async def _update_rows_at_their_current_path(session: AsyncSession, records: list[dict[str, Any]], outcome: UpsertOutcome) -> list[dict[str, Any]]:
+    """Update every moved row whose ``current_path`` a record names; return the records still to upsert (phaze-g6is1).
+
+    Execution moves a file by rewriting ``current_path`` only, so a later scan or watcher event at the
+    new path names no row's ``original_path`` and used to insert the file a second time. A row whose
+    ``current_path`` is a posted path, with ``original_path`` elsewhere, IS the file at that path:
+
+    - Same hash: its batch, size and type are refreshed and its missing markers cleared, exactly what
+      the ``original_path`` upsert does for a file that never moved.
+    - Changed hash: the new hash and size are written and the state computed from the old bytes is
+      invalidated (``scan_deletion.invalidate_content_state``), as the move route does -- unless the
+      row carries reviewed state beyond the executed move itself (``scan_deletion.retention_blockers``
+      minus :data:`_INHERENT_TO_AN_EXECUTED_MOVE`). Then its hash, size and state are kept, it is
+      counted in ``content_held`` and logged, and nothing is inserted: no second row, and nothing
+      an operator reviewed is rewritten on a guess. Execute re-hashes the source before a move, so
+      a held row's stale hash makes a move refuse rather than act.
+
+    The record is dropped from the ``INSERT`` unless a row already sits at that path unmoved
+    (``original_path == current_path``, e.g. a duplicate an earlier scan made), which the ``INSERT``
+    keeps refreshing as before. A row moved AWAY from the path is never touched for it.
+
+    Lock order: the caller already holds every posted path's lock (``services/file_path_locks.py``), so
+    a concurrent execution PATCH of one of these paths has either committed (and the probe below sees
+    its row) or waits for this transaction. Then, when any match exists, every row this chunk can touch
+    -- the matches and the ``original_path`` conflict rows -- is locked in ONE statement in
+    ``original_path`` order before the ``INSERT`` (phaze-zfxy6), the order ``move_file`` and
+    ``delete_scan_cascade`` use. A chunk with no match runs the ``INSERT`` it always did.
+    """
+    keys = [(rec["agent_id"], rec["original_path"]) for rec in records]
+    relocated_here = and_(tuple_(FileRecord.agent_id, FileRecord.current_path).in_(keys), FileRecord.original_path != FileRecord.current_path)
+    if not await session.scalar(select(exists().where(relocated_here))):
+        return records
+    locked = (
+        (
+            await session.execute(
+                select(FileRecord)
+                .where(or_(tuple_(FileRecord.agent_id, FileRecord.original_path).in_(keys), relocated_here))
+                .order_by(FileRecord.original_path)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    unmoved_at = {(row.agent_id, row.original_path) for row in locked if row.original_path == row.current_path}
+    by_key = dict(zip(keys, records, strict=True))
+    matched: set[tuple[str, str]] = set()
+    for row in locked:
+        key = (row.agent_id, row.current_path)
+        if row.original_path == row.current_path or key not in by_key:
+            continue
+        matched.add(key)
+        await _refresh_moved_row(session, row, by_key[key], outcome)
+        outcome.rows.append(UpsertedRow(row.id, row.file_type, row.original_path, inserted=False))
+    return [rec for key, rec in zip(keys, records, strict=True) if key not in matched or key in unmoved_at]
+
+
+async def _refresh_moved_row(session: AsyncSession, row: FileRecord, rec: dict[str, Any], outcome: UpsertOutcome) -> None:
+    """Apply one posted record to the moved ``row`` at its ``current_path`` (see :func:`_update_rows_at_their_current_path`)."""
+    content_changed = row.sha256_hash != rec["sha256_hash"]
+    blockers: list[str] = []
+    if content_changed:
+        blockers = [reason for reason in await retention_blockers(session, row, content_changed=True) if reason not in _INHERENT_TO_AN_EXECUTED_MOVE]
+    row.batch_id = rec["batch_id"]
+    row.missing_at = None
+    row.companion_ambiguous_at = None
+    row.updated_at = func.now()
+    if blockers:
+        outcome.content_held += 1
+        logger.warning(
+            "upsert_files: a moved file's content changed but its row carries reviewed state; keeping its hash and state",
+            agent_id=row.agent_id,
+            file_id=str(row.id),
+            current_path=row.current_path,
+            recorded_sha256=row.sha256_hash,
+            posted_sha256=rec["sha256_hash"],
+            blockers=blockers,
+        )
+        await session.flush()
+        return
+    logger.info(
+        "upsert_files: posted path is a moved file's current path; updating that row",
+        agent_id=row.agent_id,
+        file_id=str(row.id),
+        original_path=row.original_path,
+        current_path=row.current_path,
+        content_changed=content_changed,
+    )
+    row.sha256_hash = rec["sha256_hash"]
+    row.file_size = rec["file_size"]
+    row.file_type = rec["file_type"]
+    await session.flush()
+    if content_changed:
+        await invalidate_content_state(session, row.id)
 
 
 @router.post(
@@ -193,7 +328,8 @@ async def upsert_files(
       path changes nothing association reads (it reads paths only), so it requests nothing.
     """
     resolved_batch_id = await _resolve_batch_id(session, agent, body.batch_id)
-    rows = await _upsert_rows(session, [file_row(r, agent.id, resolved_batch_id) for r in body.files])
+    outcome = await _upsert_rows(session, [file_row(r, agent.id, resolved_batch_id) for r in body.files])
+    rows = outcome.rows
     await session.commit()
     if any(row.inserted and row.file_type in MEDIA_TYPES for row in rows):
         await request_association(request.app.state, agent.id)
@@ -206,6 +342,7 @@ async def upsert_files(
         upserted=len(rows),
         inserted=sum(1 for r in rows if r.inserted),
         enqueued=0,
+        content_held=outcome.content_held,
     )
 
 
@@ -225,8 +362,10 @@ async def move_file(
 
     The watcher posts here instead of to the plain upsert when the settled path was reached by a
     paired ``FileMovedEvent``. Rows are looked up on ``(agent_id, original_path)`` for the new path
-    and every previous path, and locked ``FOR UPDATE`` in ``original_path`` order -- the one global
-    order ``upsert_files`` and ``delete_scan_cascade`` already share (phaze-zfxy6).
+    and every previous path (plus any row whose ``current_path`` is the new path), and locked ``FOR
+    UPDATE`` in ``original_path`` order -- the one global order ``upsert_files`` and
+    ``delete_scan_cascade`` already share (phaze-zfxy6) -- after the path locks of every one of those
+    paths (``services/file_path_locks.py``, phaze-g6is1).
 
     - **No row at any previous path** (rsync's temp name, or a file never posted under its old
       name): ``file`` is upserted exactly as ``upsert_files`` would. Outcome ``upserted``.
@@ -257,11 +396,18 @@ async def move_file(
     new_path: str = row["original_path"]
     previous_paths = list(dict.fromkeys(p for p in (unicodedata.normalize("NFC", p) for p in body.previous_paths) if p != new_path))
 
+    # phaze-g6is1: path locks before row locks, the order every path-resolving writer shares.
+    await lock_file_paths(session, [(agent.id, path) for path in [*previous_paths, new_path]])
     locked = (
         (
             await session.execute(
                 select(FileRecord)
-                .where(FileRecord.agent_id == agent.id, FileRecord.original_path.in_([*previous_paths, new_path]))
+                .where(
+                    FileRecord.agent_id == agent.id,
+                    # phaze-g6is1: also the rows the fallback upsert below matches on current_path, so every
+                    # lock this request takes is taken here, in one statement, in original_path order.
+                    or_(FileRecord.original_path.in_([*previous_paths, new_path]), FileRecord.current_path == new_path),
+                )
                 .order_by(FileRecord.original_path)
                 .with_for_update()
             )
@@ -306,7 +452,7 @@ async def move_file(
                 await invalidate_content_state(session, keeper.id)
             outcome, file_id = "moved", keeper.id
     if file_id is None:
-        file_id = (await _upsert_rows(session, [row]))[0].id
+        file_id = (await _upsert_rows(session, [row])).rows[0].id
 
     retired = 0
     for record in stale:

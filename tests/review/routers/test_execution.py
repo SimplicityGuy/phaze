@@ -409,6 +409,8 @@ async def test_execute_approved(client: AsyncClient) -> None:
     """
     mock_task_router = AsyncMock()
     mock_redis = AsyncMock()
+    # phaze-jm3z5: an empty claim first tries to re-attach to a running batch; none is running here.
+    mock_redis.get = AsyncMock(return_value=None)
     client._transport.app.state.task_router = mock_task_router  # type: ignore[union-attr]
     client._transport.app.state.redis = mock_redis  # type: ignore[union-attr]
 
@@ -519,6 +521,8 @@ async def test_no_collision_proceeds_normally(client: AsyncClient) -> None:
     """
     mock_task_router = AsyncMock()
     mock_redis = AsyncMock()
+    # phaze-jm3z5: an empty claim first tries to re-attach to a running batch; none is running here.
+    mock_redis.get = AsyncMock(return_value=None)
     client._transport.app.state.task_router = mock_task_router  # type: ignore[union-attr]
     client._transport.app.state.redis = mock_redis  # type: ignore[union-attr]
 

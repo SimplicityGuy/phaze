@@ -38,6 +38,7 @@ metadata assertions are shaped as they are:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import os
@@ -51,16 +52,19 @@ import uuid
 
 import pytest
 
-from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
+from phaze.tasks.execution import execute_approved_batch
 from phaze.tasks.execution_filesystem import (
     COMMIT_MARKER_SUFFIX,
     COPY_TMP_SUFFIX,
+    DestinationNameTooLongError,
     FilesystemMoveRequest,
     LocalExecutionFilesystemEngine,
     LocalFilesystemPrimitives,
     MoveStep,
 )
 from tests._child_process_budget import CHILD_PROCESS_HANG_GUARD_SEC
+from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings, _record_file_ops
 
 
 if TYPE_CHECKING:
@@ -250,3 +254,100 @@ async def test_enospc_on_the_destination_device_keeps_the_source_and_publishes_n
     dest_dir = tiny_device / "sorted"
     assert not (dest_dir / "set-02.mkv").exists()
     assert _leftovers(dest_dir) == []
+
+
+# phaze-i2eqh (review R5 F1): the staging copy and commit marker used to be the destination
+# name plus a ~53-byte suffix, so a 205-byte name published its copy and then could not
+# create its marker -- on a real second device, where the replay then refused the copy forever.
+
+
+class _KilledAfterMarkerError(Exception):
+    """The process "died" after the marker was durable, before the source unlink."""
+
+
+class _CrashAfterMarker(LocalFilesystemPrimitives):
+    def write_commit_marker(self, marker: Path, proposal_id: uuid.UUID) -> None:
+        super().write_commit_marker(marker, proposal_id)
+        raise _KilledAfterMarkerError
+
+
+def _ascii_name(total_bytes: int) -> str:
+    return "A" * (total_bytes - len(".mkv")) + ".mkv"
+
+
+@pytest.mark.parametrize("length", ["205-byte", "name-max"])
+async def test_cross_device_long_destination_name_moves_and_replays(tmp_path: Path, other_device: Path, length: str) -> None:
+    """A 205-byte and a NAME_MAX-byte name: crash after the marker, replay reclaims, a completed replay is a no-op."""
+    name = _ascii_name(205 if length == "205-byte" else os.pathconf(other_device, "PC_NAME_MAX"))
+    payload = os.urandom(1024 * 1024 + 5)
+    root, src = _source(tmp_path, "set-03.mkv", payload)
+    request = _request(root, other_device, src, name)
+    dest = other_device / "sorted" / name
+
+    with pytest.raises(_KilledAfterMarkerError):
+        await LocalExecutionFilesystemEngine(_CrashAfterMarker()).move(request, MoveStep())
+    assert src.read_bytes() == payload
+    assert dest.read_bytes() == payload
+
+    result = await LocalExecutionFilesystemEngine().move(request, MoveStep())
+    assert result.committed_now is True
+    assert not src.exists()
+    assert dest.stat().st_dev != tmp_path.stat().st_dev
+    assert dest.read_bytes() == payload
+    assert _leftovers(dest.parent) == []
+
+    again = await LocalExecutionFilesystemEngine().move(dataclasses.replace(request, replay_corroborated=True), MoveStep())
+    assert again.committed_now is False
+    assert sorted(p.name for p in dest.parent.iterdir()) == [name]
+
+
+async def test_cross_device_name_longer_than_the_devices_name_max_is_refused_before_anything_is_written(tmp_path: Path, other_device: Path) -> None:
+    """NAME_MAX + 1 bytes on the destination device: a named refusal at 'copy', no folder, copy or marker on it."""
+    limit = os.pathconf(other_device, "PC_NAME_MAX")
+    payload = os.urandom(64 * 1024)
+    root, src = _source(tmp_path, "set-04.mkv", payload)
+    request = _request(root, other_device, src, _ascii_name(limit + 1))
+    before = sorted(p.name for p in other_device.iterdir())
+    step = MoveStep()
+
+    with pytest.raises(DestinationNameTooLongError, match=rf"at most {limit} bytes per name \(NAME_MAX\); nothing was written"):
+        await LocalExecutionFilesystemEngine().move(request, step)
+
+    assert step.current == "copy"
+    assert src.read_bytes() == payload
+    assert sorted(p.name for p in other_device.iterdir()) == before
+    assert not (other_device / "sorted").exists()
+
+
+async def test_cross_device_move_reads_the_source_twice_and_verifies_the_destination_after_publish(
+    tmp_path: Path, other_device: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """phaze-3me4j: the whole task across a real device boundary, counted at ``os.open`` / ``os.link``.
+
+    The source is read for the write-ahead intent hash and then by the copy -- not a third time to
+    re-hash it (review R1 F4 counted that read). The published destination is read back AFTER the
+    no-clobber link publishes it, against the intent hash, before the source is unlinked.
+    """
+    payload = os.urandom(3 * 1024 * 1024 + 11)
+    root, src = _source(tmp_path, "set-01.mkv", payload)
+    (root / "other").symlink_to(other_device, target_is_directory=True)
+    _patch_settings(monkeypatch, [str(root), str(other_device)])
+    item = ExecuteBatchProposalItem(
+        proposal_id=uuid.uuid4(),
+        file_id=uuid.uuid4(),
+        source_path=str(src),
+        proposed_path="other/sorted",
+        proposed_filename="Artist - Set.mkv",
+        sha256_hash=hashlib.sha256(payload).hexdigest(),
+    )
+    events = _record_file_ops(monkeypatch, {"set-01.mkv": "source", "Artist - Set.mkv": "destination"})
+    batch = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-x", proposals=[item])
+
+    result = await execute_approved_batch({"api_client": _make_api_client_mock(), "job": _make_job_mock()}, **batch.model_dump(mode="json"))
+
+    dest = other_device / "sorted" / "Artist - Set.mkv"
+    assert result["error_count"] == 0
+    assert events == [("read", "source"), ("read", "source"), ("link", "destination"), ("read", "destination")]
+    assert not src.exists()
+    assert dest.read_bytes() == payload
+    assert _leftovers(dest.parent) == []

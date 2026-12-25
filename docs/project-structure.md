@@ -21,15 +21,15 @@ a module makes the inventory fail until this page is reconciled.
 | ------------ | -----------: | -------------- |
 | `agent_watcher/` | 6 | Standalone filesystem observer and HTTP poster, plus the one-shot agent-side checks of the stale-row cleanups; no ORM imports |
 | `cli/` | 2 | Operator commands, including agent management, projection backfill, companion import and the junk quarantine dispatch |
-| `enums/` | 5 | DB-free shared stage, execution, tag-write, junk-review, and tracklist vocabulary |
-| `models/` | 33 | SQLAlchemy application schema, including companion acquisition attempts, resumable import progress and the remote transport ledger |
-| `routers/` | 67 | FastAPI UI, public, and internal-agent endpoints; includes `pipeline/` and `shell/` packages |
-| `schemas/` | 30 | Pydantic wire contracts; agent payloads remain ORM-free |
-| `services/` | 165 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
-| `tasks/` | 53 | SAQ controller/agent jobs, periodic junk-review observations, and shared queue policy |
+| `enums/` | 6 | DB-free shared stage, execution, tag-write, cue-write, junk-review, and tracklist vocabulary |
+| `models/` | 35 | SQLAlchemy application schema, including companion acquisition attempts, resumable import progress and the remote transport ledger, plus the list of database-only objects `alembic check` skips |
+| `routers/` | 68 | FastAPI UI, public, and internal-agent endpoints; includes `pipeline/` and `shell/` packages |
+| `schemas/` | 31 | Pydantic wire contracts; agent payloads remain ORM-free |
+| `services/` | 171 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
+| `tasks/` | 54 | SAQ controller/agent jobs, periodic junk-review observations, and shared queue policy |
 | `telemetry/` | 12 | OpenTelemetry bootstrap, producer identity, and HTTP, DB, SAQ, and pipeline instrumentation |
 | `utils/` | 2 | Dependency-light general helpers |
-| `web/` | 4 | Static/template globals and SAQ web mounting |
+| `web/` | 5 | Static/template globals, SAQ web mounting, and the same-origin/frame-header request middleware |
 
 25 Python modules live directly under `src/phaze/`. The main process boundaries are:
 

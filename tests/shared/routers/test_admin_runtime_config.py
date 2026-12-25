@@ -112,6 +112,26 @@ async def test_post_valid_override_persists_and_is_reflected_as_the_override_lay
 
 
 @pytest.mark.asyncio
+async def test_a_cross_site_settings_post_is_refused_and_the_same_origin_htmx_post_writes(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-zfbb0, the judge's repro (review round 1 F5): a foreign page set ``llm_model`` and the row was written.
+
+    The same form post from a foreign origin is refused with nothing stored; from the app's own
+    page (htmx, same-origin Fetch Metadata) it still writes.
+    """
+    hostile = {"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"}
+    refused = await client.post("/admin/runtime-config/worker_max_jobs", data={"value": "12"}, headers=hostile)
+    assert refused.status_code == 403
+    assert await session.get(RuntimeConfigOverride, "worker_max_jobs") is None
+
+    own_page = {"Origin": "http://test", "Sec-Fetch-Site": "same-origin", "HX-Request": "true"}
+    response = await client.post("/admin/runtime-config/worker_max_jobs", data={"value": "12"}, headers=own_page)
+    assert response.status_code == 200, response.text
+    row = await session.get(RuntimeConfigOverride, "worker_max_jobs")
+    assert row is not None
+    assert row.value == 12
+
+
+@pytest.mark.asyncio
 async def test_post_overwrites_an_existing_override(client: AsyncClient, session: AsyncSession) -> None:
     await client.post("/admin/runtime-config/worker_max_jobs", data={"value": "5"})
 

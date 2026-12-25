@@ -54,8 +54,8 @@ async def cleanup(maker, media, companion):
         )
         await db.execute(delete(ProviderSourceObservation).where(ProviderSourceObservation.object_id.in_(objects)))
         await db.execute(delete(ProviderSourceObject).where(ProviderSourceObject.id.in_(objects)))
-        await delete_file_cascade(db, media.id)
-        await delete_file_cascade(db, companion.id)
+        await delete_file_cascade(db, media.id, allow_retained=True)
+        await delete_file_cascade(db, companion.id, allow_retained=True)
 
 
 async def test_concurrent_imports_converge_and_only_one_initial_decision_wins(async_engine):

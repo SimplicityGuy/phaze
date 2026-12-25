@@ -38,6 +38,7 @@
    markup previously did) registers no close listener at all, so the terminal SSE event never closes
    the EventSource and the browser auto-reconnects forever. execution_progress (routers/execution.py)
    emits a single canonical {"event": "close", "data": ""} from both terminal paths for this to catch. #}
+{% import "ui/primitives.html" as ui %}
 <div class="bg-gray-50 dark:bg-phaze-panel rounded-lg p-6 border border-gray-200 dark:border-phaze-border"
      {% if agents %}hx-ext="sse" sse-connect="/execution/progress/{{ batch_id }}" sse-close="close"{% endif %}
      aria-live="polite">
@@ -68,9 +69,17 @@
     {% else %}
 
     {# Dispatch summary heading (sse-swap="dispatch_summary" — first-connect SSE event replaces inner text). #}
+    {% if reattached %}
+    {# phaze-4hhli: a card for a batch that already exists says so, and carries no sse-swap="dispatch_summary" -- the
+       first-connect SSE event would overwrite this with "Dispatched ...", the claim a refused start must not make. #}
+    <span data-batch-heading class="text-xl font-semibold text-gray-800 dark:text-gray-200 mb-4 block">
+        Batch in progress: {{ total | thousands }} proposal{{ 's' if total != 1 else '' }} across {{ (agents|length) | thousands }} agent{{ 's' if agents|length != 1 else '' }} ({{ subjobs_expected }} sub-job{{ 's' if subjobs_expected != 1 else '' }})
+    </span>
+    {% else %}
     <span sse-swap="dispatch_summary" class="text-xl font-semibold text-gray-800 dark:text-gray-200 mb-4 block">
         Dispatched {{ total | thousands }} proposal{{ 's' if total != 1 else '' }} across {{ (agents|length) | thousands }} agent{{ 's' if agents|length != 1 else '' }} ({{ subjobs_expected }} sub-job{{ 's' if subjobs_expected != 1 else '' }})
     </span>
+    {% endif %}
 
     {# Aggregate counter row (sse-swap="progress" — preserves Phase 25 event name). #}
     <span sse-swap="progress" class="flex items-baseline gap-8">
@@ -104,5 +113,25 @@
     {% if agents %}
     <span sse-swap="complete"></span>
     <span sse-swap="complete_with_errors"></span>
+    <span sse-swap="cancelled"></span>
+    {% endif %}
+
+    {# Cancel stops the batch from starting any new file. A file already moving finishes; the rest go
+       back to Approved and the next Execute can dispatch them. Behind the shared confirm dialog. #}
+    {% if agents and status == 'running' %}
+    <div class="mt-4 flex justify-end">
+        <button type="button" data-cancel-batch
+                onclick="document.getElementById('cancel-batch-confirm').showModal()"
+                class="{{ ui.btn('secondary', 'sm') }}">Cancel batch</button>
+    </div>
+    {{ ui.confirmation(
+        id="cancel-batch-confirm",
+        title="Cancel this batch?",
+        message="No new file will be started. A file already being moved finishes and is recorded; every other proposal in the batch goes back to Approved and nothing else is moved.",
+        action="/execution/batches/" ~ batch_id ~ "/cancel",
+        target="#apply-execute-response",
+        confirm_label="Cancel batch",
+        cancel_label="Keep running",
+        tone="danger") }}
     {% endif %}
 </div>

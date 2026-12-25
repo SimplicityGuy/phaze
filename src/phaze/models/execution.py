@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -47,3 +47,10 @@ class ExecutionLog(TimestampMixin, Base):
     # asyncpg cannot do at all (MissingGreenlet). Only the per-entry detail view touches this;
     # the audit table's own list/sort/paginate path (services/execution_queries.py) never needs it.
     proposal: Mapped["RenameProposal"] = relationship(lazy="raise")
+
+    # Both created by migration 039 and, until phaze-soj2l, declared by no model: the create_all test
+    # schema lacked them and alembic check wanted to drop them.
+    __table_args__ = (
+        Index("ix_execution_log_proposal_id", "proposal_id"),
+        Index("ix_execution_log_status", "status"),
+    )

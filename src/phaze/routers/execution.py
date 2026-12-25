@@ -34,12 +34,12 @@ import json
 from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-import uuid  # noqa: TC003 -- FastAPI resolves ``batch_id: uuid.UUID`` path params at app-build time
+import uuid  # used at runtime: uuid.uuid4() mints the batch id, and FastAPI resolves ``batch_id: uuid.UUID`` path params
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisError, ResponseError
 from sqlalchemy import select
 from sse_starlette.sse import EventSourceResponse
 import structlog
@@ -57,9 +57,13 @@ from phaze.routers.agent_exec_batches import (
 from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
+from phaze.services.cue_writer import get_recent_cue_writes
+from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, cancel_batch
 from phaze.services.execution_dispatch import (
+    claim_approved_proposals,
     count_revoked_skipped_proposals,
-    get_approved_proposals_grouped_by_agent,
+    list_batch_proposals,
+    release_unsent_proposals,
 )
 from phaze.services.execution_dispatch_protocol import (
     DispatchOutcome,
@@ -298,8 +302,8 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
     """Dispatch approved proposals as per-agent SAQ sub-jobs (Phase 28 D-09).
 
     This handler owns the DATABASE and TRANSPORT halves only: the collision pre-check, the
-    grouping + revoked-agent reads, the per-agent display-name query, the explicit pre-dispatch
-    commit, and the response selection. The stateful Redis/enqueue protocol that follows the
+    claim + revoked-agent read, the per-agent display-name query, the explicit pre-dispatch
+    commit, the release of claimed rows that never reached the broker, and the response selection. The stateful Redis/enqueue protocol that follows the
     commit lives in :mod:`phaze.services.execution_dispatch_protocol` (phaze-1i0h6.5) -- seed,
     claim, enqueue, reconcile, in that order, for the incident reasons documented there.
 
@@ -308,14 +312,21 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
          collision key is already agent-scoped (``FileRecord.agent_id`` is the
          first component of ``_dest_key_columns``) and ``detect_collisions``
          excludes revoked-agent proposals, matching step 2's population exactly.
-      2. SELECT + GROUP BY ``FileRecord.agent_id``, filter revoked agents
-         (services/execution_dispatch.py).
+      2. CLAIM (phaze-jm3z5): one conditional UPDATE moves every APPROVED proposal on a
+         non-revoked agent to EXECUTING and stamps ``exec_batch_id`` with this dispatch's batch id,
+         returning the claimed rows grouped by ``FileRecord.agent_id``
+         (services/execution_dispatch.py). Undo, edit and reject refuse an EXECUTING row, so the
+         payload frozen into the queued job can no longer diverge from the row (review R1 F1).
       3. Resolve per-agent display names (so the table + dispatch_summary render the
          human-readable name, not just the slug). We re-query Agent rows because the
          grouping service returns wire-format items only.
-      4. Commit, releasing the read-only transaction before any Redis/broker I/O.
+      4. Commit the claim, before any Redis/broker I/O: the agent's report must find the row
+         EXECUTING, and no transaction may sit open across the enqueue loop.
       5. Run the dispatch protocol (which emits the D-11 dispatch log); render from its
-         typed outcome.
+         typed outcome. The protocol hands back, through ``release_unsent``, every claimed row
+         whose job provably never reached the broker -- a refused start, a failed or never-reached
+         chunk -- and those go back to APPROVED with ``exec_batch_id`` cleared. A chunk whose
+         enqueue was ambiguous stays EXECUTING: its job may exist.
     """
     # 1. Pre-check collision -- collision_block short-circuits dispatch. Revoked-agent proposals
     # are excluded here too (phaze-p46n4), so this gate's population matches step 2's exactly.
@@ -327,8 +338,9 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
             context={"request": request, "collisions": collisions},
         )
 
-    # 2. Group + filter revoked.
-    groups = await get_approved_proposals_grouped_by_agent(session)
+    # 2. Claim + group (revoked agents are not claimed), and count what the revoked filter left behind.
+    batch_id = uuid.uuid4()
+    groups = await claim_approved_proposals(session, batch_id)
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     # 3. Per-agent display names.
@@ -337,15 +349,20 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         result = await session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(groups.keys())))
         agent_names = {row.id: row.name for row in result.all()}
 
-    # 4. phaze-266lc: nothing below this point reads or writes ``session`` again -- the rest of the
-    # handler is Redis (seed/claim) and the per-(agent, chunk) SAQ enqueue loop, which spans many
-    # suspension points and real wall time on a large approved set. Commit here to release the
-    # read-only transaction the reads above autobegan (READ COMMITTED, no row locks, nothing
-    # written) BEFORE that loop, rather than sitting idle-in-transaction across it -- the same
-    # phaze-1v37 pool-drain class fixed at the other request-scoped-session sites (agent_analysis.py
-    # phaze-7jfgi, tags.py phaze-7bjjj). The dispatch protocol below takes no session at all, which
-    # is what keeps this property structural rather than a comment.
+    # 4. phaze-266lc: commit BEFORE the Redis (seed/claim) work and the per-(agent, chunk) SAQ
+    # enqueue loop, which spans many suspension points and real wall time on a large approved set,
+    # rather than sitting idle-in-transaction across it -- the same phaze-1v37 pool-drain class fixed
+    # at the other request-scoped-session sites (agent_analysis.py phaze-7jfgi, tags.py phaze-7bjjj).
+    # phaze-jm3z5: this commit is now also what makes the claim durable before any job exists. The
+    # dispatch protocol takes no session at all; the only database write after this point is the
+    # release callback, which runs in its own short transaction.
     await session.commit()
+
+    async def _release(proposal_ids: frozenset[uuid.UUID]) -> None:
+        released = await release_unsent_proposals(session, batch_id, proposal_ids)
+        logger.warning(
+            "dispatch: released %d of %d claimed proposals whose job never reached the broker batch_id=%s", released, len(proposal_ids), batch_id
+        )
 
     # 5. Seed -> claim -> enqueue -> reconcile, then pick the response shape from the outcome.
     redis_client = request.app.state.redis
@@ -355,10 +372,21 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         groups=groups,
         agent_names=agent_names,
         scripts=_dispatch_scripts(),
+        batch_id=batch_id,
+        release_unsent=_release,
     )
     if outcome.kind is DispatchOutcomeKind.REFUSED:
-        reattached = await _reattach_active_progress(request, redis_client)
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
         return reattached if reattached is not None else _render_dispatch_refused(request)
+    if outcome.kind is DispatchOutcomeKind.EMPTY:
+        # phaze-jm3z5: a repeat click while a batch runs used to re-select that batch's still-APPROVED
+        # rows and be REFUSED by the sentinel, which re-attached to the live card (phaze-2tsw9). Those
+        # rows are now EXECUTING, so the repeat claims nothing and lands here instead -- and the empty
+        # card would evict the running batch's only sse-connect mount, the exact incident phaze-2tsw9
+        # fixed. Re-attach first; the empty card is right only when no batch is running.
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
+        if reattached is not None:
+            return reattached
 
     # The D-11 dispatch INFO line is NOT emitted here: dispatch logging moved with the protocol
     # (phaze-1i0h6.5), so it comes from ``phaze.services.execution_dispatch_protocol`` and fires
@@ -369,6 +397,38 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
         groups=groups,
         agent_names=agent_names,
         skipped_revoked=skipped_revoked,
+    )
+
+
+# phaze-o63kv: where a cancel lands the operator -- the Apply workspace, re-rendered fresh, so it shows no
+# running batch, the released proposals back under Approved, and a live EXECUTE APPROVED button.
+_CANCEL_LOCATION = json.dumps({"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML"})
+
+
+@router.post(
+    "/execution/batches/{batch_id}/cancel",
+    response_class=HTMLResponse,
+    description="Cancel an Execute batch: start no new file, release the lock, return unstarted proposals to Approved.",
+)
+async def cancel_execution_batch(request: Request, batch_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+    """Cancel ``batch_id`` (review R1 F3): no route used to cancel a batch, and a dead one held the lock for 24 hours.
+
+    Semantics are "start no new file": queued jobs are aborted, every proposal no job has started goes
+    back to Approved, and the lock is released so the next Execute dispatches. A file whose move has
+    already begun finishes and is reported as usual; the job's later proposals are refused by the
+    agent's claim check. :mod:`phaze.services.execution_cancel` holds the protocol and its reasons.
+
+    Idempotent: cancelling a finished or already-cancelled batch changes nothing. An htmx request is
+    sent back to the Apply workspace (``HX-Location``); the body is the outcome, for anything else.
+    The confirm dialog that posts here lives on the batch card (``execution/partials/progress.html``).
+    """
+    outcome = await cancel_batch(session=session, redis_client=request.app.state.redis, task_router=request.app.state.task_router, batch_id=batch_id)
+    headers = {"HX-Location": _CANCEL_LOCATION} if wants_fragment(request) else None
+    return templates.TemplateResponse(
+        request=request,
+        name="execution/partials/batch_cancelled.html",
+        context={"request": request, "outcome": outcome},
+        headers=headers,
     )
 
 
@@ -429,7 +489,70 @@ async def _hgetall_or_empty(redis_client: Redis, key: str) -> dict[str, str]:
     return data
 
 
-async def _reattach_active_progress(request: Request, redis_client: Redis) -> HTMLResponse | None:
+async def load_active_batch_context(redis_client: Redis, session: AsyncSession | None = None) -> dict[str, object] | None:
+    """The template context for the CURRENTLY RUNNING batch's card, or ``None`` if there isn't one.
+
+    Shared by every surface that shows an in-flight batch: a refused ``POST /execution/start``
+    (:func:`_reattach_active_progress`) and the Apply workspace on page load (phaze-4hhli), so the
+    two cannot disagree about whether a batch is running. Never raises on a Redis fault or a
+    reaped hash: both read as "no batch".
+
+    With a ``session`` the context also names the proposals the batch has claimed
+    (``batch_proposals``, capped, with ``batch_proposals_total``).
+    """
+    try:
+        # The shared client is wired with decode_responses=True (main.lifespan, Phase 26 D-27), so this
+        # really is str | None; redis-py's own stub types GET as the undecoded union.
+        active_batch_id: str | None = await redis_client.get(ACTIVE_DISPATCH_KEY)  # type: ignore[assignment]
+    except RedisError:
+        logger.warning("execution: could not read %s -- rendering as no active batch", ACTIVE_DISPATCH_KEY)
+        return None
+    if not active_batch_id:
+        return None
+    data = await _hgetall_or_empty(redis_client, f"{BATCH_KEY_PREFIX}{active_batch_id}")
+    if not data:
+        return None
+
+    try:
+        dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
+    except json.JSONDecodeError:
+        dispatch_summary = []
+
+    sort_state = EXEC_AGENTS_SORT.resolve(
+        sort=data.get("agents_sort"),
+        order=data.get("agents_order"),
+        view_state={"batch_id": str(active_batch_id)},
+    )
+    context: dict[str, object] = {
+        "batch_id": str(active_batch_id),
+        # skipped_revoked is a first-render-only figure (never persisted to the hash) --
+        # omitted here, same as every SSE re-render already does.
+        "total": int(data.get("total", 0)),
+        "completed": int(data.get("completed", 0)),
+        "failed": int(data.get("failed", 0)),
+        "subjobs_expected": int(data.get("subjobs_expected", 0)),
+        "agents": _sort_agents_view(_agents_view_from_hash(data, dispatch_summary), sort_state),
+        "sort": sort_state,
+        "status": data.get("status", "running"),
+        # The card is describing a batch that already exists: its heading must not claim a dispatch
+        # happened now, and must not be overwritten by the SSE ``dispatch_summary`` event.
+        "reattached": True,
+        "batch_proposals": [],
+        "batch_proposals_total": 0,
+    }
+    if session is not None:
+        try:
+            rows, total = await list_batch_proposals(session, uuid.UUID(str(active_batch_id)))
+        except ValueError:
+            rows, total = [], 0
+        context["batch_proposals"] = rows
+        context["batch_proposals_total"] = total
+    return context
+
+
+async def _reattach_active_progress(
+    request: Request, redis_client: Redis, *, session: AsyncSession | None = None, refused: bool = False
+) -> HTMLResponse | None:
     """Re-render ``progress.html`` for the CURRENTLY RUNNING batch, or ``None`` if there isn't one.
 
     phaze-2tsw9: a refused dispatch (the ``exec:active`` sentinel already held) used to render the
@@ -446,49 +569,19 @@ async def _reattach_active_progress(request: Request, redis_client: Redis) -> HT
     already build from the ``exec:{batch_id}`` hash. Returns ``None`` (never raises) when there is no
     active batch, or the batch's hash has already reaped out from under a very tight race -- either
     way the caller falls back to the static refusal card, which is still correct in that case.
+
+    phaze-4hhli (review R1 F2): a start that is REFUSED (``refused=True``) put "Dispatched N
+    proposals" over the old batch's card, which read as though the click had dispatched something. It
+    now says plainly that nothing new was dispatched, above the card, and the card's own heading
+    names the batch instead of claiming a dispatch. ``session`` adds the claimed proposals' names.
     """
-    # The shared client is wired with decode_responses=True (main.lifespan, Phase 26 D-27), so this
-    # really is str | None; redis-py's own stub types GET as the undecoded union.
-    active_batch_id: str | None = await redis_client.get(ACTIVE_DISPATCH_KEY)  # type: ignore[assignment]
-    if not active_batch_id:
+    context = await load_active_batch_context(redis_client, session)
+    if context is None:
         return None
-    batch_key = f"{BATCH_KEY_PREFIX}{active_batch_id}"
-    data = await _hgetall_or_empty(redis_client, batch_key)
-    if not data:
-        return None
-
-    total = int(data.get("total", 0))
-    completed = int(data.get("completed", 0))
-    failed = int(data.get("failed", 0))
-    status = data.get("status", "running")
-    try:
-        dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
-    except json.JSONDecodeError:
-        dispatch_summary = []
-
-    agents_view = _agents_view_from_hash(data, dispatch_summary)
-    sort_state = EXEC_AGENTS_SORT.resolve(
-        sort=data.get("agents_sort"),
-        order=data.get("agents_order"),
-        view_state={"batch_id": str(active_batch_id)},
-    )
-
     return templates.TemplateResponse(
         request=request,
-        name="execution/partials/progress.html",
-        context={
-            "request": request,
-            "batch_id": str(active_batch_id),
-            # skipped_revoked is a first-render-only figure (never persisted to the hash) --
-            # omitted here, same as every SSE re-render already does.
-            "total": total,
-            "completed": completed,
-            "failed": failed,
-            "subjobs_expected": int(data.get("subjobs_expected", 0)),
-            "agents": _sort_agents_view(agents_view, sort_state),
-            "sort": sort_state,
-            "status": status,
-        },
+        name="execution/partials/active_batch.html",
+        context={"request": request, "refused": refused, **context},
     )
 
 
@@ -624,8 +717,10 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
 
             # Terminal status: close on either complete OR complete_with_errors
             # (CONTEXT specifics line 264 widens the existing single-status check).
-            if status in {"complete", "complete_with_errors"}:
-                if failed == 0:
+            if status in TERMINAL_BATCH_STATUSES:
+                if status == "cancelled":
+                    msg = f'Batch cancelled. {completed} completed and {failed} failed before it stopped. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
+                elif failed == 0:
                     msg = f'Execution complete. All {total} files renamed successfully. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
                 else:
                     msg = f'Execution complete. {completed} succeeded, {failed} failed. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
@@ -750,6 +845,8 @@ async def build_audit_log_context(
         "sort": sort_state,
         "proposal_ready_count": proposal_ready_count,
         "tagwrite_history_links": await get_recent_completed_tagwrite_links(session),
+        # phaze-bujj6 (review R5 F5): CUE sheets phaze wrote, skipped as identical, or failed to write.
+        "cue_write_audit": await get_recent_cue_writes(session),
     }
 
 

@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     from phaze.schemas.agent_companion_features import CompanionFeaturesChunk, CompanionFeaturesResponse
     from phaze.schemas.agent_config import AgentConfigResponse
 
+    # phaze-bujj6 CUE-write result callback.
+    from phaze.schemas.agent_cue_writes import CueWriteResultPayload, CueWriteResultResponse
+
     # D-06 execution-batch schema.
     from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
     from phaze.schemas.agent_execution import (
@@ -63,6 +66,7 @@ if TYPE_CHECKING:
     from phaze.schemas.agent_junk_quarantine import JunkQuarantineResultPayload, JunkQuarantineResultResponse
     from phaze.schemas.agent_metadata import MetadataFailurePayload, MetadataFailureResponse, MetadataWriteRequest, MetadataWriteResponse
     from phaze.schemas.agent_proposals import (
+        ProposalExecutionClaim,
         ProposalStatePatch,
         ProposalStateResponse,
     )
@@ -107,7 +111,29 @@ class AgentApiAuthError(AgentApiError):
 
 
 class AgentApiClientError(AgentApiError):
-    """Any 4xx that is not auth. NEVER retried (D-12)."""
+    """Any 4xx that is not auth. NEVER retried (D-12).
+
+    ``status_code`` and ``detail`` (the FastAPI ``{"detail": ...}`` string, when the body carries one)
+    let a caller tell one 4xx from another -- the execute task needs a 409 ("this proposal is no
+    longer claimed for the batch", one proposal's outcome) apart from a 404 ("this controller has no
+    such route", fail the whole job closed), phaze-hbfms. Both default to ``None`` so the existing
+    one-argument construction everywhere keeps working.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _response_detail(response: httpx.Response) -> str | None:
+    """The ``detail`` string of a FastAPI error body, or ``None`` when the body has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return detail if isinstance(detail, str) else None
 
 
 class AgentApiServerError(AgentApiError):
@@ -290,7 +316,11 @@ class PhazeAgentClient:
             if status_code in (401, 403):
                 raise AgentApiAuthError(f"{method} {path} -> {status_code}") from e
             if 400 <= status_code < 500:
-                raise AgentApiClientError(f"{method} {path} -> {status_code}: {e.response.text}") from e
+                raise AgentApiClientError(
+                    f"{method} {path} -> {status_code}: {e.response.text}",
+                    status_code=status_code,
+                    detail=_response_detail(e.response),
+                ) from e
             raise AgentApiServerError(f"{method} {path} -> {status_code} after retries") from e
         except httpx.TransportError as e:
             # Every transport-level failure (connect/read/write/pool timeout + connect/network
@@ -323,7 +353,17 @@ class PhazeAgentClient:
             "/api/internal/agent/files",
             json=payload.model_dump(mode="json"),
         )
-        return FileUpsertResponse.model_validate(response.json())
+        result = FileUpsertResponse.model_validate(response.json())
+        if result.content_held:
+            # phaze-g6is1: the controller kept these rows' recorded hash because they carry reviewed
+            # state; the files on disk no longer match it. Logged here so both the scan and the watcher say so.
+            logger.warning(
+                "agent_api upsert: controller kept the recorded content of moved files whose bytes changed on disk",
+                content_held=result.content_held,
+                chunk_size=len(payload.files),
+                see="the controller log names each file and the reasons",
+            )
+        return result
 
     async def move_file(self, payload: FileMoveRequest) -> FileMoveResponse:
         """POST /api/internal/agent/files/move -- a settled file that arrived by an in-tree move (phaze-oxn2m).
@@ -681,7 +721,31 @@ class PhazeAgentClient:
             f"/api/internal/agent/proposals/{proposal_id}/state",
             json=payload.model_dump(mode="json", exclude_unset=True),
         )
-        return ProposalStateResponse.model_validate(response.json())
+        result = ProposalStateResponse.model_validate(response.json())
+        if result.duplicates_kept:
+            # phaze-g6is1: a scan admitted this move's destination as a second row the controller could not retire.
+            logger.warning(
+                "agent_api proposal state: the moved file's destination is also held by another row; both were kept",
+                proposal_id=str(proposal_id),
+                duplicates_kept=result.duplicates_kept,
+                see="the controller log names the rows and the reasons",
+            )
+        return result
+
+    async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: ProposalExecutionClaim) -> None:
+        """POST /api/internal/agent/proposals/{id}/claim -- is this proposal still claimed for this batch? (phaze-hbfms).
+
+        Asked by ``tasks/execution._execute_one`` immediately before it touches the proposal's file.
+        Returns ``None`` on 204. Every refusal raises through the ``_request`` funnel, and the caller
+        reads :attr:`AgentApiClientError.status_code` to decide: 409 is that one proposal's outcome
+        (released, re-reviewed, or claimed by another batch), anything else -- a 404 from a
+        controller older than this route above all -- fails the job closed with nothing moved.
+        """
+        await self._request(
+            "POST",
+            f"/api/internal/agent/proposals/{proposal_id}/claim",
+            json=payload.model_dump(mode="json"),
+        )
 
     async def patch_scan_batch(
         self,
@@ -789,6 +853,18 @@ class PhazeAgentClient:
         """Validate one pinned selected authority; stale/unauthorized responses refuse the write."""
         await self._request("POST", "/api/internal/agent/cue-source-check", json=payload.model_dump(mode="json"))
 
+    async def patch_cue_write(self, log_id: uuid.UUID, payload: CueWriteResultPayload) -> CueWriteResultResponse:
+        """PATCH /api/internal/agent/cue-writes/{log_id} -- what ``write_cue_sheet`` did (phaze-bujj6).
+
+        Moves the control plane's ``cue_write_log`` row out of ``queued``. Idempotent on ``log_id``:
+        a replay after the first report landed gets 200 with ``applied=false``. ``log_id`` rides the
+        path only (AUTH-01). httpx-only, no database import (tests/shared/core/test_task_split.py).
+        """
+        from phaze.schemas.agent_cue_writes import CueWriteResultResponse  # noqa: PLC0415
+
+        response = await self._request("PATCH", f"/api/internal/agent/cue-writes/{log_id}", json=payload.model_dump(mode="json"))
+        return CueWriteResultResponse.model_validate(response.json())
+
     async def heartbeat(self, payload: HeartbeatRequest) -> None:
         """POST /api/internal/agent/heartbeat -- agent liveness ping (204 No Content).
 
@@ -803,7 +879,8 @@ class PhazeAgentClient:
             json=payload.model_dump(
                 mode="json",
                 exclude=({"effective_config"} if payload.effective_config is None else set())
-                | ({"selected_cue_v1"} if payload.selected_cue_v1 is None else set()),
+                | ({"selected_cue_v1"} if payload.selected_cue_v1 is None else set())
+                | ({"cue_write_log_v1"} if payload.cue_write_log_v1 is None else set()),
             ),
         )
         return None

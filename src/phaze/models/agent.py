@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime  # noqa: TC003 — SQLAlchemy resolves Mapped[] annotations at runtime
 
-from sqlalchemy import CheckConstraint, DateTime, String, text
+from sqlalchemy import CheckConstraint, DateTime, Index, String, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -40,4 +40,8 @@ class Agent(TimestampMixin, Base):
             "kind IN ('fileserver', 'compute')",
             name="kind_enum",
         ),
+        # Bearer-token auth looks every agent call up by this hash among unrevoked agents
+        # (routers/agent_auth.py). Created by migration 039; declared here so the create_all test
+        # schema has it too and alembic check compares it, partial predicate included (phaze-soj2l).
+        Index("ix_agents_token_hash_active", "token_hash", postgresql_where=text("revoked_at IS NULL")),
     )

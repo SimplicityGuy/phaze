@@ -1,6 +1,6 @@
 """Durability of the cross-filesystem commit marker (phaze-ihje6, seam D4).
 
-The ``.phaze-committed.<proposal_id>`` marker is written between publishing a
+The ``<proposal_id>.<name digest>.phaze-committed`` marker (phaze-i2eqh naming) is written between publishing a
 cross-filesystem copy and unlinking its source.  Its whole purpose is to survive
 a crash in that window, so the replay can reclaim the published destination as
 this proposal's own rather than refusing it as a foreign occupant.
@@ -36,7 +36,6 @@ from structlog.testing import capture_logs
 
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 from phaze.tasks.execution_filesystem import (
-    COMMIT_MARKER_SUFFIX,
     COPY_TMP_SUFFIX,
     FilesystemMoveRequest,
     LocalExecutionFilesystemEngine,
@@ -270,7 +269,7 @@ async def test_replay_after_sigkill_between_marker_and_unlink_reclaims_without_d
     original, proposed, item = _seed(tmp_path)
     _run_child_and_sigkill(tmp_path, item, "after_marker")
 
-    marker = proposed.with_name(f"{proposed.name}{COMMIT_MARKER_SUFFIX}.{item.proposal_id}")
+    marker = LocalFilesystemPrimitives().committed_copy_marker_path(proposed, item.proposal_id)
     assert original.read_bytes() == _CONTENT  # the kill landed before the unlink
     assert proposed.read_bytes() == _CONTENT
     assert marker.exists()

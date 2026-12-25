@@ -157,7 +157,7 @@ async def _seed_approved_proposal(
         id=uuid.uuid4(),
         file_id=file_id,
         proposed_filename=f"new-{path_suffix}.mp3",
-        proposed_path=f"/output/{agent_id}/{path_suffix}",
+        proposed_path=f"output/{agent_id}/{path_suffix}",
         confidence=0.9,
         status=status,
     )
@@ -519,14 +519,14 @@ async def test_collision_short_circuits_dispatch(
                 id=uuid.uuid4(),
                 file_id=fr1_id,
                 proposed_filename="duplicate.mp3",
-                proposed_path="/output/coll",
+                proposed_path="output/coll",
                 status=ProposalStatus.APPROVED,
             ),
             RenameProposal(
                 id=uuid.uuid4(),
                 file_id=fr2_id,
                 proposed_filename="duplicate.mp3",
-                proposed_path="/output/coll",
+                proposed_path="output/coll",
                 status=ProposalStatus.APPROVED,
             ),
         ]
