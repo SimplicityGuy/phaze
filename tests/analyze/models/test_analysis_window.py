@@ -74,8 +74,14 @@ class TestAnalysisWindowModel:
         assert "files.id" in fk_targets
 
     def test_file_id_is_indexed(self) -> None:
-        col = AnalysisWindow.__table__.columns["file_id"]
-        assert col.index is True
+        """file_id lookups are served by the composite index that leads with it, which is what migration 039 created.
+
+        phaze-soj2l dropped the model-only single-column ix_analysis_window_file_id: no migration ever made
+        it, and EXPLAIN shows the planner uses ix_analysis_window_file_tier_idx for every file_id lookup.
+        """
+        indexes = {index.name: [column.name for column in index.columns] for index in AnalysisWindow.__table__.indexes}
+        assert indexes["ix_analysis_window_file_tier_idx"] == ["file_id", "tier", "window_index"]
+        assert ["file_id"] not in indexes.values(), "a single-column file_id index duplicates the composite one"
 
     def test_file_id_is_not_unique(self) -> None:
         """Two windows can share a file_id (1:many), so file_id must not be unique."""
