@@ -35,6 +35,50 @@ re-asks the claim for a file whose move began). A batch whose hash expired while
 heartbeating -- a large cross-filesystem batch can legitimately outlive the 24 h TTL since
 phaze-3me4j -- is left alone.
 
+**A job whose agent is gone** (phaze-9sftf.6, PR #860 review). "Queued" and "stuck but retryable" both
+mean "SAQ will run this again", and only a worker of the job's own queue ever does: the sweep that
+requeues a stuck job (``PostgresQueue.sweep``) and the dequeue that starts a queued one run inside that
+queue's worker, and every agent has its own queues. When the agent host dies or is revoked, nothing
+ever runs such a job again, so counting it live kept its batch's started rows EXECUTING forever. Such a
+job is an *orphan* when its owning agent (``kwargs.agent_id``) is gone (:func:`find_gone_agents`). The
+verdict starts from the fleet's one liveness rule, :func:`phaze.services.agent_liveness.classify`:
+
+- ``revoked``, ``never`` seen, or no agent row at all: gone at once. Revocation (and deleting the row) is
+  a deliberate act, and such an agent can no longer authenticate, so it can neither claim nor report;
+  waiting buys nothing.
+- ``dead`` (silent for ``AGENT_LIVENESS_STALE_SECONDS``, 300 s): gone only once it has been silent for
+  :data:`ORPHAN_AGENT_SILENCE_SECONDS` (1800 s, ``EXECUTE_JOB_HEARTBEAT_SEC``). 300 s is the right
+  bound for a status pill, not for deleting work: an agent restart or redeploy that takes over five
+  minutes would otherwise lose its queued execute jobs and send their rows back to APPROVED, so the
+  operator would have to press Execute again after every slow deploy. 1800 s is the silence a RUNNING
+  job is already given before SAQ calls it stuck, so a queued job's agent gets the same, and it is
+  longer than the 900 s reconcile grace.
+
+The reconciler DELETEs an orphan's ``saq_jobs`` row, then releases the batch's rows in the same
+transaction. How that relates to the other clocks:
+
+- An ACTIVE job only becomes an orphan once ``Job.stuck`` says so, i.e. after
+  ``EXECUTE_JOB_HEARTBEAT_SEC`` (1800 s) without a touch. A job that touches its heartbeat is never
+  an orphan, whatever its agent's own heartbeat says: the touch is a broker write by a live worker.
+- A live agent's own worker sweeps its queue every 60 s (SAQ's default ``sweep`` timer), so it requeues a
+  stuck job within a minute of it going stuck. A live, ``stale`` (90-300 s) or recently ``dead`` (under
+  1800 s) agent's job is left to SAQ's retry, untouched. An agent whose broker is wedged stops beating
+  and exits on its own after 300 s (``AGENT_BROKER_EXIT_BEATS``), so by 1800 s of silence no worker of
+  its is left to sweep or dequeue.
+- The 900 s ``RECONCILE_GRACE_SECONDS`` still applies to the rows. Release therefore needs the hash
+  gone or terminal, the rows 900 s old, the job 1800 s silent (if it was active), and the agent 1800 s
+  silent (or revoked, or unknown), all at once.
+
+Why the controller deletes the job rather than only ignoring it: if a gone agent comes back, its
+worker's first sweep would requeue a stuck job it can still see, and the replay skips the claim check
+for every proposal whose move began -- so a row the reconciler had released (and the next Execute may
+have re-dispatched) would be moved by two jobs. The DELETE is a compare-and-swap on the job's status and
+its whole stored blob, so it loses to any write a worker makes first (a touch, a dequeue, a sweep's
+retry) and that job stays live. A worker that wins the other way finds no row: SAQ's sweep, retry,
+heartbeat touch and finish are all ``UPDATE ... WHERE key = ...``, which do nothing on a missing key
+(``Job.refresh`` raises, ending that sweep pass), and dequeue cannot select it. The two reapers
+already release ``saq_jobs`` rows by DELETE for the same reason (``tasks/active_reaper``).
+
 Started rows of a dead batch go back to APPROVED too, so the next Execute retries the move; the move
 engine is built for replay (intent hash, commit marker, re-verify). Operator decision 2026-12-23,
 recorded on bead phaze-o63kv. Question as put: "when a batch dies partway through a move, the row for
@@ -56,8 +100,11 @@ from saq.job import Status
 from sqlalchemy import CursorResult, func, select, text, update
 import structlog
 
+from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
+from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY, BATCH_KEY_PREFIX, CANCELLED_STATUS, _get_cancel_batch_script
+from phaze.services.agent_liveness import AgentStatus, classify
 from phaze.services.enqueue_router import lane_for_task
 
 
@@ -112,6 +159,8 @@ class BatchJob:
     status: str
     blob: dict[str, Any]
     now_ms: int
+    raw: str | None = None
+    """The stored blob exactly as read, for the compare-and-swap that retires an orphan. ``None``: never retired."""
 
     @property
     def agent_id(self) -> str | None:
@@ -131,6 +180,11 @@ class BatchJob:
         return bool((timeout and (self.now_ms - started) / 1000 > timeout) or (heartbeat and (self.now_ms - touched) / 1000 > heartbeat))
 
     @property
+    def retryable(self) -> bool:
+        """``saq.Job.retryable``: SAQ's sweep requeues a stuck job while ``retries > attempts``."""
+        return _as_int(self.blob.get("retries"), _SAQ_DEFAULT_RETRIES) > _as_int(self.blob.get("attempts"), 0)
+
+    @property
     def live(self) -> bool:
         """Whether this job may still move a file: queued, running and heartbeating, or stuck but about to be retried."""
         if self.status in ("new", "queued"):
@@ -139,7 +193,15 @@ class BatchJob:
             return True
         # SAQ's sweep retries a stuck job while ``retries > attempts`` (``Job.retryable``); the replay then skips the
         # claim check for every proposal whose move began, so releasing those rows now could move a file twice.
-        return _as_int(self.blob.get("retries"), _SAQ_DEFAULT_RETRIES) > _as_int(self.blob.get("attempts"), 0)
+        return self.retryable
+
+    @property
+    def awaits_its_worker(self) -> bool:
+        """Live only because a worker of its own queue will run it again: queued, or stuck but retryable.
+
+        A job that is active and touching its heartbeat is not here: it is being run right now.
+        """
+        return self.live and (self.status in ("new", "queued") or self.stuck)
 
     @property
     def has_run(self) -> bool:
@@ -175,8 +237,91 @@ async def find_batch_jobs(session: AsyncSession, batch_id: uuid.UUID) -> list[Ba
             blob = json.loads(row.blob)
         except ValueError:
             blob = {}
-        jobs.append(BatchJob(key=row.key, queue=row.queue, status=row.status, blob=blob if isinstance(blob, dict) else {}, now_ms=int(row.now_ms)))
+        jobs.append(
+            BatchJob(
+                key=row.key, queue=row.queue, status=row.status, blob=blob if isinstance(blob, dict) else {}, now_ms=int(row.now_ms), raw=row.blob
+            )
+        )
     return jobs
+
+
+# ``classify`` verdicts under which an agent is gone at once: revoked (its certificate no longer authenticates, so it
+# can neither claim nor report) or never seen at all. A ``dead`` agent is gone only after ORPHAN_AGENT_SILENCE_SECONDS.
+_GONE_AGENT_STATUSES: frozenset[AgentStatus] = frozenset({"revoked", "never"})
+
+ORPHAN_AGENT_SILENCE_SECONDS = EXECUTE_JOB_HEARTBEAT_SEC
+"""How long a ``dead`` agent must have been silent before its jobs are orphans: the silence a running job is given."""
+
+
+def _agent_is_gone(agent: Agent | None, db_now: datetime) -> bool:
+    if agent is None:
+        return True
+    verdict = classify(agent, db_now)
+    if verdict in _GONE_AGENT_STATUSES:
+        return True
+    return verdict == "dead" and agent.last_seen_at is not None and (db_now - agent.last_seen_at).total_seconds() >= ORPHAN_AGENT_SILENCE_SECONDS
+
+
+async def find_gone_agents(session: AsyncSession, agent_ids: set[str]) -> set[str]:
+    """The ids in ``agent_ids`` whose agent is gone: no agent row, revoked, never seen, or silent for 1800 s.
+
+    Judged against the DATABASE clock, the one ``last_seen_at`` is stamped with (``routers/agent_heartbeat``).
+    Raises :class:`BatchJobsUnreadableError` when the agents cannot be read: unknown is not gone.
+    """
+    if not agent_ids:
+        return set()
+    try:
+        async with session.begin_nested():
+            db_now = (await session.execute(select(func.now()))).scalar_one()
+            agents = {
+                agent.id: agent
+                for agent in (await session.execute(select(Agent).where(Agent.id.in_(agent_ids)).execution_options(populate_existing=True))).scalars()
+            }
+    except Exception as exc:  # any failure here means "unknown"; callers fail closed on it
+        raise BatchJobsUnreadableError(f"could not read the agents {sorted(agent_ids)}: {exc}") from exc
+    return {agent_id for agent_id in agent_ids if _agent_is_gone(agents.get(agent_id), db_now)}
+
+
+# The orphan's DELETE is a compare-and-swap on status AND the whole stored blob: any write a worker made since the
+# read (a heartbeat touch, a dequeue, a sweep's abort or retry) changes one of them, and that job is then left alone.
+_RETIRE_ORPHANED_JOB_SQL = text(
+    """
+    DELETE FROM saq_jobs
+    WHERE key = :key
+      AND status = :status
+      AND job = convert_to(:raw, 'UTF8')
+    RETURNING key
+    """
+)
+
+
+class _OrphanChangedError(Exception):
+    """An orphan's row changed (or vanished) since it was read; the batch is left for the next tick."""
+
+
+async def retire_orphaned_jobs(session: AsyncSession, jobs: list[BatchJob]) -> bool:
+    """DELETE every one of ``jobs``' ``saq_jobs`` rows, or none of them. Does NOT commit. Returns whether all went.
+
+    Runs in a SAVEPOINT: if any row has changed since it was read, or the delete fails, nothing is deleted and the
+    caller leaves the batch alone. The caller commits the deletes together with the rows it releases.
+    """
+    try:
+        async with session.begin_nested():
+            for job in jobs:
+                if job.raw is None:
+                    raise _OrphanChangedError(job.key)
+                deleted = (
+                    await session.execute(_RETIRE_ORPHANED_JOB_SQL, {"key": job.key, "status": job.status, "raw": job.raw})
+                ).scalar_one_or_none()
+                if deleted is None:
+                    raise _OrphanChangedError(job.key)
+    except _OrphanChangedError as exc:
+        logger.warning("exec reconcile: an orphaned execute job changed since it was read; batch left alone", job_key=str(exc))
+        return False
+    except Exception:  # unknown is not retired
+        logger.warning("exec reconcile: could not retire orphaned execute jobs; batch left alone", exc_info=True)
+        return False
+    return True
 
 
 def _queue_for_job(task_router: AgentTaskRouter, job: BatchJob) -> Queue | None:
@@ -380,10 +525,16 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
             continue
         try:
             jobs = await find_batch_jobs(session, batch_id)
+            # Only a job that waits for its own worker can be an orphan; a heartbeating one is being run right now.
+            gone = await find_gone_agents(session, {job.agent_id for job in jobs if job.awaits_its_worker and job.agent_id is not None})
         except BatchJobsUnreadableError:
-            logger.warning("exec reconcile: could not read the batch's jobs; left alone", batch_id=str(batch_id), exc_info=True)
+            logger.warning("exec reconcile: could not read the batch's jobs or their agents; left alone", batch_id=str(batch_id), exc_info=True)
             continue
-        if any(job.live for job in jobs):
+        orphans = [job for job in jobs if job.awaits_its_worker and job.agent_id in gone]
+        orphan_keys = {job.key for job in orphans}
+        if any(job.live for job in jobs if job.key not in orphan_keys):
+            continue
+        if orphans and not await retire_orphaned_jobs(session, orphans):
             continue
         started = await count_started_proposals(session, batch_id)
         result = await session.execute(
@@ -403,6 +554,8 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
             batch_id=str(batch_id),
             released=released,
             stale_jobs=len(jobs),
+            orphaned_jobs_retired=len(orphans),
+            gone_agents=sorted(gone),
         )
         if started:
             # These files' moves had begun when the batch died. The next Execute retries each one; the engine replays
