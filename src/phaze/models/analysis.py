@@ -116,10 +116,12 @@ class AnalysisWindow(TimestampMixin, Base):
     __tablename__ = "analysis_window"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # No single-column index on file_id: ix_analysis_window_file_tier_idx below leads with it, and the
+    # planner uses that index for every file_id lookup, ordered read and delete (EXPLAIN evidence on
+    # bead phaze-soj2l). The ORM used to declare ix_analysis_window_file_id, which no migration ever made.
     file_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("files.id", ondelete="CASCADE"),
-        index=True,
         nullable=False,
     )
     tier: Mapped[str] = mapped_column(String, nullable=False)
@@ -144,6 +146,15 @@ class AnalysisWindow(TimestampMixin, Base):
     # and ordered by `services.set_projection.MOOD_ORDER`. A flat {name: float} object, ~200 bytes
     # against `features`' ~5 KB -- which is the entire reason this column exists.
     mood_scores: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+    # All five created by migration 039 and, until phaze-soj2l, declared by no model.
+    __table_args__ = (
+        Index("ix_analysis_window_file_tier_idx", "file_id", "tier", "window_index"),
+        Index("ix_analysis_window_bpm_fine", "bpm", postgresql_where=text("tier = 'fine'")),
+        Index("ix_analysis_window_dance_coarse", "danceability", postgresql_where=text("tier = 'coarse'")),
+        Index("ix_analysis_window_mood", "mood"),
+        Index("ix_analysis_window_style", "style"),
+    )
 
     @property
     def is_silent(self) -> bool:

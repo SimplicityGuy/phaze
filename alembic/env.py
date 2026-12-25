@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from alembic import context
 from phaze.config import get_settings
 from phaze.models import *  # noqa: F403
+from phaze.models.autogenerate_filter import include_object
 from phaze.models.base import Base
 
 
@@ -69,22 +70,12 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        compare_type=True,
+        include_object=include_object,
     )
 
     with context.begin_transaction():
         context.run_migrations()
-
-
-def _include_object(_obj: object, name: str | None, type_: str, _reflected: bool, _compare_to: object) -> bool:
-    """Exclude migration-managed non-ORM tables from autogenerate so ``alembic check`` stays empty.
-
-    ``files_state_archive`` is the forensic state snapshot created by migration 039 (Phase 90, D-10):
-    it must PERSIST after the ``files.state`` drop so ``039.downgrade()`` can restore the column
-    verbatim, yet it has no ORM model (by design). Without this exclusion autogenerate would forever
-    want to ``DROP TABLE files_state_archive`` and ``alembic check`` would never be empty. Alembic calls
-    this with a fixed 5-arg signature -- only ``name``/``type_`` are consulted.
-    """
-    return not (type_ == "table" and name == "files_state_archive")
 
 
 def do_run_migrations(connection: Connection) -> None:
@@ -93,7 +84,9 @@ def do_run_migrations(connection: Connection) -> None:
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
-        include_object=_include_object,
+        # The database-only objects alembic check must not compare, named one by one in
+        # phaze.models.autogenerate_filter (phaze-soj2l). The offline call above passes the same hook.
+        include_object=include_object,
     )
 
     with context.begin_transaction():
