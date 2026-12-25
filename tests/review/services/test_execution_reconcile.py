@@ -16,6 +16,7 @@ import uuid
 import pytest
 from sqlalchemy import func, text, update
 
+from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services import execution_cancel
 from phaze.services.execution_cancel import BatchJob, reconcile_stranded_batches
@@ -36,8 +37,9 @@ _HOUR_MS = 3_600_000
 
 
 async def _stranded(session: AsyncSession, *, started: bool = False) -> tuple[uuid.UUID, list[uuid.UUID]]:
-    """Two rows claimed by one batch (the second one's move begun when ``started``), with no hash yet."""
+    """Two rows claimed by one batch (the second one's move begun when ``started``), with no hash yet. Its agent is alive."""
     await _agent(session)
+    await session.execute(update(Agent).where(Agent.id == "agent-a").values(last_seen_at=func.now()))
     proposals = [await _proposal(session), await _proposal(session)]
     batch_id = uuid.uuid4()
     await claim_approved_proposals(session, batch_id)
@@ -48,14 +50,20 @@ async def _stranded(session: AsyncSession, *, started: bool = False) -> tuple[uu
     return batch_id, [p.id for p in proposals]
 
 
-async def _job(session: AsyncSession, batch_id: uuid.UUID, status: str, **blob: Any) -> None:
+async def _job(session: AsyncSession, batch_id: uuid.UUID, status: str, *, agent_id: str = "agent-a", **blob: Any) -> str:
+    key = f"saq:job:{uuid.uuid4()}"
     await seed_job(
         session,
-        "phaze-agent-agent-a-io",
-        key=f"saq:job:{uuid.uuid4()}",
+        f"phaze-agent-{agent_id}-io",
+        key=key,
         status=status,
-        blob={"function": "execute_approved_batch", "kwargs": {"batch_id": str(batch_id), "agent_id": "agent-a"}, **blob},
+        blob={"function": "execute_approved_batch", "kwargs": {"batch_id": str(batch_id), "agent_id": agent_id}, **blob},
     )
+    return key
+
+
+async def _job_keys(session: AsyncSession) -> set[str]:
+    return set((await session.execute(text("SELECT key FROM saq_jobs"))).scalars())
 
 
 async def _statuses(session: AsyncSession, ids: list[uuid.UUID]) -> list[str]:
@@ -234,3 +242,199 @@ def test_a_blob_without_kwargs_or_with_odd_values_reads_safely() -> None:
     assert job.stuck
     assert not job.live
     assert BatchJob(key="k", queue="q", status="complete", blob={}, now_ms=0).stuck is False
+
+
+# phaze-9sftf.6 (PR #860 review): a job that only a worker of its own queue would ever run again -- queued, or stuck
+# but retryable -- is an orphan once its owning agent is gone. Gone starts from the fleet's one liveness rule
+# (``agent_liveness.classify``): revoked, never seen or no row at once; ``dead`` only after ORPHAN_AGENT_SILENCE_SECONDS.
+
+_STUCK_RETRYABLE = {"touched": -2 * _HOUR_MS, "heartbeat": 1800, "timeout": 0, "attempts": 1, "retries": 4}
+_WAITING_FOR_A_WORKER = [
+    pytest.param("active", _STUCK_RETRYABLE, id="active-stuck-retryable"),
+    pytest.param("aborting", _STUCK_RETRYABLE, id="aborting-stuck-retryable"),
+    pytest.param("queued", {"attempts": 1, "retries": 4}, id="queued-retry"),
+    pytest.param("queued", {}, id="queued-never-run"),
+]
+
+
+async def _set_agent(session: AsyncSession, state: str) -> None:
+    """Put ``agent-a`` in one of ``classify``'s states, on the database clock it is judged by."""
+    values: dict[str, Any] = {
+        "alive": {"last_seen_at": func.now()},
+        "stale": {"last_seen_at": func.now() - text("interval '200 seconds'")},
+        # classify says "dead" from 300 s; an orphan needs ORPHAN_AGENT_SILENCE_SECONDS (1800 s) of it.
+        "dead-short": {"last_seen_at": func.now() - text("interval '301 seconds'")},
+        "dead-at-bound-minus-1": {"last_seen_at": func.now() - text("interval '1799 seconds'")},
+        "dead-at-bound": {"last_seen_at": func.now() - text("interval '1800 seconds'")},
+        "dead": {"last_seen_at": func.now() - text("interval '7200 seconds'")},
+        "revoked": {"last_seen_at": func.now(), "revoked_at": func.now()},
+        "never": {"last_seen_at": None},
+    }[state]
+    await session.execute(update(Agent).where(Agent.id == "agent-a").values(**values))
+
+
+async def _seed_waiting_job(session: AsyncSession, batch_id: uuid.UUID, status: str, blob: dict[str, int], *, agent_id: str = "agent-a") -> str:
+    now = await now_ms(session)
+    stamped = {k: (now + v if k in ("started", "touched") else v) for k, v in blob.items()}
+    stamped.setdefault("started", now)
+    return await _job(session, batch_id, status, agent_id=agent_id, **stamped)
+
+
+@pytest.mark.parametrize("agent_state", ["dead", "dead-at-bound", "revoked", "never"])
+@pytest.mark.parametrize(("status", "blob"), _WAITING_FOR_A_WORKER)
+async def test_a_job_only_its_gone_agent_would_run_is_retired_and_the_batch_released(
+    session: AsyncSession, redis_client: redis_async.Redis, agent_state: str, status: str, blob: dict[str, int]
+) -> None:
+    """Acceptance 1. Started rows go back too: operator decision 2026-12-23 on bead phaze-o63kv ("retrying is ok")."""
+    batch_id, ids = await _stranded(session, started=True)
+    key = await _seed_waiting_job(session, batch_id, status, blob)
+    await _set_agent(session, agent_state)
+
+    totals = await reconcile_stranded_batches(session, redis_client, grace_seconds=0)
+
+    assert totals == {"batches": 1, "released": 2, "started": 1}
+    assert await _statuses(session, ids) == ["approved", "approved"]
+    assert key not in await _job_keys(session), "the orphan is deleted, so a returning agent's sweep can never replay it"
+
+
+async def test_a_job_whose_agent_row_is_gone_is_an_orphan_too(session: AsyncSession, redis_client: redis_async.Redis) -> None:
+    batch_id, ids = await _stranded(session, started=True)
+    other_agent_key = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
+    # A second job naming an agent that has no row at all (decommissioned and deleted).
+    now = await now_ms(session)
+    missing_key = await _job(session, batch_id, "queued", agent_id="agent-gone", started=now)
+    await _set_agent(session, "dead")
+
+    assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 2
+    assert await _statuses(session, ids) == ["approved", "approved"]
+    assert {other_agent_key, missing_key}.isdisjoint(await _job_keys(session))
+
+
+@pytest.mark.parametrize("agent_state", ["alive", "stale", "dead-short", "dead-at-bound-minus-1"])
+@pytest.mark.parametrize(("status", "blob"), _WAITING_FOR_A_WORKER)
+async def test_a_live_agents_waiting_job_is_left_to_saq(
+    session: AsyncSession, redis_client: redis_async.Redis, agent_state: str, status: str, blob: dict[str, int]
+) -> None:
+    """Acceptance 2: an agent that is alive, stale (90-300 s) or silent under 1800 s keeps SAQ's own retry; nothing is raced.
+
+    The 1799 s case is the slow restart or redeploy: its queued jobs survive it, and the operator need not press Execute again.
+    """
+    batch_id, ids = await _stranded(session, started=True)
+    key = await _seed_waiting_job(session, batch_id, status, blob)
+    await _set_agent(session, agent_state)
+    before = (await session.execute(text("SELECT status, job FROM saq_jobs WHERE key = :key"), {"key": key})).one()
+
+    assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 0, "released": 0, "started": 0}
+    assert await _statuses(session, ids) == ["executing", "executing"]
+    assert (await session.execute(text("SELECT status, job FROM saq_jobs WHERE key = :key"), {"key": key})).one() == before
+
+
+@pytest.mark.parametrize("agent_state", ["dead", "dead-at-bound", "revoked", "never", "missing"])
+async def test_a_job_that_is_touching_its_heartbeat_is_never_retired_whatever_its_agent_says(
+    session: AsyncSession, redis_client: redis_async.Redis, agent_state: str
+) -> None:
+    """Acceptance 3: a heartbeat touch is a broker write by a worker running the job now, so the job is live."""
+    batch_id, ids = await _stranded(session, started=True)
+    # "missing": the job names an agent that has no row at all (decommissioned and deleted).
+    agent_id = "agent-gone" if agent_state == "missing" else "agent-a"
+    heartbeating = {"touched": -60_000, "heartbeat": 1800, "timeout": 0, "attempts": 1, "retries": 4}
+    key = await _seed_waiting_job(session, batch_id, "active", heartbeating, agent_id=agent_id)
+    if agent_state != "missing":
+        await _set_agent(session, agent_state)
+
+    assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 0
+    assert await _statuses(session, ids) == ["executing", "executing"]
+    assert key in await _job_keys(session)
+
+
+async def test_one_live_job_keeps_the_batch_and_its_orphan_sibling(session: AsyncSession, redis_client: redis_async.Redis) -> None:
+    """Nothing is retired for a batch that is not over: the orphan's delete would only be undone work."""
+    batch_id, ids = await _stranded(session, started=True)
+    orphan = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
+    await _job(session, batch_id, "queued", agent_id="agent-b")  # a live agent's job of the same batch
+    await _agent(session, "agent-b")
+    await session.execute(update(Agent).where(Agent.id == "agent-b").values(last_seen_at=func.now()))
+    await _set_agent(session, "dead")
+
+    assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 0
+    assert await _statuses(session, ids) == ["executing", "executing"]
+    assert orphan in await _job_keys(session)
+
+
+async def test_an_orphan_a_worker_wrote_to_since_the_read_is_left_alone_and_so_are_its_siblings(
+    session: AsyncSession, redis_client: redis_async.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delete is a compare-and-swap on the stored blob: a returning worker's touch, dequeue or retry wins.
+
+    Both orphans or neither: the first one's delete is rolled back with the savepoint when the second has changed.
+    """
+    batch_id, ids = await _stranded(session, started=True)
+    first = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
+    second = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
+    await _set_agent(session, "dead")
+    real_find = execution_cancel.find_batch_jobs
+
+    async def _read_then_a_worker_touches_the_second(s: AsyncSession, b: uuid.UUID) -> list[BatchJob]:
+        jobs = await real_find(s, b)
+        await s.execute(text("UPDATE saq_jobs SET job = convert_to(convert_from(job, 'UTF8') || ' ', 'UTF8') WHERE key = :key"), {"key": second})
+        return jobs
+
+    monkeypatch.setattr(execution_cancel, "find_batch_jobs", _read_then_a_worker_touches_the_second)
+
+    assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 0, "released": 0, "started": 0}
+    assert await _statuses(session, ids) == ["executing", "executing"]
+    assert {first, second} <= await _job_keys(session)
+
+
+async def test_unreadable_agents_leave_the_batch_alone(
+    session: AsyncSession, redis_client: redis_async.Redis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown is not gone."""
+    batch_id, ids = await _stranded(session, started=True)
+    key = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
+    await _set_agent(session, "dead")
+    broken = AsyncMock()
+    broken.begin_nested.side_effect = ConnectionError("database gone")
+    with pytest.raises(execution_cancel.BatchJobsUnreadableError):
+        await execution_cancel.find_gone_agents(broken, {"agent-a"})
+
+    async def _unreadable(_s: AsyncSession, _ids: set[str]) -> set[str]:
+        raise execution_cancel.BatchJobsUnreadableError("agents unreadable")
+
+    monkeypatch.setattr(execution_cancel, "find_gone_agents", _unreadable)
+
+    assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 0
+    assert await _statuses(session, ids) == ["executing", "executing"]
+    assert key in await _job_keys(session)
+
+
+async def test_find_gone_agents_reads_nothing_for_no_ids() -> None:
+    assert await execution_cancel.find_gone_agents(AsyncMock(), set()) == set()
+
+
+async def test_retire_refuses_a_job_read_without_its_raw_blob_and_survives_a_broken_table(session: AsyncSession) -> None:
+    from tests._saq_jobs_seed import drop_saq_jobs
+
+    await create_saq_jobs(session)
+    assert await execution_cancel.retire_orphaned_jobs(session, [BatchJob(key="k", queue="q", status="active", blob={}, now_ms=0)]) is False
+    await drop_saq_jobs(session)
+    assert await execution_cancel.retire_orphaned_jobs(session, [BatchJob(key="k", queue="q", status="active", blob={}, now_ms=0, raw="{}")]) is False
+    assert (await session.execute(text("SELECT 1"))).scalar_one() == 1, "the savepoint keeps the caller's transaction usable"
+
+
+def test_awaits_its_worker_is_queued_or_stuck_and_retryable() -> None:
+    def job(status: str, **blob: int) -> BatchJob:
+        return BatchJob(key="k", queue="q", status=status, blob=blob, now_ms=10_000_000)
+
+    assert job("queued").awaits_its_worker
+    assert job("new").awaits_its_worker
+    assert job("active", timeout=0, heartbeat=1800, touched=0, attempts=1, retries=4).awaits_its_worker
+    assert not job("active", timeout=0, heartbeat=1800, touched=10_000_000, attempts=1, retries=4).awaits_its_worker, "heartbeating: being run"
+    assert not job("active", timeout=0, heartbeat=1800, touched=0, attempts=4, retries=4).awaits_its_worker, "stuck and spent: not live at all"
+
+
+def test_the_orphan_bound_is_the_execute_jobs_own_silence_and_longer_than_the_reconcile_grace() -> None:
+    from phaze.constants import AGENT_LIVENESS_STALE_SECONDS, EXECUTE_JOB_HEARTBEAT_SEC
+
+    assert execution_cancel.ORPHAN_AGENT_SILENCE_SECONDS == EXECUTE_JOB_HEARTBEAT_SEC == 1800
+    assert execution_cancel.ORPHAN_AGENT_SILENCE_SECONDS > execution_cancel.RECONCILE_GRACE_SECONDS > AGENT_LIVENESS_STALE_SECONDS

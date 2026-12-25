@@ -6,8 +6,10 @@ CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary): needs ``ctx["async_
 
 The rule itself lives in :func:`phaze.services.execution_cancel.reconcile_stranded_batches`: a batch is
 over when its ``exec:`` hash is gone (or terminal) AND none of its ``execute_approved_batch`` jobs is
-live by SAQ's own liveness (queued; or active and heartbeating; or stuck but still retryable). It
-enqueues nothing: released rows wait, APPROVED, for the operator's next Execute.
+live by SAQ's own liveness (queued; or active and heartbeating; or stuck but still retryable). A queued
+or stuck-but-retryable job whose owning agent is gone (silent 1800 s, revoked, never seen, or no row) is not
+live: only a worker of its own queue would ever run it again, so it is deleted as the rows are released
+(phaze-9sftf.6). It enqueues nothing: released rows wait, APPROVED, for the operator's next Execute.
 
 A cron hiccup must never abort the tick, so the whole pass is wrapped (the reapers' rule, ``_saq_reap``).
 """
