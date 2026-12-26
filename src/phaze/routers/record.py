@@ -16,6 +16,7 @@ proposals.py:283 T-31-06-02). A missing / de-duplicated file resolves to a frien
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast as type_cast
 import uuid
@@ -95,6 +96,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.globals["static_url"] = static_asset_url
 register_set_glyph_globals(templates.env)
 register_page_name_globals(templates.env)
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["record"])
 
 
@@ -201,6 +203,51 @@ async def _load_pending_rows(session: AsyncSession, file_id: uuid.UUID) -> tuple
     return pending_rows, identity
 
 
+_PROPOSAL_STATE_WORDS: dict[str, str] = {
+    ProposalStatus.PENDING.value: "Needs review",
+    ProposalStatus.APPROVED.value: "Approved",
+    ProposalStatus.EXECUTING.value: "Moving",
+    ProposalStatus.EXECUTED.value: "Moved",
+    ProposalStatus.FAILED.value: "Failed",
+    ProposalStatus.REJECTED.value: "Rejected",
+}
+_RECORD_PROPOSAL_LIMIT = 5
+
+
+async def _load_file_proposals(session: AsyncSession, file_id: uuid.UUID) -> tuple[str, list[dict[str, str | None]], bool]:
+    """This file's proposed name and folder, from the columns Changes Review reads.
+
+    No existing reader takes a file id. A file has at most one PENDING proposal (``uq_proposals_file_id_pending``)
+    but any number of settled ones, so the read is ordered (pending first, then newest) and capped.
+    Returns ``("unknown", [], False)`` when the read fails, so a failure never reads as "no proposal".
+    The third item is True when older proposals were left out by the cap (one extra row is read to know).
+    """
+    try:
+        async with session.begin_nested():
+            stmt = (
+                select(RenameProposal)
+                .where(RenameProposal.file_id == file_id)
+                .order_by((RenameProposal.status == ProposalStatus.PENDING.value).desc(), RenameProposal.updated_at.desc(), RenameProposal.id)
+                .limit(_RECORD_PROPOSAL_LIMIT + 1)
+            )
+            fetched = (await session.execute(stmt)).scalars().all()
+            more = len(fetched) > _RECORD_PROPOSAL_LIMIT
+            proposals = fetched[:_RECORD_PROPOSAL_LIMIT]
+            rows: list[dict[str, str | None]] = [
+                {
+                    "status": p.status,
+                    "state_word": _PROPOSAL_STATE_WORDS.get(p.status, p.status),
+                    "proposed_filename": p.proposed_filename,
+                    "proposed_path": p.proposed_path or None,
+                }
+                for p in proposals
+            ]
+    except Exception:
+        logger.warning("record_proposals_unreadable", exc_info=True)
+        return "unknown", [], False
+    return "ok", rows, more
+
+
 async def build_file_record_context(
     file_id: uuid.UUID,
     session: AsyncSession,
@@ -249,6 +296,7 @@ async def build_file_record_context(
     analysis = (await session.execute(select(AnalysisResult).where(AnalysisResult.file_id == file_id))).scalar_one_or_none()
 
     pending_rows, identity = await _load_pending_rows(session, file_id)
+    proposals_state, file_proposals, proposals_more = await _load_file_proposals(session, file_id)
     history = await _load_history(session, file_id)
 
     # CONSOLE-01: the six derived per-stage buckets — the SAME stage_status_case derivation the
@@ -368,6 +416,9 @@ async def build_file_record_context(
         "metadata_card": metadata_card,
         "harmonic_journey": harmonic_journey,
         "pending_rows": pending_rows,
+        "proposals_state": proposals_state,
+        "file_proposals": file_proposals,
+        "proposals_more": proposals_more,
         "identity": identity,
         "history": history,
         "tracklist_review": tracklist_review,

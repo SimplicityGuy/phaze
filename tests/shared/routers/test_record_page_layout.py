@@ -269,7 +269,7 @@ async def test_both_presentations_keep_every_control_the_relayout_moved(  # type
         assert f"/skip/{stage}" not in body, f"{stage} must carry no skip affordance (D-10)"
 
     # The Changes Review link, still carrying the canonical queue's status filter.
-    review_link = soup.select_one('a[href="/s/rename?status=needs_review"]')
+    review_link = soup.select_one('a[href^="/s/rename?status=needs_review"]')
     assert review_link is not None
     assert soup.select_one("[data-review-banner]") is not None
 
