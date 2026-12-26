@@ -35,10 +35,12 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Form, HTTPException, Path as PathParam, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
 import structlog
 
 from phaze.database import get_session
 from phaze.enums.junk_review import JunkReviewStatus
+from phaze.models.companion_junk_review import CompanionJunkReview
 from phaze.services import junk_quarantine
 from phaze.services.companion_junk_review import decide_content_group
 from phaze.services.junk_review_page import (
@@ -53,10 +55,13 @@ from phaze.services.junk_review_page import (
     read_group_excerpt,
     validate_group_tokens,
 )
+from phaze.utils.humanize import count_noun
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
 if TYPE_CHECKING:
+    import uuid
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -81,10 +86,6 @@ _TARGETS: dict[str, JunkReviewStatus] = {
 }
 
 
-def _copies(count: int) -> str:
-    return f"{count:,} cop{'y' if count == 1 else 'ies'}"
-
-
 def _decode(token: str, sha256_hash: str | None = None) -> tuple[str, str]:
     if len(token) > _MAX_TOKEN_CHARS:
         raise HTTPException(status_code=422, detail="invalid junk review token")
@@ -101,27 +102,53 @@ class _Outcome:
     moved: int = 0
     requested: int = 0
     queued: int = 0
+    """Rows the enqueue reported as sent to their agent."""
+    not_sent: int = 0
+    """Requested rows still ``approved`` after the run: provably never sent, so they can be run again or undone."""
+    uncertain: int = 0
+    """Requested rows left ``executing`` that were not counted as queued: the send may already have happened."""
     errors: list[str] = field(default_factory=list)
+    """Errors that escaped the enqueue. Then ``queued`` is unknown and ``uncertain`` counts every row left executing."""
 
 
 async def _run_quarantine(request: Request, session: AsyncSession, sha256_hash: str, outcome: _Outcome) -> None:
-    """The run step: dispatch the group's APPROVED rows to their agents.
+    """The run step: dispatch the group's APPROVED rows to their agents, then read back what each row is now.
 
-    ``enqueue_quarantine`` commits its own moves (approved -> executing, before dispatch) and marks a
-    row it provably could not dispatch as failed, so it raising is the unexpected case: then nothing
-    moved and the rows stay approved.
+    ``enqueue_quarantine`` returns how many it sent. A row it provably did not send goes back to
+    ``approved``; a row whose send is ambiguous stays ``executing``; an exception that escapes it
+    releases the rows it had not reached. So the rows still ``approved`` afterwards are the ones that
+    can be run again or undone, and the rows left ``executing`` beyond the sent count may already have
+    been sent. Those two counts are read from the database, not inferred from the return value.
     """
     review_ids = await approved_review_ids(session, sha256_hash)
     if not review_ids:
         return
     outcome.requested += len(review_ids)
+    queued = 0
+    failed = False  # local to this group: another group's failure in the same bulk run must not make this group's count uncertain
     try:
-        outcome.queued += await junk_quarantine.enqueue_quarantine(session, review_ids, task_router=request.app.state.task_router)
+        queued = await junk_quarantine.enqueue_quarantine(session, review_ids, task_router=request.app.state.task_router)
         await session.commit()
     except Exception as exc:
+        failed = True
         await session.rollback()
         logger.warning("junk_review_quarantine_enqueue_failed", sha256_hash=sha256_hash, exc_info=True)
         outcome.errors.append(str(exc) or type(exc).__name__)
+    outcome.queued += queued
+    counts = await _statuses_of(session, review_ids)
+    outcome.not_sent += counts.get(JunkReviewStatus.APPROVED, 0)
+    left_executing = counts.get(JunkReviewStatus.EXECUTING, 0)
+    # After an escaped exception in THIS group the sent count is unknown, so every executing row here is uncertain.
+    outcome.uncertain += left_executing if failed else max(left_executing - queued, 0)
+
+
+async def _statuses_of(session: AsyncSession, review_ids: list[uuid.UUID]) -> dict[str, int]:
+    """How many of ``review_ids`` stand in each status right now."""
+    rows = (await session.execute(select(CompanionJunkReview.status).where(CompanionJunkReview.id.in_(review_ids)))).scalars()
+    counts: dict[str, int] = {}
+    for status in rows:
+        counts[status] = counts.get(status, 0) + 1
+    return counts
 
 
 async def _apply(request: Request, session: AsyncSession, action: Action, hashes: list[str]) -> _Outcome:
@@ -138,36 +165,60 @@ async def _apply(request: Request, session: AsyncSession, action: Action, hashes
 
 
 def _run_message(outcome: _Outcome) -> str:
+    """What the run step did, in files (phaze-ubkuf). Each sentence states one kind of row, and only that kind.
+
+    * sent: queued, and the agent moves it; this can no longer be undone.
+    * not sent: still approved, so it can be run again or undone.
+    * uncertain: left executing, and the send may already have happened. It stays marked as sent to
+      quarantine and cannot be undone; recovery of the scheduling ledger replays the job if it never
+      landed, and the agent re-checks the file then.
+    """
     if outcome.requested == 0:
         return "Nothing was quarantined: no copy is approved. Approve the group first, then run the quarantine."
-    message = f"Quarantine queued for {_copies(outcome.queued)} of {_copies(outcome.requested)} approved."
+    sentences: list[str] = []
+    if outcome.queued:
+        sentences.append(f"Quarantine queued for {count_noun(outcome.queued, 'file')}.")
+    elif not outcome.uncertain:
+        sentences.append("Nothing was queued.")
+    if outcome.queued and (outcome.not_sent or outcome.uncertain or outcome.errors):
+        sentences.append("Queued files can no longer be undone.")
     if outcome.errors:
-        return message + f" It could not be queued ({'; '.join(outcome.errors)}): those copies stay approved and can be run again or undone."
-    if outcome.queued < outcome.requested:
-        # enqueue_quarantine returns a row it provably never sent to ``approved`` (so it can be run again)
-        # and leaves an ambiguous one ``executing``; either way it is not counted.
-        not_sent = _copies(outcome.requested - outcome.queued)
-        return message + f" {not_sent} could not be handed to an agent: unsent copies stay approved and can be run again; the card below shows each."
-    return message + " The agent moves each file into its scan root's quarantine folder; this can no longer be undone."
+        sentences.append(f"Part of the run failed ({'; '.join(outcome.errors)}).")
+    if outcome.not_sent:
+        one = outcome.not_sent == 1
+        sentences.append(
+            f"{count_noun(outcome.not_sent, 'file', verbs=('was', 'were'))} not sent and {'stays' if one else 'stay'} approved. "
+            f"{'It' if one else 'They'} can be run again or undone."
+        )
+    if outcome.uncertain:
+        one = outcome.uncertain == 1
+        sentences.append(
+            f"{count_noun(outcome.uncertain, 'file')} may already have been sent. "
+            f"{'It stays' if one else 'They stay'} marked as sent to quarantine and can't be undone; "
+            f"phaze checks {'it' if one else 'them'} again when recovery next runs."
+        )
+    if not (outcome.errors or outcome.not_sent or outcome.uncertain):
+        sentences.append("The agent moves each file into its scan root's quarantine folder; this can no longer be undone.")
+    return " ".join(sentences)
 
 
 def _message(action: Action, outcome: _Outcome, groups: list[JunkGroup]) -> str:
     if action == "quarantine":
         return _run_message(outcome)
-    across = f" across {len(groups):,} groups" if len(groups) > 1 else ""
+    across = f" across {count_noun(len(groups), 'group')}" if len(groups) > 1 else ""
     if action == "approve":
         if outcome.moved == 0:
             return "Nothing was pending, so nothing was approved."
-        return f"Approved {_copies(outcome.moved)}{across}. Nothing moves until you run the quarantine; until then this can be undone."
+        return f"Approved {count_noun(outcome.moved, 'copy', 'copies')}{across}. Nothing moves until you run the quarantine; until then this can be undone."
     if action == "reject":
         if outcome.moved == 0:
             return "Nothing could be rejected."
-        return f"Rejected {_copies(outcome.moved)}{across}: this content stays where it is, and identical copies are not proposed again."
+        return f"{count_noun(outcome.moved, 'copy', 'copies')} kept{across}: this content stays where it is, and identical copies are not proposed again."
     if outcome.moved == 0:
         if any(group.executing for group in groups):
-            return "Nothing to undo: this group was already handed to quarantine, which cannot be undone."
+            return "Nothing to undo: this group was already sent to quarantine, which cannot be undone."
         return "Nothing to undo in this group."
-    return f"Undone: {_copies(outcome.moved)} back to pending review."
+    return f"Undone: {count_noun(outcome.moved, 'copy', 'copies')} back to pending review."
 
 
 @router.get("/{sha256_hash}/excerpt", response_class=HTMLResponse)

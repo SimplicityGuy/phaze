@@ -10,6 +10,7 @@ is replaced, at its module attribute, so these tests can see exactly when and wi
 from __future__ import annotations
 
 import base64
+from datetime import UTC, datetime
 import html
 import json
 import re
@@ -20,14 +21,15 @@ from bs4 import BeautifulSoup
 import pytest
 from sqlalchemy import select
 
-from phaze.enums.junk_review import JunkReviewStatus
+from phaze.enums.junk_review import TERMINAL_STATUSES, JunkReviewStatus
 from phaze.models.agent import Agent
 from phaze.models.companion_content import CompanionContentFeatures
 from phaze.models.companion_junk_review import CompanionJunkReview
 from phaze.models.file import FileRecord
 from phaze.models.file_companion import FileCompanion
 from phaze.services import junk_quarantine
-from phaze.services.junk_review_page import EXCERPT_CHARS, EXCERPT_LINES, bound_excerpt, decode_group_token, encode_group_token
+from phaze.services.agent_task_router import AmbiguousEnqueueError
+from phaze.services.junk_review_page import EXCERPT_CHARS, EXCERPT_LINES, STATE_WORDS, bound_excerpt, decode_group_token, encode_group_token
 
 
 if TYPE_CHECKING:
@@ -67,7 +69,13 @@ async def test_card_scope_wording_matches_the_copy_count(client: AsyncClient, se
 
 
 class _Quarantine:
-    """Stands in for ``junk_quarantine.enqueue_quarantine``; records every call and the statuses it saw."""
+    """Stands in for ``junk_quarantine.enqueue_quarantine`` and does what the real one leaves behind.
+
+    The first ``dispatch`` rows (all, by default) become ``executing`` and count as sent; the rest stay
+    ``approved``, as a provably unsent row does after the real release. ``fail`` raises instead, which
+    leaves every row ``approved``. The run message tests that need the real function's own edge cases use
+    ``scripted_sends``, which runs the real function.
+    """
 
     def __init__(self, session: AsyncSession, *, fail: bool = False) -> None:
         self.session = session
@@ -76,7 +84,6 @@ class _Quarantine:
         self.statuses_seen: list[set[str]] = []
         self.task_routers: list[Any] = []
         self.dispatch: int | None = None
-        self.take = False
 
     async def __call__(self, session: AsyncSession, review_ids: Any, *, task_router: Any = None) -> int:
         ids = list(review_ids)
@@ -87,11 +94,11 @@ class _Quarantine:
         if self.fail:
             msg = "agent unreachable"
             raise RuntimeError(msg)
-        if self.take:  # what the real call does first: approved -> executing, committed
-            for row in (await session.execute(select(CompanionJunkReview).where(CompanionJunkReview.id.in_(ids)))).scalars():
-                row.status = JunkReviewStatus.EXECUTING.value
-            await session.commit()
-        return len(ids) if self.dispatch is None else self.dispatch
+        sent = ids if self.dispatch is None else ids[: self.dispatch]
+        for row in (await session.execute(select(CompanionJunkReview).where(CompanionJunkReview.id.in_(sent)))).scalars():
+            row.status = JunkReviewStatus.EXECUTING.value
+        await session.commit()
+        return len(sent)
 
 
 @pytest.fixture
@@ -245,6 +252,8 @@ async def test_the_page_is_paged_and_a_nonsense_page_is_clamped(client: AsyncCli
     first = await client.get("/s/junk")
     assert first.text.count("data-junk-group ") == 2
     assert 'href="/s/junk?page=2"' in first.text
+    assert "Page 1 · 2 groups per page" in first.text, "the page size is counted with its noun"
+    assert "of 2 groups on this page selected" in first.text
     second = await client.get("/s/junk?page=2")
     assert second.text.count("data-junk-group ") == 1
     assert f"junk-group-{HASH_DUP}" in second.text
@@ -290,7 +299,7 @@ async def test_an_approved_group_stays_on_the_page_until_it_is_run(client: Async
     await _approve(client, HASH_STAMP)
     page = await client.get("/s/junk")
     assert f'id="junk-group-{HASH_STAMP}"' in page.text
-    assert "1 approved, not run" in page.text
+    assert "1 approved" in page.text and "not run" not in page.text
     assert quarantine.calls == []
 
 
@@ -326,14 +335,13 @@ async def test_running_the_quarantine_dispatches_only_approved_copies(client: As
     assert set(quarantine.calls[0]) == approved_ids
     assert quarantine.statuses_seen == [{"approved"}], "only rows whose approval already stands are handed over"
     assert quarantine.task_routers == [client._transport.app.state.task_router]  # type: ignore[attr-defined]
-    assert "Quarantine queued for 3 copies of 3 copies approved." in response.text
+    assert "Quarantine queued for 3 files." in response.text
     assert "data-action-status" in response.text
     assert '<p role="alert" class="mb-3 text-sm text-danger">' not in response.text
     assert await _statuses(session, HASH_EMPTY) == ["pending"], "a run touches only its own group"
 
 
 async def test_approve_then_run_after_which_undo_is_refused(client: AsyncClient, session: AsyncSession, quarantine: _Quarantine) -> None:
-    quarantine.take = True
     await _review(session, "/music/set-a/info.nfo", HASH_STAMP)
     approved = await _approve(client, HASH_STAMP)
 
@@ -347,7 +355,7 @@ async def test_approve_then_run_after_which_undo_is_refused(client: AsyncClient,
     undo = await client.post(f"/junk-review/{HASH_STAMP}/undo", data={"review_token": await _fresh_token(session)})
     assert undo.status_code == 200
     assert await _statuses(session, HASH_STAMP) == ["executing"]
-    assert "Nothing to undo: this group was already handed to quarantine, which cannot be undone." in undo.text
+    assert "Nothing to undo: this group was already sent to quarantine, which cannot be undone." in undo.text
 
 
 async def _fresh_token(session: AsyncSession) -> str:
@@ -376,7 +384,10 @@ async def test_a_failed_quarantine_run_keeps_the_approval_and_says_so(client: As
     response = await client.post(f"/junk-review/{HASH_STAMP}/quarantine", data=_card_vals(approved.text))
     assert response.status_code == 200
     assert await _statuses(session, HASH_STAMP) == ["approved"]
-    assert "It could not be queued (agent unreachable): those copies stay approved and can be run again or undone." in response.text
+    assert (
+        "Nothing was queued. Part of the run failed (agent unreachable). 1 file was not sent and stays approved. It can be run again or undone."
+        in response.text
+    )
     assert f'hx-post="/junk-review/{HASH_STAMP}/undo"' in response.text
     assert "data-action-status" not in response.text
 
@@ -387,11 +398,14 @@ async def test_a_partial_dispatch_is_reported_not_rounded_up(client: AsyncClient
     await _review(session, "/music/set-b/info.nfo", HASH_STAMP)
     approved = await _approve(client, HASH_STAMP)
     response = await client.post(f"/junk-review/{HASH_STAMP}/quarantine", data=_card_vals(approved.text))
-    assert "Quarantine queued for 1 copy of 2 copies approved. 1 copy could not be handed to an agent: unsent copies stay approved" in response.text
+    assert (
+        "Quarantine queued for 1 file. Queued files can no longer be undone. 1 file was not sent and stays approved. It can be run again or undone."
+        in response.text
+    )
     assert response.status_code == 200
     assert "data-action-status" not in response.text, "a partial quarantine must retain local failure feedback, not expire as success"
-    assert '<p role="alert" class="mb-3 text-sm text-danger">Quarantine queued for 1 copy of 2 copies approved.' in response.text
-    assert await _statuses(session, HASH_STAMP) == ["approved", "approved"]
+    assert '<p role="alert" class="mb-3 text-sm text-danger">Quarantine queued for 1 file. Queued files can no longer be undone.' in response.text
+    assert sorted(await _statuses(session, HASH_STAMP)) == ["approved", "executing"], "which row is sent first follows claim order, not path"
 
 
 async def test_approve_withdraws_a_duplicate_that_no_longer_qualifies(client: AsyncClient, session: AsyncSession, quarantine: _Quarantine) -> None:
@@ -421,7 +435,7 @@ async def test_reject_covers_every_identical_copy_on_every_agent(client: AsyncCl
     assert response.status_code == 200
     assert await _statuses(session, HASH_STAMP) == ["rejected"] * 4
     assert quarantine.calls == []
-    assert "Rejected 4 copies" in response.text
+    assert "4 copies kept" in response.text
     assert f'hx-post="/junk-review/{HASH_STAMP}/undo"' in response.text
     assert await _statuses(session, HASH_EMPTY) == ["pending"]
 
@@ -452,7 +466,7 @@ async def test_undo_cannot_reach_a_group_already_handed_to_quarantine(client: As
     response = await client.post(f"/junk-review/{HASH_STAMP}/undo", data={"review_token": await _fresh_token(session)})
     assert response.status_code == 200
     assert await _statuses(session, HASH_STAMP) == ["executing"]
-    assert "already handed to quarantine" in response.text
+    assert "already sent to quarantine" in response.text
     assert f'hx-post="/junk-review/{HASH_STAMP}/undo"' not in response.text
 
 
@@ -548,7 +562,7 @@ async def test_bulk_run_quarantines_the_approved_copies_of_every_selected_group(
     assert response.status_code == 200
     assert len(quarantine.calls) == 2, "the selected group with nothing approved is not run"
     assert all(seen == {"approved"} for seen in quarantine.statuses_seen)
-    assert "Quarantine queued for 4 copies of 4 copies approved." in response.text
+    assert "Quarantine queued for 4 files." in response.text
     assert await _statuses(session, HASH_DUP) == ["pending"]
 
 
@@ -675,7 +689,7 @@ async def test_the_run_step_dispatches_through_the_real_enqueue_quarantine(clien
     assert await _statuses(session, HASH_STAMP) == ["executing", "executing"]
     tasks = [task for _queue, task, _kwargs in task_router.captures]
     assert tasks == ["quarantine_companion", "quarantine_companion"]
-    assert "Quarantine queued for 2 copies of 2 copies approved." in response.text
+    assert "Quarantine queued for 2 files." in response.text
     assert f'hx-post="/junk-review/{HASH_STAMP}/undo"' not in response.text
 
 
@@ -710,3 +724,271 @@ async def test_both_quarantine_buttons_ask_first_and_the_per_group_one_names_the
     assert card is not None
     assert card["data-quarantine-count"] == "2"
     assert sorted(json.loads(card["data-quarantine-files"])) == ["/incoming/stamp-one.nfo", "/incoming/stamp-two.nfo"]
+
+
+# phaze-ubkuf: one word per state (badge and copy line), count_noun plurals, "files" in run messages.
+
+_STATE_WORDS_EXPECTED = {"pending": "pending", "approved": "approved", "rejected": "kept", "executing": "sent to quarantine"}
+
+
+def _card(body: str, sha256_hash: str) -> Any:
+    card = BeautifulSoup(body, "html.parser").select_one(f"#junk-group-{sha256_hash}")
+    assert card is not None, f"no card for {sha256_hash}"
+    return card
+
+
+async def test_the_badge_and_each_copy_name_a_state_with_the_same_word(client: AsyncClient, session: AsyncSession) -> None:
+    await _review(session, "/music/set-a/info.nfo", HASH_STAMP)
+    approved = await _review(session, "/music/set-b/info.nfo", HASH_STAMP)
+    rejected = await _review(session, "/music/set-c/info.nfo", HASH_STAMP)
+    executing = await _review(session, "/music/set-d/info.nfo", HASH_STAMP)
+    decided_at = datetime.now(UTC)
+    for row, status in ((approved, "approved"), (rejected, "rejected"), (executing, "executing")):
+        row.status = status
+        row.decided_at = decided_at
+    await session.commit()
+
+    card = _card((await client.get("/s/junk")).text, HASH_STAMP)
+
+    assert dict(STATE_WORDS) == _STATE_WORDS_EXPECTED, "one shared mapping from state to word"
+    path_words: dict[str, str] = {}
+    for item in card.select('ul[aria-label="Copies of this content"] li'):
+        path, state = item.select("span")[0], item.select("span")[1]
+        path_words[path.get_text(strip=True)] = state.get_text(" ", strip=True).split("·")[1].strip()
+    assert path_words == {
+        "/music/set-a/info.nfo": "pending",
+        "/music/set-b/info.nfo": "approved",
+        "/music/set-c/info.nfo": "kept",
+        "/music/set-d/info.nfo": "sent to quarantine",
+    }
+    card_text = card.get_text(" ", strip=True)
+    for word in _STATE_WORDS_EXPECTED.values():
+        assert f"1 {word}" in card_text, f"the badge must say '1 {word}' like its copy line does"
+
+
+@pytest.mark.parametrize(
+    ("groups", "subcount", "selected"),
+    [
+        (0, "0 groups awaiting a decision or a run", None),
+        (1, "1 group awaiting a decision or a run", "of 1 group on this page selected"),
+        (2, "2 groups awaiting a decision or a run", "of 2 groups on this page selected"),
+    ],
+)
+async def test_group_counts_name_their_noun(client: AsyncClient, session: AsyncSession, groups: int, subcount: str, selected: str | None) -> None:
+    for sha in (HASH_STAMP, HASH_EMPTY)[:groups]:
+        await _review(session, f"/music/{sha[:4]}/info.nfo", sha)
+    await session.commit()
+
+    body = (await client.get("/s/junk")).text
+
+    assert subcount in body
+    if selected is not None:
+        assert selected in body
+    assert "1 groups" not in body
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_media_names_and_linked_copies_count_their_nouns(client: AsyncClient, session: AsyncSession, count: int) -> None:
+    member = await _review(session, "/dump/copy.cue", HASH_DUP, reason="duplicate", file_type="cue", size=900)
+    session.add(
+        CompanionContentFeatures(
+            file_id=member.file_id,
+            agent_id=_AGENT,
+            fingerprint=HASH_DUP,
+            encoding="utf-8",
+            byte_size=900,
+            media_references=[{"name": f"set-{i}.mp3", "source": "cue_file"} for i in range(count)],
+            reference_count=count,
+            is_tracklist=True,
+            extractor_version=1,
+        )
+    )
+    for index in range(count):
+        linked = await _file(session, f"/music/set-e{index}/tracks.cue", HASH_DUP, file_type="cue", size=900)
+        media = await _file(session, f"/music/set-e{index}/set.mp3", f"{index + 5:064x}", file_type="mp3", size=10_000)
+        session.add(FileCompanion(companion_id=linked.id, media_id=media.id))
+    await session.commit()
+
+    body = (await client.get("/s/junk")).text
+
+    media_noun = "media file" if count == 1 else "media files"
+    linked_noun = "linked copy" if count == 1 else "linked copies"
+    assert f"names {count} {media_noun}" in body
+    assert f"{count} {linked_noun} kept elsewhere" in body
+
+
+_SEND_FAILURES: dict[str, Exception] = {
+    "unsent": RuntimeError("agent unreachable"),
+    "ambiguous": AmbiguousEnqueueError("ack lost after the broker connection"),
+}
+
+
+@pytest.fixture
+def scripted_sends(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The REAL ``enqueue_quarantine`` runs; only the agent's send is scripted, one outcome per row in claim order.
+
+    ``"sent"`` returns normally; ``"unsent"`` raises before the broker (provably not sent); ``"ambiguous"``
+    raises after it (the job may exist).
+    """
+    script: list[str] = []
+    calls: list[str] = []
+
+    async def send(*, agent_id: str, task_name: str, payload: Any) -> None:
+        outcome = script[len(calls)]
+        calls.append(outcome)
+        if outcome != "sent":
+            raise _SEND_FAILURES[outcome]
+
+    monkeypatch.setattr(client._transport.app.state.task_router, "enqueue_for_agent", send)  # type: ignore[attr-defined]
+    return script
+
+
+@pytest.mark.parametrize(
+    ("script", "expected", "statuses"),
+    [
+        (["sent", "sent"], "Quarantine queued for 2 files. The agent moves each file into its scan root", ["executing", "executing"]),
+        (
+            ["sent", "unsent"],
+            "Quarantine queued for 1 file. Queued files can no longer be undone. 1 file was not sent and stays approved. "
+            "It can be run again or undone.",
+            ["executing", "approved"],
+        ),
+        (
+            ["ambiguous"],
+            "1 file may already have been sent. It stays marked as sent to quarantine and can't be undone; phaze checks it again when recovery next runs.",
+            ["executing"],
+        ),
+        (
+            ["sent", "unsent", "ambiguous"],
+            "Quarantine queued for 1 file. Queued files can no longer be undone. 1 file was not sent and stays approved. It can be run again or undone. "
+            "1 file may already have been sent. It stays marked as sent to quarantine and can't be undone; phaze checks it again when recovery next runs.",
+            ["executing", "approved", "executing"],
+        ),
+        (
+            ["unsent", "unsent"],
+            "Nothing was queued. 2 files were not sent and stay approved. They can be run again or undone.",
+            ["approved", "approved"],
+        ),
+        (
+            ["ambiguous", "ambiguous"],
+            "2 files may already have been sent. They stay marked as sent to quarantine and can't be undone; phaze checks them again when recovery next runs.",
+            ["executing", "executing"],
+        ),
+    ],
+)
+async def test_the_run_message_says_what_each_row_is_now(
+    client: AsyncClient, session: AsyncSession, scripted_sends: list[str], script: list[str], expected: str, statuses: list[str]
+) -> None:
+    for index in range(len(script)):
+        await _review(session, f"/music/set-{index}/info.nfo", HASH_STAMP)
+    grant = await _approve(client, HASH_STAMP)
+    scripted_sends.extend(script)
+
+    response = await client.post(f"/junk-review/{HASH_STAMP}/quarantine", data=_card_vals(grant.text))
+
+    assert response.status_code == 200
+    assert expected in html.unescape(response.text), html.unescape(response.text)
+    assert await _statuses(session, HASH_STAMP) == statuses, "the message reports the rows; the rows are what it must match"
+    assert not re.search(r"\d copies of \d", response.text), "no 'N copies of N copies' sentence"
+
+
+async def test_an_exception_that_escapes_the_loop_is_reported_with_the_rows_it_left(
+    client: AsyncClient, session: AsyncSession, scripted_sends: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first row is sent; building the second row's payload fails, outside the send's try. The real function releases
+    the rows it had not reached (the second goes back to approved) and re-raises; the page says both facts."""
+    from phaze.schemas.agent_tasks import QuarantineCompanionPayload
+
+    built = {"n": 0}
+
+    def payload_that_fails_second(**kwargs: Any) -> QuarantineCompanionPayload:
+        built["n"] += 1
+        if built["n"] == 2:
+            msg = "payload refused"
+            raise ValueError(msg)
+        return QuarantineCompanionPayload(**kwargs)
+
+    monkeypatch.setattr(junk_quarantine, "QuarantineCompanionPayload", payload_that_fails_second)
+    scripted_sends.extend(["sent"])
+    await _review(session, "/music/set-0/info.nfo", HASH_STAMP)
+    await _review(session, "/music/set-1/info.nfo", HASH_STAMP)
+    grant = await _approve(client, HASH_STAMP)
+
+    response = await client.post(f"/junk-review/{HASH_STAMP}/quarantine", data=_card_vals(grant.text))
+
+    assert response.status_code == 200
+    assert (
+        "Part of the run failed (payload refused). 1 file was not sent and stays approved. It can be run again or undone. "
+        "1 file may already have been sent. It stays marked as sent to quarantine and can't be undone; "
+        "phaze checks it again when recovery next runs."
+    ) in html.unescape(response.text)
+    assert sorted(await _statuses(session, HASH_STAMP)) == ["approved", "executing"], "which row is sent first follows claim order, not path"
+
+
+def test_state_words_cover_exactly_the_statuses_the_page_reads() -> None:
+    """A new status must fail this test, not raise a KeyError on the page (phaze-ubkuf)."""
+    from phaze.services.junk_review_page import LIVE_STATUSES
+
+    assert set(STATE_WORDS) == set(LIVE_STATUSES) == set(JunkReviewStatus) - TERMINAL_STATUSES
+    assert set(STATE_WORDS.values()) == {"pending", "approved", "kept", "sent to quarantine"}
+
+
+async def test_a_group_holding_a_terminal_copy_renders_only_its_live_copies(client: AsyncClient, session: AsyncSession) -> None:
+    """A quarantined or failed copy is an audit row: it is neither listed nor counted, and the page does not raise."""
+    await _review(session, "/music/set-a/info.nfo", HASH_STAMP)
+    done = await _review(session, "/music/set-b/info.nfo", HASH_STAMP)
+    done.status = "quarantined"
+    done.decided_at = done.executed_at = datetime.now(UTC)
+    failed = await _review(session, "/music/set-c/info.nfo", HASH_STAMP)
+    failed.status = "failed"
+    failed.decided_at = failed.executed_at = datetime.now(UTC)
+    await session.commit()
+
+    response = await client.get("/s/junk")
+
+    assert response.status_code == 200
+    card = _card(response.text, HASH_STAMP)
+    paths = [item.select("span")[0].get_text(strip=True) for item in card.select('ul[aria-label="Copies of this content"] li')]
+    assert paths == ["/music/set-a/info.nfo"]
+    assert "1 pending" in card.get_text(" ", strip=True)
+
+
+@pytest.mark.parametrize(
+    ("fail_on", "statuses"),
+    [
+        (1, {HASH_STAMP: "approved", HASH_EMPTY: "executing"}),  # the first group's payload fails; the second is sent
+        (2, {HASH_STAMP: "executing", HASH_EMPTY: "approved"}),  # the first group is sent; the second's payload fails
+    ],
+)
+async def test_a_bulk_run_with_one_failed_group_reports_the_sent_group_as_queued(
+    client: AsyncClient, session: AsyncSession, scripted_sends: list[str], monkeypatch: pytest.MonkeyPatch, fail_on: int, statuses: dict[str, str]
+) -> None:
+    """phaze-ubkuf: one group's failure is that group's; the other group's sent file is counted as queued, not as uncertain."""
+    from phaze.schemas.agent_tasks import QuarantineCompanionPayload
+
+    built = {"n": 0}
+
+    def payload_that_fails_on_one_build(**kwargs: Any) -> QuarantineCompanionPayload:
+        built["n"] += 1
+        if built["n"] == fail_on:
+            msg = "payload refused"
+            raise ValueError(msg)
+        return QuarantineCompanionPayload(**kwargs)
+
+    monkeypatch.setattr(junk_quarantine, "QuarantineCompanionPayload", payload_that_fails_on_one_build)
+    scripted_sends.extend(["sent"])
+    await _review(session, "/music/set-a/info.nfo", HASH_STAMP)
+    await _review(session, "/music/set-d/empty.txt", HASH_EMPTY, reason="empty", size=0, file_type="txt")
+    approve_tokens = [await _token(client, HASH_STAMP), await _token(client, HASH_EMPTY)]
+    assert (await client.post("/junk-review/bulk", data={"action": "approve", "review_tokens": approve_tokens})).status_code == 200
+    run_tokens = [await _token(client, HASH_STAMP), await _token(client, HASH_EMPTY)]
+
+    response = await client.post("/junk-review/bulk", data={"action": "quarantine", "review_tokens": run_tokens})
+
+    assert response.status_code == 200
+    assert (
+        "Quarantine queued for 1 file. Queued files can no longer be undone. "
+        "Part of the run failed (payload refused). 1 file was not sent and stays approved. It can be run again or undone."
+    ) in html.unescape(response.text), html.unescape(response.text)
+    assert await _statuses(session, HASH_STAMP) == [statuses[HASH_STAMP]]
+    assert await _statuses(session, HASH_EMPTY) == [statuses[HASH_EMPTY]]
