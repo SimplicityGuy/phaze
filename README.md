@@ -36,7 +36,14 @@ service, player, or unattended library mutator.
   PCM and process peak RSS are bounded at the chunk/process boundary, and long-running work stays
   live through progress heartbeats rather than a wall-clock timeout.
 - Reads stored tracklists and local cue companions, supports deliberately enabled remote-provider lookup batches, and matches reviewed source facts to Discogs data. See [Global tracklist providers](docs/global-tracklist-providers.md).
-- Generates structured rename and destination proposals through LiteLLM.
+- Generates structured rename and destination proposals through LiteLLM. When you press Generate,
+  file names, **full paths**, embedded tags, analysis results and companion-file text are sent to the
+  LLM provider you configure; nothing is sent until you start it. The complete list of fields, when
+  each is sent and what can cause a resend is in
+  [What is sent to the LLM provider](docs/configuration.md#what-is-sent-to-the-llm-provider). Using a
+  local model is not supported.
+- Proposes companion files to quarantine in **Junk review**: approving a group only marks it, and
+  a separate run step queues the quarantine, so nothing moves on approval alone.
 - Presents filename and destination decisions together in **Changes Review**. Tags remain a
   separate, reversible authorization after execution.
 - Applies only approved work through agent-owned guarded filesystem publication, verification and source unlink, with replay-aware outcome reporting.
@@ -52,7 +59,7 @@ navigation groups:
 | --- | --- |
 | Overview | Summary, Files |
 | Pipeline | Discover, Metadata, Analyze, Tracklists, Propose changes |
-| Review | Changes Review, Duplicates, Cue sheets, Execute approved |
+| Review | Changes Review, Duplicates, Junk review, Cue sheets, Execute approved |
 | Operations | Audit log, Agents & compute lanes |
 
 `GET /` opens the actionable Summary. Native links work normally; HTMX enhances `/s/<stage>`
@@ -108,9 +115,12 @@ just download-models models   # only on a host with no model set; see docs/quick
 just up
 ```
 
+The MTG models that `just download-models` fetches are under a NonCommercial Creative Commons
+licence, not under phaze's MIT licence; see [Third-party licences](#third-party-licences).
+
 `just install` synchronizes the Python environment and builds the Tailwind CSS bundle with the
 pinned standalone binary; no Node toolchain is required. `just up` starts the application-server
-stack: API, controller worker, PostgreSQL, and Redis. The API auto-migrates by default and serves
+stack: API, controller worker, PostgreSQL, and Valkey (Redis-protocol). The API auto-migrates by default and serves
 HTTPS on <https://localhost:8000>; trust `certs/phaze-ca.crt` or verify it explicitly:
 
 ```bash
@@ -134,7 +144,7 @@ uv run pytest tests/shared/core/test_shell_routes.py
 uv run pre-commit run --all-files
 ```
 
-The manual full gate starts the shared PostgreSQL/Redis harness and carves an isolated seat when
+The manual full gate starts the shared PostgreSQL/Valkey harness and carves an isolated seat when
 the three test-resource exports are not already set:
 
 ```bash
@@ -147,7 +157,7 @@ a database on port 5433 and says the session holds the exclusive lock. An unreac
 Beadhive uses `just check-fast` for a bead's `check` and `submit` boundary and `just check-all` for
 the assembled molecule; see the [Agentic Git Flow guide](docs/AGF.md) for the complete mapping.
 
-For concurrent worktrees, never share PostgreSQL or Redis. Allocate a seat and copy all three
+For concurrent worktrees, never share PostgreSQL or Valkey. Allocate a seat and copy all three
 exports printed by the recipe:
 
 ```bash
@@ -155,10 +165,10 @@ just provision-test-db-seat my-seat
 # Copy all three exports printed by the command before running tests.
 ```
 
-The seat name is normalized and hashed, and Redis receives a dedicated logical database. Do not
+The seat name is normalized and hashed, and Valkey receives a dedicated logical database. Do not
 hand-construct these values. One database also supports only one pytest process; the session lock
 refuses a competing process before collection.
-When the worktree is finished, `just release-test-db-seat my-seat` returns only that seat's Redis index.
+When the worktree is finished, `just release-test-db-seat my-seat` returns only that seat's Valkey index.
 Never use `just down-test-db` for seat cleanup: the containers are shared by every active seat.
 
 Browser contracts are a separate real-application Playwright suite:
@@ -168,7 +178,7 @@ just install-test-browser  # once per machine
 just test-browser
 ```
 
-The suite is excluded from default pytest, boots the real app against PostgreSQL and Redis, and
+The suite is excluded from default pytest, boots the real app against PostgreSQL and Valkey, and
 requires the compiled Tailwind bundle. CI runs it as a blocking job (promoted 2026-08-21,
 browser acceptance checks) and uploads traces, screenshots, and logs on failure.
 
@@ -184,8 +194,8 @@ Production uses separate Compose files:
 
 | File | Placement | Services |
 | --- | --- | --- |
-| `docker-compose.yml` | Application server | `api`, controller `worker`, `postgres`, `redis` |
-| `docker-compose.agent.yml` | Each file server | `worker-analyze`, `worker-meta`, `worker-io`, `watcher` |
+| `docker-compose.yml` | Application server | `api`, controller `worker`, `postgres`, `redis` (the Valkey service) |
+| `docker-compose.agent.yml` | Each file server | `worker-analyze`, `worker-meta`, `worker-io`, `watcher`; plus `worker-drain` (compose profile `drain`: off by default, read-write archive mount, transitional legacy-queue consumer) |
 | `docker-compose.cloud-agent.yml` | Optional compute host | One analysis-only compute worker |
 | `docker-compose.dev.yml` | Local development overlay | Reloading API/worker overrides |
 
@@ -214,3 +224,25 @@ canonical pages above for current behavior.
 ## License
 
 Phaze is released under the [MIT License](LICENSE).
+
+## Third-party licences
+
+phaze's own code is MIT. The components below are not phaze's code and keep their own licences.
+[NOTICE.md](NOTICE.md) has the versions, the exact upstream files and their SHA-256, what each file
+says word for word, and the open questions. Everything here was read from those upstream files on
+2026-12-26; it is a factual record, not legal advice.
+
+| Component | Version | Licence as the upstream file states it | Read from | Published images that contain it |
+|---|---|---|---|---|
+| Essentia, as the `essentia-tensorflow` wheel | `2.1b6.dev1438` (`uv.lock`), built from MTG/essentia [`8dbdc073`](https://github.com/MTG/essentia/tree/8dbdc0735c0dc54fc2c57e083883b4baba7bf272) | GNU AGPL v3; wheel metadata `AGPL-3.0-only` | the wheel's `COPYING.txt`, identical to [`COPYING.txt` at `8dbdc073`](https://github.com/MTG/essentia/blob/8dbdc0735c0dc54fc2c57e083883b4baba7bf272/COPYING.txt) | `ghcr.io/simplicityguy/phaze:<tag>` and `ghcr.io/simplicityguy/phaze/job:<tag>` (linux/amd64) |
+| Essentia, built from source | MTG/essentia [`b9fa6cb6`](https://github.com/MTG/essentia/tree/b9fa6cb674ca43dfb94d28d293aeda441c6745db) (`ESSENTIA_SHA` in `Dockerfile.agent-arm64`) | GNU AGPL v3; source headers add "or (at your option) any later version" | [`COPYING.txt` at `b9fa6cb6`](https://github.com/MTG/essentia/blob/b9fa6cb674ca43dfb94d28d293aeda441c6745db/COPYING.txt) | `ghcr.io/simplicityguy/phaze:<tag>-arm64` (linux/arm64) |
+| MTG Essentia models: 34 models, 68 files | `version` 1 in each `.json`; list in [NOTICE.md](NOTICE.md#mtg-essentia-models) | Creative Commons NonCommercial 4.0: CC BY-NC-ND in the `LICENSE` heading, CC BY-NC-SA in its link and in `README.md`; a proprietary licence for commercial use on request | [`models/LICENSE`](https://essentia.upf.edu/models/LICENSE), [`models/README.md`](https://essentia.upf.edu/models/README.md) | none; fetched by `just download-models` and mounted at run time |
+
+- **The models' licence is NonCommercial.** Both upstream files name NonCommercial terms, and MTG's
+  `LICENSE` says that "for a commercial use, the models are also available under proprietary license
+  upon request".
+- **Upstream is inconsistent in two places**, quoted as found in [NOTICE.md](NOTICE.md#open-questions):
+  the models' NonCommercial-NoDerivatives heading against the NonCommercial-ShareAlike link, and
+  Essentia's `AGPL-3.0-only` wheel metadata against its "any later version" source headers.
+- **Not covered here:** the amd64 wheel also bundles `libtensorflow` and `libdrm`, and its licence
+  folder carries only Essentia's own files.

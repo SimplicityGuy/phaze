@@ -549,6 +549,73 @@ These fields exist only on `ControlSettings` (the application server).
 
 \* Neither key is required by the config schema, but at least one matching the selected `LLM_MODEL` provider is needed to generate proposals at runtime.
 
+#### What is sent to the LLM provider
+
+Proposal generation sends data about your files to the provider that the `LLM_MODEL` setting selects
+(the default model, `claude-sonnet-5`, is an Anthropic model, so by default that is Anthropic; an
+OpenAI model sends to OpenAI). The provider and model are whatever the setting names, so read this
+as "the configured provider". The call is made by the controller worker through LiteLLM. The
+fields below come from `services/proposal_context.py` and `tasks/proposal.py`; they were checked by
+rendering one prompt from a synthetic file.
+
+Each request is one user message: the fixed prompt text (`src/phaze/prompts/naming.md`) followed by
+the JSON list of files in the batch. Per file:
+
+| Field | What it is | When it is present |
+| --- | --- | --- |
+| `index` | Position in the batch | Always |
+| `original_filename` | The file name, with mojibake repaired | Always |
+| `original_path` | The **full path** on the file server, unmodified | Always |
+| `file_type` | The file type | Always |
+| `analysis` | `bpm`, `musical_key`, `mood`, `style`, `features` | Only from a completed analysis; `null` otherwise (see below) |
+| `tags` | `artist`, `title`, `album`, `year`, `genre`, and `raw_tags` | Only when tags were read; `null` if the tag read failed or was skipped |
+| `tags.raw_tags` | **Every embedded text tag** the file carries, including comment and lyrics fields | Same as `tags`. Phaze applies no size or count limit to it |
+| `companions` | `filename` and text `content` of linked companion files (for example `.nfo` or `.txt`) | Only when the file has linked companions, the owning agent answers within 30 seconds (otherwise none are sent), and no reviewed source is selected for the file. ASCII-art lines are removed and each file's text is cut to `LLM_MAX_COMPANION_CHARS` (default 3000) characters, then marked `[...truncated]` |
+| `reviewed_source_tags` | `artist`, `album`, `title`, `genre`, `year` from the tracklist or release-metadata source **you selected** | Only when you selected a source and it is current. A selected source that is stale or unavailable keeps the file out of the batch |
+| `reviewed_source_evidence` | Bookkeeping for that source: kind, observation and selection ids, revision, parser version, availability, the media and source SHA-256 hashes, and the agent ids | Same as `reviewed_source_tags` |
+| `reviewed_discogs_evidence`, and Discogs `artist`, `title`, `year` merged into `reviewed_source_tags` | The Discogs match **you accepted** for that file | Only when you accepted a Discogs link |
+| `date_convention` | A resolved scene date (`date`, `raw`, `origin`, `source`) and, when it came from a learned release-group convention, the counts behind it | Only when an `NN-NN-YYYY` token resolved and `PHAZE_CONVENTION_DATE_FALLBACK_ENABLED` is on (the default) |
+
+`raw_tags` is a best-effort dump of the file's tags. It leaves out keys that begin with `APIC`
+(ID3 embedded pictures) and any value that is raw bytes, so ID3 and M4A (`covr`) cover art is not
+sent. **Pictures stored as text are sent:** Ogg, Opus and FLAC-style Vorbis comments keep a picture
+as a base64 text value under `metadata_block_picture` (and the older `coverart` key), and the
+filter does not recognise it, so the whole encoded image is included in `raw_tags` (checked with
+synthetic tags: both keys were kept in full). This is a known defect, tracked in its own bead;
+this documentation describes the current behaviour. Everything else is converted to text and sent
+as is.
+
+Not sent: the audio itself, the file's own SHA-256 hash and database id, and your review notes.
+The reviewed-source evidence above does include hashes and agent ids, as listed.
+
+**When it is sent.** Only after you start it: the **Generate** button on the Propose changes
+workspace (after its confirmation dialog) or a call to `POST /api/v1/proposals/generate`. Files
+go in batches of `LLM_BATCH_SIZE` (default 10), paced by `LLM_MAX_RPM` (default 30 requests a
+minute). Both entry points enqueue only files whose metadata and analysis stages are satisfied.
+Nothing in the controller's schedule starts proposal generation on its own.
+
+**A batch you started can be sent more than once.** A job that raises (a provider error or an
+unparseable completion) is retried by the queue. New jobs get `WORKER_MAX_RETRIES` attempts, default
+4, so a batch that keeps failing can be sent up to four times, and each attempt sends the prompt
+again. The queue's recovery (`recover_orphaned_work`, run at controller startup when the queue
+looks lost, and by the **Recover** action) can also re-enqueue a batch you started that never
+reported back; the stored batch is replayed and the prompt is rebuilt from the data as it is at
+that moment. Neither path adds files that were not in the batch. LiteLLM or the provider's client library
+may add transport retries of its own; phaze does not configure or count them.
+
+**`analysis` is null when.** A button press or direct API call only enqueues files whose analysis
+completed or was skipped by an operator force-skip, so a normal press sends real `analysis` values.
+The `null` case is a force-skipped analysis, or a replay or retry where the file's analysis row is no
+longer complete when the job runs (for example after a re-analysis started). Tags follow the same
+rule: `null` for a force-skipped or failed tag read.
+
+**Local models are not supported.** Phaze has no setting for a provider address and does not
+support pointing it at a local model. The underlying LiteLLM library does read `OPENAI_API_BASE`
+from the process environment, so a value of that name in the controller's environment changes where
+the data goes. It was tested only against a throwaway local stub server on the loopback interface
+(a request reached it and its reply was parsed), never against a real local model, and it is not a
+supported configuration. Treat any such change as sending the fields above to that address.
+
 ### Rename-proposal date-order fallback
 
 A corpus-learned release-group date-order fallback used by the rename-proposal path when the
