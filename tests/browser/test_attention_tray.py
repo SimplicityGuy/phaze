@@ -356,7 +356,7 @@ async def test_incident_rows_and_recovery_safety_on_phone(
         )
         assert len(expected) == len({item[0] for item in expected})
         assert await card.locator('[data-incident-id="analysis-failed"]').count() == 1
-        assert "8 file(s) reached terminal failure" in await card.inner_text()
+        assert "8 files reached terminal failure" in await card.inner_text()
         recover = page.get_by_role("button", name="Recover orphaned work", exact=True)
         await page.wait_for_function("document.querySelector('[hx-post=\"/pipeline/recover\"]').disabled")
         assert await recover.is_disabled()

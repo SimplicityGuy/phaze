@@ -11,6 +11,7 @@ from phaze.schemas.companion import AssociateResponse, DuplicateGroup, Duplicate
 from phaze.schemas.wire_bounds import INT32_MAX
 from phaze.services.companion import associate_companions
 from phaze.services.dedup import count_duplicate_groups, find_duplicate_groups
+from phaze.utils.humanize import count_noun
 
 
 if TYPE_CHECKING:
@@ -25,11 +26,13 @@ async def trigger_association(
 ) -> AssociateResponse:
     """Trigger companion association: re-derive the links of every companion with current content features."""
     outcome = await associate_companions(session)
-    message = f"Associated {outcome.links_created} companion link(s) with media files"
+    message = f"Associated {count_noun(outcome.links_created, 'companion link')} with media files"
     if outcome.links_removed:
-        message += f"; removed {outcome.links_removed} link(s) the linking chain no longer derives"
+        message += f"; removed {count_noun(outcome.links_removed, 'link')} the linking chain no longer derives"
     if outcome.awaiting_features:
-        message += f"; {outcome.awaiting_features} companion(s) await content features (phaze backfill companion-features)"
+        message += (
+            f"; {count_noun(outcome.awaiting_features, 'companion', verbs=('awaits', 'await'))} content features (phaze backfill companion-features)"
+        )
     return AssociateResponse(
         new_associations=outcome.links_created,
         removed_associations=outcome.links_removed,

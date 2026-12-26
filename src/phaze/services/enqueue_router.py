@@ -60,6 +60,7 @@ from sqlalchemy import ARRAY, String, bindparam, func, select
 import structlog
 
 from phaze.models.agent import Agent
+from phaze.utils.humanize import count_noun
 
 
 if TYPE_CHECKING:
@@ -413,6 +414,6 @@ async def resolve_queues_for_owned_files[FileT: OwnedFile](
             continue
         routed_groups.append((routed, owned))
     if files and not routed_groups:
-        msg = f"no owning fileserver agent is live for any of the {len(files)} file(s) pending {task_name!r}"
+        msg = f"no owning fileserver agent is live for any of the {count_noun(len(files), 'file')} pending {task_name!r}"
         raise NoActiveAgentError(msg)
     return routed_groups, skipped

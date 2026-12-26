@@ -29,9 +29,9 @@ _ANALYZE = "pipeline/partials/retry_failed_response.html"
 _METADATA = "pipeline/partials/metadata_retry_response.html"
 
 _SUCCESSES = [
-    (_ANALYZE, {"count": 1, "no_active_agent": False}, "Re-queued 1 failed file(s) for analysis."),
+    (_ANALYZE, {"count": 1, "no_active_agent": False}, "Re-queued 1 failed file for analysis."),
     (_ANALYZE, {"count": 0, "no_active_agent": False}, "No failed files to retry."),
-    (_METADATA, {"count": 1, "no_active_agent": False}, "Re-queued 1 failed file(s) for metadata extraction."),
+    (_METADATA, {"count": 1, "no_active_agent": False}, "Re-queued 1 failed file for metadata extraction."),
     (_METADATA, {"count": 0, "no_active_agent": False}, "No failed files to retry."),
 ]
 _FAILURES = [
@@ -50,7 +50,7 @@ _MAIN_AUTO_DISMISSING_FAILURE = (
     "No active agent — nothing re-queued.</div></div>"
 )
 _EPIC_INLINE_FAILURE = '<span role="alert" class="text-sm text-warn font-medium">No active agent — nothing re-queued.</span>'
-_EPIC_INLINE_SUCCESS = '<p role="status" data-action-status class="text-sm text-info">Re-queued 1 failed file(s) for analysis.</p>'
+_EPIC_INLINE_SUCCESS = '<p role="status" data-action-status class="text-sm text-info">Re-queued 1 failed file for analysis.</p>'
 _PILL_OOB = '<span id="files-stage-pill-analyze-x" hx-swap-oob="true">pill</span>'
 
 

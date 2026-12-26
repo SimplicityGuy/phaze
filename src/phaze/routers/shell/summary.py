@@ -41,7 +41,7 @@ from phaze.services.pipeline import (
 from phaze.services.pipeline.common import capture_read_degradations, measure_read
 from phaze.services.proposal_queries import ProposalStats, get_proposal_stats
 from phaze.services.stage_status import done_clause, inflight_clause
-from phaze.utils.humanize import format_count
+from phaze.utils.humanize import count_noun, format_count
 from phaze.web.template_globals import PAGE_NAMES, open_label
 
 
@@ -615,7 +615,7 @@ def _recommended_default(
     if proposal_pending:
         return {
             "title": "Review proposed changes",
-            "detail": f"{format_count(proposal_pending)} proposal(s) await an operator decision.",
+            "detail": f"{count_noun(proposal_pending, 'proposal', verbs=('awaits', 'await'))} an operator decision.",
             "href": "/s/rename",
             "action": open_label("rename"),
             "tone": "attention",
@@ -623,7 +623,7 @@ def _recommended_default(
     if proposal_approved:
         return {
             "title": "Execute approved changes",
-            "detail": f"{proposal_approved} approved proposal(s) are ready to apply.",
+            "detail": f"{count_noun(proposal_approved, 'approved proposal', verbs=('is', 'are'))} ready to apply.",
             "href": "/s/apply",
             "action": open_label("apply"),
             "tone": "attention",

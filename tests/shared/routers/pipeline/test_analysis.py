@@ -739,7 +739,7 @@ async def test_retry_reenqueues_all_failed_and_flips_state(client: AsyncClient, 
 
     response = await client.post("/pipeline/analysis-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 3 failed file(s)" in response.text.lower()
+    assert "re-queued 3 failed files" in response.text.lower()
 
     await drain_router_background_tasks()  # phaze-zecg: the enqueue loop now runs as a background task
     queue = task_router.queues["test-fileserver-analyze"]

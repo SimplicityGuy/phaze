@@ -170,7 +170,7 @@ async def test_candidate_review_shows_evidence_conflicts_and_incomplete_scope(co
         async with client_for(h) as client:
             looked = soup(await client.post(page(media.id, "/lookup"), data={"provider_id": EXAMPLE}, headers=ORIGIN))
             result = looked.select_one("[data-remote-notice]")
-            assert result is not None and "candidate(s) held for review" in result.get_text()
+            assert result is not None and "1 candidate held for review" in result.get_text()
             assert looked.select_one('[data-lookup-scope="complete"]') is not None
             group = looked.select_one("[data-candidate-group]")
             assert group is not None

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 from phaze.services.dedupe_wording import DEDUPE_WORDS, dedupe_effect_sentences
 from phaze.services.review_diff import changed_segments
 from phaze.services.set_glyph_colors import CAMELOT_LEGEND, ENERGY_LIGHTNESS_STEP_COUNT, camelot_hue, energy_lightness
-from phaze.utils.humanize import format_count, format_duration
+from phaze.utils.humanize import count_noun, format_count, format_duration
 
 
 if TYPE_CHECKING:
@@ -181,6 +181,7 @@ def register_format_filters(env: Environment) -> None:
     """
     env.filters["duration"] = format_duration
     env.filters["thousands"] = format_count
+    env.filters["count_noun"] = count_noun
     env.filters["utc_text"] = utc_text
     env.filters["utc_iso"] = utc_iso
     env.filters["changed_segments"] = changed_segments

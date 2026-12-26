@@ -154,3 +154,30 @@ def test_relative_time_unit_char_is_single_letter() -> None:
         assert out.endswith(" ago")
         unit = out.split(" ")[0][-1]
         assert unit in {"s", "m", "h", "d"}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(0, "0 files"), (1, "1 file"), (2, "2 files"), (1000, "1,000 files"), (1.0, "1 file"), ("1", "1 file"), (None, "— files"), (True, "— files")],
+)
+def test_count_noun_picks_the_number_and_keeps_the_thousands_separator(value: object, expected: str) -> None:
+    from phaze.utils.humanize import count_noun
+
+    assert count_noun(value, "file") == expected
+
+
+def test_count_noun_takes_an_irregular_plural_and_the_agreeing_verb() -> None:
+    from phaze.utils.humanize import count_noun
+
+    assert count_noun(1, "match", "matches") == "1 match"
+    assert count_noun(2, "match", "matches") == "2 matches"
+    assert count_noun(1, "file", verbs=("needs", "need")) == "1 file needs"
+    assert count_noun(0, "file", verbs=("needs", "need")) == "0 files need"
+    assert count_noun(1000, "file", verbs=("is", "are")) == "1,000 files are"
+
+
+def test_count_noun_is_a_filter_on_every_template_environment() -> None:
+    from phaze.routers.cue import templates
+
+    assert templates.env.from_string("{{ n | count_noun('job') }}").render(n=1000) == "1,000 jobs"
+    assert templates.env.from_string("{{ n | count_noun('job', verbs=('is', 'are')) }}").render(n=1) == "1 job is"

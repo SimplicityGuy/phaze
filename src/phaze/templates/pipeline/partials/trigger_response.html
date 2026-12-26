@@ -4,7 +4,7 @@
    triggers) -- distinct copy from the "No files ready" empty state below so the operator does not
    read a refusal as an (incorrect) claim that nothing is pending. #}
 <span class="text-sm text-warn font-medium">
-    {{ action|capitalize }} already in progress ({{ busy }} batch job(s) queued/active) — try again once it finishes.
+    {{ action|capitalize }} already in progress ({{ busy | count_noun('batch job') }} waiting or running) — try again once it finishes.
 </span>
 {% elif no_active_agent %}
 {# Phase 49 (WR-01): with NO agent online a long file is still HELD in AWAITING_CLOUD (a real state

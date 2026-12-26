@@ -50,9 +50,9 @@
         const XL = '(min-width: 1280px)';
         const OPENER = '[hx-get^="/record/"]';
 
-        // The single owner decision. Files context = the Files table is mounted in the workspace
-        // (#stage-workspace's own data-stage attribute is frozen at the first full-page render, so it
-        // cannot be read here). A palette result outside the table is still Files-context.
+        {# The single owner decision. Files context = the Files table is mounted in the workspace
+           (#stage-workspace's own data-stage attribute is frozen at the first full-page render, so it
+           cannot be read here). A palette result outside the table is still Files-context. #}
         window._recordHostFor = function () {
             return window.matchMedia(XL).matches && document.getElementById('files-table-view') ? 'dock' : 'modal';
         };
@@ -63,15 +63,15 @@
             if (!opener) return;
             opener.setAttribute('hx-target', window._recordHostFor(opener) === 'dock' ? '#record-dock-body' : '#record-body');
         }
-        // Capture phase: runs before htmx's own (bubble-phase) click/keyup listeners on the opener.
-        // Enter is chosen on keydown, ahead of the row's keyup GET.
+        {# Capture phase: runs before htmx's own (bubble-phase) click/keyup listeners on the opener.
+           Enter is chosen on keydown, ahead of the row's keyup GET. #}
         document.addEventListener('click', aim, true);
         document.addEventListener('keydown', function (event) {
             if (event.key === 'Enter') aim(event);
         }, true);
 
-        // ArrowDown/ArrowUp walk the visible Files rows. Only a focused ROW is intercepted, so a
-        // nested control keeps its own arrow keys, and only when the dock is the owner.
+        {# ArrowDown/ArrowUp walk the visible Files rows. Only a focused ROW is intercepted, so a
+           nested control keeps its own arrow keys, and only when the dock is the owner. #}
         document.addEventListener('keydown', function (event) {
             if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -109,7 +109,7 @@
                 this.show(el);
             },
             show(el) {
-                // One record tree at a time: the modal's body is emptied before the dock fills.
+                {# One record tree at a time: the modal's body is emptied before the dock fills. #}
                 const modalBody = document.getElementById('record-body');
                 if (modalBody) modalBody.replaceChildren();
                 this.body.replaceChildren();
@@ -122,15 +122,15 @@
                 this.select();
                 this.ensureFetch(el);
             },
-            // The same early-click guard as record_host.html (phaze-fak5d): a row htmx has not
-            // processed yet fires no request, so after a zero-delay timeout we issue the identical GET
-            // ourselves, from the chosen opener into the chosen host.
+            {# The same early-click guard as record_host.html (phaze-fak5d): a row htmx has not
+               processed yet fires no request, so after a zero-delay timeout we issue the identical GET
+               ourselves, from the chosen opener into the chosen host. #}
             ensureFetch(el) {
                 const url = this.url;
                 if (!url || url.indexOf('/record/') !== 0 || !window.htmx) return;
-                // A row htmx has already processed owns its own request: a click starts it in this very
-                // dispatch, and Enter starts it on the keyup that follows this keydown. Only an
-                // unprocessed row can be left without one.
+                {# A row htmx has already processed owns its own request: a click starts it in this very
+                   dispatch, and Enter starts it on the keyup that follows this keydown. Only an
+                   unprocessed row can be left without one. #}
                 if (el['htmx-internal-data']) return;
                 let started = false;
                 const note = (event) => {
@@ -145,13 +145,13 @@
                     }
                 }, 0);
             },
-            // Reject a response that no longer owns its host, BEFORE it is swapped in.
+            {# Reject a response that no longer owns its host, BEFORE it is swapped in. #}
             guard(event) {
                 const d = event.detail;
                 const target = d && d.target;
                 if (!target) return;
                 if (target.id === 'record-body') {
-                    // The modal can only be a legitimate target where it owns the open.
+                    {# The modal can only be a legitimate target where it owns the open. #}
                     if (window._recordHostFor() === 'dock') d.shouldSwap = false;
                     return;
                 }
@@ -178,7 +178,7 @@
                     this.reset();
                     return;
                 }
-                // A paging/filter/sort swap re-rendered the rows: re-mark the selection by file identity.
+                {# A paging/filter/sort swap re-rendered the rows: re-mark the selection by file identity. #}
                 this.select();
             },
             landed(body) {
@@ -197,8 +197,8 @@
                     const fold = section ? section.closest('details') : null;
                     if (fold) fold.open = true;
                     if (section) section.scrollIntoView({ block: 'start' });
-                    // Row-origin opens leave focus on the row. A palette-origin open has no visible
-                    // opener (the palette is closing), so land on the file's row, else the heading.
+                    {# Row-origin opens leave focus on the row. A palette-origin open has no visible
+                       opener (the palette is closing), so land on the file's row, else the heading. #}
                     if (!this.fromTable) this.landFocus(heading);
                 };
                 afterReveal();
@@ -240,8 +240,8 @@
                 }
                 return false;
             },
-            // The keydown is bound to the aside, so this runs only for an Escape pressed with focus
-            // inside the dock.
+            {# The keydown is bound to the aside, so this runs only for an Escape pressed with focus
+               inside the dock. #}
             onEscape() {
                 if (this.open && !this.paletteIsOpen() && !this.nestedModalOpen()) this.hide();
             },
@@ -268,9 +268,9 @@
                     else if (window._focusStageHeading) window._focusStageHeading();
                 });
             },
-            // The xl boundary was crossed (or another owner took over): whatever is open closes, the
-            // modal through its own hide() so its inert/trap are released, and any request still in
-            // flight is rejected by guard() because nothing owns it any more.
+            {# The xl boundary was crossed (or another owner took over): whatever is open closes, the
+               modal through its own hide() so its inert/trap are released, and any request still in
+               flight is rejected by guard() because nothing owns it any more. #}
             closeAll() {
                 if (this.open) this.hide();
                 const modalBody = document.getElementById('record-body');

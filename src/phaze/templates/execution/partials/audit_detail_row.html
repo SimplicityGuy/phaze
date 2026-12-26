@@ -113,8 +113,8 @@
     </div>
 </td>
 <script>
-    // Reveal the parent row now that real content has landed (mirrors row_detail.html), and
-    // flip the trigger button's aria-expanded so assistive tech reports the open state.
+    {# Reveal the parent row now that real content has landed (mirrors row_detail.html), and
+       flip the trigger button's aria-expanded so assistive tech reports the open state. #}
     (function() {
         var row = document.getElementById('audit-detail-{{ log.id }}');
         if (row) { row.classList.remove('hidden'); }

@@ -39,8 +39,10 @@ def _store_keys() -> set[str]:
     src = _SHELL_HTML.read_text(encoding="utf-8")
     block = re.search(r"Alpine\.store\(\s*['\"]pipeline['\"]\s*,\s*\{(.*?)\}\s*\)", src, re.DOTALL)
     assert block, "could not locate Alpine.store('pipeline', {...}) in shell/shell.html"
-    # Each key is `name: <number>` — strip JS line comments first so a commented key never counts.
-    body = re.sub(r"//[^\n]*", "", block.group(1))
+    # Each key is `name: <number>` — strip comments first so a commented key never counts. phaze-j4u70: the
+    # comments in this object are Jinja comments now (they no longer reach the browser), plus any JS ones.
+    body = re.sub(r"\{#.*?#\}", "", block.group(1), flags=re.DOTALL)
+    body = re.sub(r"//[^\n]*", "", body)
     return set(re.findall(r"(\w+)\s*:", body))
 
 

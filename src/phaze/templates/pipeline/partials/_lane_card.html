@@ -69,7 +69,7 @@
     </dl>
     <div class="flex items-center justify-end gap-2 text-xs font-medium text-info sm:col-span-2">Open details <span aria-hidden="true">→</span></div>
     {% if _stuck %}
-    <p class="rounded-md bg-red-50 px-3 py-2 text-xs text-danger dark:bg-red-950  sm:col-span-12">{{ _stuck | thousands }} job(s) on this lane are stuck: claimed but never started, stranded, or silent past their heartbeat. See Running now and the waiting list.</p>
+    <p class="rounded-md bg-red-50 px-3 py-2 text-xs text-danger dark:bg-red-950  sm:col-span-12">{{ _stuck | count_noun('job') }} on this lane {{ 'is' if _stuck == 1 else 'are' }} stuck: claimed but never started, stranded, or silent past their heartbeat. See Running now and the waiting list.</p>
     {% elif _breaker_held %}
     <p class="rounded-md bg-red-50 px-3 py-2 text-xs text-danger dark:bg-red-950  sm:col-span-12">Dispatch held: this lane's pods cannot reach the control plane ({{ lane.breaker_reason or "breaker open" }}). No attempts are being charged. One probe file is sent{% if lane.breaker_next_probe_at %} from {{ lane.breaker_next_probe_at.strftime("%H:%M UTC") }}{% endif %}; the lane resumes on its own the first time a pod reaches the control plane. Check the burst cluster's DNS and network path to the control plane.</p>
     {% elif _capacity_over %}

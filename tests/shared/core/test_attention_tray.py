@@ -246,7 +246,7 @@ async def test_lazy_fragment_uses_cached_same_items_without_exposing_unknown(cli
     item = {
         "priority": 10,
         "title": "Metadata failures",
-        "detail": "2 file(s) need inspection or retry.",
+        "detail": "2 files need inspection or retry.",
         "href": "/s/files?stage=metadata&bucket=failed&scope=media",
         "action": "Open Files",
         "tone": "danger",

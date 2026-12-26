@@ -197,7 +197,7 @@ async def test_untouched_stage_scope_matches_files_and_record_without_hiding_ski
         assert record.select_one(f'form[hx-post="/pipeline/files/{file.id}/skip/{stage}"]') is not None
     summary = files.select_one(f"#files-current-status-{file.id}").get_text(" ", strip=True)
     assert "complete" not in summary.lower()
-    assert ("workflow awaits prerequisites" in summary) is scoped
+    assert ("Not a music or video file" in summary) is scoped
     assert (await get_file_stage_buckets(session, file.id)) == buckets
 
 

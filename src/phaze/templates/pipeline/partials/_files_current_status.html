@@ -40,7 +40,7 @@
     {% if buckets.metadata in ('done', 'skipped') and buckets.analyze in ('done', 'skipped') %}
 <span class="text-xs text-muted">Awaiting proposed changes</span>
     {% elif not applicability.get('metadata', true) and not applicability.get('analyze', true) %}
-<span class="text-xs text-muted">Outside ordinary media processing; workflow awaits prerequisites</span>
+<span class="text-xs text-muted">Not a music or video file, so phaze reads no tags from it and doesn't analyse it</span>
     {% else %}
 <span class="text-xs text-muted">Changes await enrichment prerequisites</span>
     {% endif %}

@@ -110,7 +110,7 @@ async def test_per_file_retry_reenqueues_one_file_on_meta_lane(client: AsyncClie
 
     response = await client.post(f"/pipeline/files/{file.id}/metadata-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 1 failed file(s) for metadata extraction" in response.text.lower()
+    assert "re-queued 1 failed file for metadata extraction" in response.text.lower()
     assert "for analysis" not in response.text.lower()
     # phaze-bgz26: the ack OOB-pushes the Files-matrix pill this write touched. D-11 leaves
     # `failed_at` in place, so the re-derived bucket is still "failed" -- pushing it anyway keeps
@@ -214,7 +214,7 @@ async def test_bulk_retry_reenqueues_all_failed_metadata(client: AsyncClient, se
 
     response = await client.post("/pipeline/metadata-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 3 failed file(s) for metadata extraction" in response.text.lower()
+    assert "re-queued 3 failed files for metadata extraction" in response.text.lower()
 
     await drain_router_background_tasks()  # phaze-zecg: the enqueue loop now runs as a background task
     queue = task_router.queues["test-fileserver-meta"]
