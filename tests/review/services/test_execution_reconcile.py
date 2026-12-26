@@ -9,6 +9,7 @@ must never release its rows.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 import uuid
@@ -84,6 +85,34 @@ async def test_a_batch_whose_hash_expired_and_whose_jobs_are_gone_is_released_st
     for proposal_id in ids:
         row = await _row(session, proposal_id)
         assert (row.status, row.exec_batch_id, row.exec_started_at) == (ProposalStatus.APPROVED, None, None)
+
+
+def _host_clock_skewed_by(monkeypatch: pytest.MonkeyPatch, delta: timedelta) -> None:
+    """Make the module's host clock read ``delta`` away from the real time. The reconciler must not consult it."""
+
+    class _SkewedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return datetime.now(tz or UTC) + delta
+
+    monkeypatch.setattr(execution_cancel, "datetime", _SkewedDatetime)
+
+
+@pytest.mark.parametrize("skew", [timedelta(hours=-1), timedelta(hours=1)], ids=["host-an-hour-behind", "host-an-hour-ahead"])
+async def test_the_reconciler_ages_rows_by_the_database_clock_not_the_host_clock(
+    session: AsyncSession, redis_client: redis_async.Redis, monkeypatch: pytest.MonkeyPatch, skew: timedelta
+) -> None:
+    """phaze-rijfy: ``updated_at`` is stamped by the database, so the cutoff must be too. A stranded batch is released with no grace, and a
+    batch inside the grace window is left alone, whatever the host clock says."""
+    _host_clock_skewed_by(monkeypatch, skew)
+    batch_id, ids = await _stranded(session)
+    await _job(session, batch_id, "complete")
+
+    assert await reconcile_stranded_batches(session, redis_client, grace_seconds=900) == {"batches": 0, "released": 0, "started": 0}
+    assert await _statuses(session, ids) == ["executing", "executing"]
+
+    assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 1, "released": 2, "started": 0}
+    assert await _statuses(session, ids) == ["approved", "approved"]
 
 
 async def test_a_batch_whose_hash_expired_but_whose_job_is_alive_and_heartbeating_is_left_alone(

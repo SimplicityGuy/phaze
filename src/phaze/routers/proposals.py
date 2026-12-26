@@ -14,6 +14,7 @@ from pydantic import StringConstraints
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from phaze.database import get_session
 from phaze.models.agent import Agent
@@ -49,6 +50,7 @@ from phaze.services.proposal_queries import (
     bulk_update_status,
     get_proposal_with_file,
     preview_bulk_approval_page,
+    proposal_review_digest,
     update_proposal_fields,
     update_proposal_status,
 )
@@ -113,6 +115,16 @@ async def _guarded_status_update(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+async def _already_in_state(session: AsyncSession, proposal_id: uuid.UUID, state: ProposalStatus) -> RenameProposal | None:
+    """The proposal (file eagerly loaded, as the row renderer needs) when it is ALREADY ``state``, else None."""
+    result = await session.execute(
+        select(RenameProposal)
+        .options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
+        .where(RenameProposal.id == proposal_id, RenameProposal.status == state.value)
+    )
+    return result.scalar_one_or_none()
+
+
 def _parse_updated_at_token(token: str | None) -> datetime | None:
     """Parse the APPROVE button's optimistic-concurrency token (phaze-exivg).
 
@@ -142,14 +154,14 @@ _V7_ROW_FACETS: dict[str, str] = {
 
 # phaze-3tj4: map a proposal's real status to the v7 diff-row lifecycle string so a mutation route
 # renders the row's actual affordances instead of hardcoding "pending". The reject route names its
-# state "skipped" (see reject_proposal above), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
+# state "rejected" (phaze-ggrx5: it used to say "skipped"), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
 # own row state, which renders no Undo/Edit/Skip (the routes refuse it). The map is total over the
 # enum and read with [] below, never .get(..., default): a status missing here is a KeyError, not a
 # row silently rendered with "pending" affordances.
 _ROW_STATE_FOR_STATUS: dict[ProposalStatus, str] = {
     ProposalStatus.PENDING: "pending",
     ProposalStatus.APPROVED: "approved",
-    ProposalStatus.REJECTED: "skipped",
+    ProposalStatus.REJECTED: "rejected",
     ProposalStatus.EXECUTING: "executing",
     ProposalStatus.EXECUTED: "executed",
     ProposalStatus.FAILED: "failed",
@@ -243,7 +255,8 @@ def _diff_row_context(
         "before": before,
         "after": after,
         "approve_url": f"/proposals/{pid}/approve{threshold_query}",
-        "skip_url": f"/proposals/{pid}/reject{threshold_query}",
+        "content_digest": proposal_review_digest(proposal),
+        "reject_url": f"/proposals/{pid}/reject{threshold_query}",
         "undo_url": f"/proposals/{pid}/undo{threshold_query}",
         "edit_url": f"/proposals/{pid}/edit{threshold_query}",
         "edit_facet": edit_facet,
@@ -354,6 +367,7 @@ async def approve_proposal(
     proposal_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
     expected_updated_at: str | None = Form(default=None),
+    content_digest: str | None = Form(default=None),
     threshold: int = Query(default=90, ge=90, le=99),
 ) -> HTMLResponse:
     """Approve a proposal and return the updated row (phaze-vvmh: one response shape, no OOB stats).
@@ -370,6 +384,20 @@ async def approve_proposal(
     parsed_updated_at = _parse_updated_at_token(expected_updated_at)
     if parsed_updated_at is None:
         raise HTTPException(status_code=400, detail="A reviewed proposal version is required")
+    # phaze-ggrx5: a repeat of an Approve that already landed (a double click, a second tab) asks for a state the row is already in, so it answers
+    # with that row instead of a 409. Only the SAME state is a no-op: every other illegal transition (EXECUTING, EXECUTED, FAILED, REJECTED) and a
+    # stale token on a still-pending row keep their refusal below. An APPROVED row cannot be edited (edits are PENDING-only), so what the repeat
+    # shows is what was approved.
+    repeat = await _already_in_state(session, proposal_id, ProposalStatus.APPROVED)
+    if repeat is not None:
+        # An APPROVED row is a no-op ONLY for the content the operator reviewed: the digest the Approve button carried must equal the current one.
+        # Status alone does not prove that (another tab can undo, edit and approve again). No digest, or a different one, is refused.
+        if not content_digest or content_digest != proposal_review_digest(repeat):
+            raise HTTPException(
+                status_code=409, detail="This proposal changed since you reviewed it. Refresh to see its current name before approving."
+            )
+        row_id_prefix, facet = _row_target(request, proposal_id)
+        return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="approved", threshold=threshold)
     if str(proposal_id) in await get_review_collision_ids(session):
         raise HTTPException(status_code=409, detail="Destination collides with another pending or approved proposal")
     # phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a stored row that breaks a name or folder
@@ -405,13 +433,17 @@ async def reject_proposal(
     threshold: int = Query(default=90, ge=90, le=99),
 ) -> HTMLResponse:
     """Reject a proposal and return the updated row (phaze-vvmh: one response shape, no OOB stats)."""
+    repeat = await _already_in_state(session, proposal_id, ProposalStatus.REJECTED)  # phaze-ggrx5: a repeat into the SAME state is a no-op
+    if repeat is not None:
+        row_id_prefix, facet = _row_target(request, proposal_id)
+        return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="rejected", threshold=threshold)
     proposal = await _guarded_status_update(
         session, proposal_id, ProposalStatus.REJECTED, _APPROVE_REJECT_FROM, expected_updated_at=_parse_updated_at_token(expected_updated_at)
     )
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="skipped", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="rejected", threshold=threshold)
 
 
 @router.patch("/{proposal_id}/undo", response_class=HTMLResponse, description="Revert a proposal to pending status and return the updated row.")
@@ -522,13 +554,15 @@ def _validate_proposed_value(proposed: str, *, is_path: bool, source_name: str) 
     """
     value = proposed.strip()
     if not value:
-        raise HTTPException(status_code=400, detail="Proposed value must not be empty")
+        # phaze-ggrx5: the name an operator sees is "Filename"/"Folder", not "Proposed value". The edit route's `proposed` field defaults to ""
+        # so a blank box reaches here: with a required Form field FastAPI answered 422 with a LIST of errors, which the row showed as "[object Object]".
+        raise HTTPException(status_code=400, detail="Folder cannot be empty" if is_path else "Filename cannot be empty")
     if is_path:
         value = value.rstrip("/")
         while "//" in value:
             value = value.replace("//", "/")
         if not value:
-            raise HTTPException(status_code=400, detail="Proposed path must not be empty")
+            raise HTTPException(status_code=400, detail="Folder cannot be empty")
         violations = validate_proposed_path(value)
     else:
         violations = validate_proposed_filename(value, source_name)
@@ -558,7 +592,7 @@ async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> 
 async def edit_proposal(
     request: Request,
     proposal_id: uuid.UUID,
-    proposed: str = Form(...),
+    proposed: str = Form(default=""),
     facet: str = Form("filename"),
     session: AsyncSession = Depends(get_session),
     threshold: int = Query(default=90, ge=90, le=99),

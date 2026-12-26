@@ -31,18 +31,19 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         writes: list[Any] = []
         page.on("request", lambda request: writes.append(request) if request.method == "PATCH" else None)
         assert await page.locator("[data-review-hotkeys]").is_visible()
-        assert "J/K move" in await page.locator("[data-review-hotkeys]").inner_text()
+        help_text = await page.locator("[data-review-hotkeys]").inner_text()
+        assert "J/K move" in help_text
+        assert "R reject" in help_text
+        assert "skip" not in help_text.lower()
         await page.keyboard.press("j")
         await focused(page, second)
         await page.keyboard.press("k")
         await focused(page, first)
         assert not writes
-        for key, row_id, action, next_row in [("a", first, "approve", second), ("s", second, "skip", third)]:
+        for key, row_id, action, next_row in [("a", first, "approve", second), ("r", second, "reject", third)]:
             button = page.locator(f"#{row_id} [data-review-action={action}]")
             values = json.loads(await button.get_attribute("hx-vals"))
             url = await button.get_attribute("hx-patch")
-            if key == "s":
-                page.once("dialog", lambda dialog: dialog.accept())
             async with swap_settles(page):
                 await page.keyboard.press(key)
             await focused(page, next_row)
@@ -64,7 +65,7 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         assert await page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 1
 
 
-async def test_typing_dialogs_modifiers_and_cancelled_skip_are_inert(page: Any, seed: Any) -> None:
+async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> None:
     await seed.proposal(filename="typing.mp3")
     await seed.proposal(filename="sibling.mp3")
     await open_shell(page, "/s/rename?status=all")
@@ -103,12 +104,10 @@ async def test_typing_dialogs_modifiers_and_cancelled_skip_are_inert(page: Any, 
     await page.locator(f"#{first}").focus()
     await page.keyboard.press("Control+a")
     assert not writes
-    page.once("dialog", lambda dialog: dialog.dismiss())
-    await page.keyboard.press("s")
-    assert not writes
-    await focused(page, first)
+    # Reject asks nothing first: no native prompt, so the keyboard model is never left waiting on one.
+    assert await page.locator(f"#{first} [data-review-action=reject]").get_attribute("hx-confirm") is None
     await page.keyboard.press("j")
-    assert await page.evaluate("document.activeElement.id") != first, "cancelled confirmation must not leave the keyboard model busy"
+    assert await page.evaluate("document.activeElement.id") != first
 
 
 async def test_tag_shortcut_preserves_the_tag_review_token_and_post_route(page: Any, seed: Any) -> None:
@@ -128,7 +127,7 @@ async def test_tag_shortcut_preserves_the_tag_review_token_and_post_route(page: 
     assert "QUEUED" in (await page.locator(f"#{first}").inner_text()).upper()
 
 
-@pytest.mark.parametrize("action,key,status", [("approve", "a", "pending"), ("reject", "s", "pending"), ("undo", "z", "approved")])
+@pytest.mark.parametrize("action,key,status", [("approve", "a", "pending"), ("reject", "r", "pending"), ("undo", "z", "approved")])
 async def test_real_stale_versions_keep_row_conflict_and_focus(page: Any, seed: Any, action: str, key: str, status: str) -> None:
     from phaze.models.proposal import ProposalStatus
 
@@ -142,16 +141,95 @@ async def test_real_stale_versions_keep_row_conflict_and_focus(page: Any, seed: 
     proposal.updated_at += timedelta(seconds=1)
     proposal.proposed_filename = "changed-after-review.mp3"
     await seed.session.commit()
-    if key == "s":
-        page.once("dialog", lambda dialog: dialog.accept())
     async with page.expect_response(lambda response: urlsplit(response.url).path == f"/proposals/{proposal.id}/{action}") as result:
         await page.keyboard.press(key)
     assert (await result.value).status == 409
-    # ab20b472 added a generic persistent action-failure alert beside the row's own conflict alert, so
-    # select the conflict by what it says rather than expecting the row to hold exactly one alert.
+    # phaze-ggrx5: the row's own refusal is the ONLY alert; the generic "could not be confirmed" box is suppressed.
     conflict = row.get_by_role("alert").filter(has_text="changed")
     await conflict.wait_for(state="visible")
+    assert await row.locator("[data-action-failure]").count() == 0
     assert "changed" in (await conflict.inner_text()).lower()
     await focused(page, row_id)
     assert await row.evaluate("el => el === window.__reviewedRow")
     assert await row.locator("code[data-diff-side=after]").first.inner_text() != "changed-after-review.mp3"
+
+
+async def test_reject_is_named_everywhere_needs_no_prompt_and_undo_restores_the_row(page: Any, seed: Any) -> None:
+    proposal = await seed.proposal(filename="reject-me.mp3")
+    await open_shell(page, "/s/rename?status=all")
+    row = page.locator(f"#rename-row-{proposal.id}")
+    dialogs: list[str] = []
+    page.on("dialog", lambda dialog: dialogs.append(dialog.message))
+    button = row.locator("[data-review-action=reject]")
+    assert (await button.inner_text()).strip().upper() == "REJECT"
+    assert await row.get_by_role("button", name="SKIP").count() == 0
+    assert "Rejected" in await page.locator("body").inner_text()  # the tab
+    async with swap_settles(page):
+        await button.click()
+    state = (await row.inner_text()).lower()
+    assert "rejected" in state and "skipped" not in state
+    assert dialogs == []
+    async with swap_settles(page):
+        await row.locator("[data-review-action=undo]").click()
+    assert await row.locator("[data-review-action=reject]").is_visible()
+    assert await row.locator("[data-review-action=approve]").is_visible()
+
+
+async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(page: Any, seed: Any) -> None:
+    first = await seed.proposal(filename="first.mp3")
+    await seed.proposal(filename="second.mp3")
+    await open_shell(page, "/s/rename?status=all")
+    row_id = f"rename-row-{first.id}"
+    row = page.locator(f"#{row_id}")
+    before = await row.locator("code[data-diff-side=after]").first.inner_text()
+    await row.focus()
+    await page.keyboard.press("e")
+    field = row.locator("input[name=proposed]")
+    await field.wait_for(state="visible")
+    await field.fill("typed-and-abandoned.mp3")
+    await page.keyboard.press("Escape")
+    await field.wait_for(state="detached")
+    await focused_row(page, row_id)
+    assert await row.locator("code[data-diff-side=after]").first.inner_text() == before
+    ids = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
+    await page.keyboard.press("j")
+    await page.wait_for_function("id => document.activeElement.id === id", arg=ids[(ids.index(row_id) + 1) % len(ids)])
+    await page.keyboard.press("k")
+    await page.wait_for_function("id => document.activeElement.id === id", arg=row_id)
+
+
+async def focused_row(page: Any, row_id: str) -> None:
+    await page.wait_for_function("id => document.activeElement.id === id", arg=row_id)
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+async def test_an_empty_filename_shows_one_plain_message_and_nothing_else(page: Any, seed: Any, text: str) -> None:
+    proposal = await seed.proposal(filename="blank.mp3")
+    await open_shell(page, "/s/rename?status=all")
+    row = page.locator(f"#rename-row-{proposal.id}")
+    await row.locator("[data-review-action=edit]").click()
+    field = row.locator("input[name=proposed]")
+    await field.fill(text)
+    async with page.expect_response(lambda response: urlsplit(response.url).path == f"/proposals/{proposal.id}/edit") as result:
+        await row.get_by_role("button", name="SAVE EDIT").click()
+    assert (await result.value).status == 400
+    alert = row.get_by_role("alert")
+    await alert.first.wait_for(state="visible")
+    assert await alert.count() == 1
+    assert (await alert.first.inner_text()).strip() == "Filename cannot be empty"
+    assert "object Object" not in await row.inner_text()
+    assert await row.locator("[data-action-failure]").count() == 0
+
+
+async def test_phone_row_buttons_are_44px_and_reject_is_not_next_to_approve(page_at: Any, seed: Any) -> None:
+    await seed.proposal(filename="phone.mp3")
+    async with page_at(viewport="phone", theme="light") as page:
+        await open_shell(page, "/s/rename?status=all")
+        boxes = {}
+        for name in ("approve", "edit", "reject"):
+            box = await page.locator(f"[data-review-row] [data-review-action={name}]").first.bounding_box()
+            assert box is not None and box["height"] >= 44, (name, box)
+            boxes[name] = box
+        # Edit sits between them: Reject starts well clear of where Approve ends.
+        assert boxes["reject"]["x"] - (boxes["approve"]["x"] + boxes["approve"]["width"]) >= 44
+        assert boxes["edit"]["x"] > boxes["approve"]["x"] and boxes["reject"]["x"] > boxes["edit"]["x"]

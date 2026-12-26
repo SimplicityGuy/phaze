@@ -150,7 +150,7 @@
                 this.focusRow(rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(row) + (key === "j" ? 1 : -1)))]);
                 return;
             }
-            const action = { a: "approve", e: "edit", s: "skip", z: "undo" }[key];
+            const action = { a: "approve", e: "edit", r: "reject", s: "reject", z: "undo" }[key];
             if (!action) return;
             const button = row.querySelector(`[data-review-action="${action}"]`);
             if (!button || button.matches(":disabled") || !button.getClientRects().length) return;
@@ -228,7 +228,7 @@
       @htmx:before-swap.camel="previewBeforeSwap($event)"
       @htmx:after-request.camel="triageFinished($event); previewFinished($event)"
       @htmx:after-settle.camel="triageSettled($event)">
-    <p class="mb-4 text-xs text-muted" data-review-hotkeys>Keyboard: J/K move · A approve · E edit · S skip · Z undo. Shortcuts pause while editing or a dialog is open.</p>
+    <p class="mb-4 text-xs text-muted" data-review-hotkeys>Keyboard: J/K move · A approve · E edit · R reject · Z undo. Shortcuts pause while editing or a dialog is open.</p>
     {% if changes_toast is defined and changes_toast %}
     {{ ui.action_status(changes_toast) }}
     {% if bulk_undo_tokens | default([]) %}
@@ -331,10 +331,10 @@
                             diff_label="Filename", before=p.filename, after=p.proposed_filename,
                             secondary_label="Destination", secondary_before=p.current_path,
                             secondary_after=p.destination_display, reason=p.reason, extension_change=p.extension_change,
-                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), skip_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
+                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), reject_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                             undo_url="/proposals/" ~ p.id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), edit_url="/proposals/" ~ p.id ~ "/edit" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
-                             edit_facet="filename", row_state=("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("skipped" if p.status == "rejected" else p.status))))),
-                             updated_at=p.updated_at, confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
+                             edit_facet="filename", row_state=("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status))))),
+                             updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
                              live_bulk_eligibility=true, bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
                              show_approve=not (p.conflicts or p.violations),
                             eligibility_reason=("Eligible for selected bulk approval." if p.bulk_eligible else ("Individual approval only: confidence is below " ~ (changes_threshold | default(90)) ~ "% or unavailable." if p.status == "needs_review" else "Disabled: this decision is already resolved.")) %}
@@ -394,7 +394,7 @@
                          approve_url="/tags/" ~ f.file_id ~ "/write", approve_method="post",
                          review_token=f.review_token,
                         undo_url="/tags/" ~ f.file_id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), undo_method="post",
-                        show_edit=false, show_skip=false, show_undo=f.has_prior_write,
+                        show_edit=false, show_reject=false, show_undo=f.has_prior_write,
                          row_state=("queued" if f.latest_status == "queued" else ("pending" if f.status == "needs_review" else "blocked")), warnings=tag_warnings,
                         consequences=(f.changed_count ~ " tag field" ~ ("s" if f.changed_count != 1 else "") ~ " will be written on the owning file server. The write is audited and reversible."),
                         eligibility_reason=("Excluded from bulk: would blank an existing value." if f.has_blanking else "Eligible after the server revalidates current tags and queue state.") %}

@@ -421,7 +421,7 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
     )
     row = _build_changes_review_row(proposal, set(), lambda _p: "digest")  # type: ignore[arg-type]
     assert row["status"] == expected_bucket
-    assert _ROW_STATE_FOR_STATUS[status] == {ProposalStatus.REJECTED: "skipped"}.get(status, status.value)
+    assert _ROW_STATE_FOR_STATUS[status] == {ProposalStatus.REJECTED: "rejected"}.get(status, status.value)
 
 
 async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review(

@@ -9,7 +9,7 @@ import uuid
 
 from bs4 import BeautifulSoup
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 import phaze
 from phaze.models.analysis import AnalysisWindow
@@ -182,6 +182,77 @@ async def test_undo_proposal(client: AsyncClient, session: AsyncSession) -> None
     updated = await session.get(RenameProposal, proposal.id)
     assert updated is not None
     assert updated.status == ProposalStatus.PENDING
+
+
+async def _reviewed_digest(session: AsyncSession, proposal_id: uuid.UUID) -> str:
+    from sqlalchemy.orm import selectinload
+
+    row = (
+        await session.execute(select(RenameProposal).options(selectinload(RenameProposal.file)).where(RenameProposal.id == proposal_id))
+    ).scalar_one()
+    return proposal_review_digest(row)
+
+
+@pytest.mark.asyncio
+async def test_repeat_approve_of_the_reviewed_content_is_a_harmless_200(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-ggrx5: a double click re-sends the same Approve; the row is already APPROVED with the content the operator saw."""
+    proposal = await create_test_proposal(session)
+    data = {"expected_updated_at": proposal.updated_at.isoformat(), "content_digest": await _reviewed_digest(session, proposal.id)}
+    first = await client.patch(f"/proposals/{proposal.id}/approve", data=data)
+    second = await client.patch(f"/proposals/{proposal.id}/approve", data=data)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert f'id="rename-row-{proposal.id}"' in second.text
+    assert "approved" in second.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_repeat_approve_of_content_another_tab_changed_is_still_refused(client: AsyncClient, session: AsyncSession) -> None:
+    """Tab A reviewed the old name; tab B undid, edited and approved again. Tab A's Approve must not succeed for a name it never saw."""
+    proposal = await create_test_proposal(session)
+    tab_a = {"expected_updated_at": proposal.updated_at.isoformat(), "content_digest": await _reviewed_digest(session, proposal.id)}
+    assert (await client.patch(f"/proposals/{proposal.id}/approve", data=tab_a)).status_code == 200
+    assert (await client.patch(f"/proposals/{proposal.id}/undo")).status_code == 200
+    await session.execute(update(RenameProposal).where(RenameProposal.id == proposal.id).values(proposed_filename="Artist - Track C (tab B).mp3"))
+    await session.commit()
+    session.expire_all()
+    await session.refresh(proposal)
+    tab_b = {"expected_updated_at": proposal.updated_at.isoformat(), "content_digest": await _reviewed_digest(session, proposal.id)}
+    assert (await client.patch(f"/proposals/{proposal.id}/approve", data=tab_b)).status_code == 200
+    stale = await client.patch(f"/proposals/{proposal.id}/approve", data=tab_a)
+    assert stale.status_code == 409
+    assert "changed" in stale.json()["detail"]
+    no_digest = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": tab_a["expected_updated_at"]})
+    assert no_digest.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_repeat_approve_of_an_executing_proposal_is_still_refused(client: AsyncClient, session: AsyncSession) -> None:
+    proposal = await create_test_proposal(session, status=ProposalStatus.EXECUTING)
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_repeat_reject_is_a_harmless_200(client: AsyncClient, session: AsyncSession) -> None:
+    proposal = await create_test_proposal(session)
+    token = {"expected_updated_at": proposal.updated_at.isoformat()}
+    assert (await client.patch(f"/proposals/{proposal.id}/reject", data=token)).status_code == 200
+    again = await client.patch(f"/proposals/{proposal.id}/reject", data=token)
+    assert again.status_code == 200
+    assert "rejected" in again.text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("facet", "message"), [("filename", "Filename cannot be empty"), ("path", "Folder cannot be empty")])
+@pytest.mark.parametrize("value", ["", "   "])
+async def test_edit_with_an_empty_value_is_one_plain_400_not_a_validation_list(
+    client: AsyncClient, session: AsyncSession, facet: str, message: str, value: str
+) -> None:
+    proposal = await create_test_proposal(session)
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": value, "facet": facet})
+    assert response.status_code == 400
+    assert response.json()["detail"] == message
 
 
 @pytest.mark.asyncio
@@ -939,7 +1010,7 @@ async def test_edit_rejects_whitespace_only_value(client: AsyncClient, session: 
         data={"proposed": "   ", "facet": "filename"},
     )
     assert response.status_code == 400
-    assert response.json()["detail"] == "Proposed value must not be empty"
+    assert response.json()["detail"] == "Filename cannot be empty"
 
     updated = await session.get(RenameProposal, proposal.id)
     assert updated is not None
@@ -976,7 +1047,7 @@ async def test_edit_path_facet_all_slashes_is_rejected(client: AsyncClient, sess
         data={"proposed": "///", "facet": "path"},
     )
     assert response.status_code == 400
-    assert response.json()["detail"] == "Proposed path must not be empty"
+    assert response.json()["detail"] == "Folder cannot be empty"
 
     updated = await session.get(RenameProposal, proposal.id)
     assert updated is not None
@@ -1061,7 +1132,7 @@ async def test_a_dangling_row_stem_no_longer_selects_its_own_shape(client: Async
     assert response.status_code == 200
     assert f'id="move-row-{proposal.id}"' not in response.text
     assert f'id="rename-row-{proposal.id}"' in response.text
-    assert "skipped" in response.text
+    assert "rejected" in response.text.lower()
 
 
 @pytest.mark.asyncio
