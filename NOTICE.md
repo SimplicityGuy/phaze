@@ -107,6 +107,76 @@ architectures phaze uses:
   copyright Music Technology Group, Universitat Pompeu Fabra 2019; the ISC text is reproduced in that file.
 - The file names no upstream work for the EffNet architecture.
 
+## UI files phaze serves itself
+
+The browser UI loads the files below from `src/phaze/static/vendor/`, not from a CDN (CLAUDE.md, "Vendored UI
+files"). Each one is a third-party component with its own licence. `Dockerfile` and `Dockerfile.agent-arm64` both
+copy the whole `src/` tree, and `.dockerignore` does not exclude the vendor directory, so all three published
+images contain these files; `Dockerfile.job` inherits them from the amd64 image.
+
+The two tables below were read from the files as they are in the tree on **2026-12-26**. They are kept in step with
+the byte pins in `tests/shared/core/test_vendored_assets.py` by `tests/shared/core/test_notice_vendored_files.py`:
+a vendored file or licence text that is added, removed, or changes version or bytes without a row here fails that
+test.
+
+### Files
+
+| File (under `src/phaze/static/vendor/`) | Library | Version | Licence text |
+|---|---|---|---|
+| `alpinejs-3.15.12.min.js` | alpinejs | 3.15.12 | `licenses/alpinejs.txt` |
+| `alpinejs-focus-3.15.12.min.js` | @alpinejs/focus | 3.15.12 | `licenses/alpinejs-focus.txt` |
+| `htmx-2.0.10.min.js` | htmx | 2.0.10 | `licenses/htmx.txt` |
+| `htmx-ext-sse-2.2.4.js` | htmx-ext-sse | 2.2.4 | `licenses/htmx-ext-sse.txt` |
+| `fonts/fonts.css` | Inter + Jura stylesheet | 2026-12-15 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa0ZL7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1ZL7.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa1pL7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa25L7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa2JL7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa2ZL7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/UcC73FwrK3iLTeHuS_nVMrMxCp50SjIa2pL7SUc.woff2` | Inter | v21 | `licenses/inter-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXYxJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXcBJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXcRJUQ.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXcdJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXchJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXclJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXcpJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+| `fonts/z7NbdRfiaC4VXctJURRD.woff2` | Jura | v34 | `licenses/jura-OFL.txt` |
+
+The `fonts/` stylesheet is the Google Fonts CSS for the two families, with each `url()` pointed at a woff2 file
+beside it. The woff2 files are the Inter and Jura faces that stylesheet names.
+
+### Licence texts
+
+| Licence text | Licence named in the file | Copyright line in the file | SHA-256 of the licence text |
+|---|---|---|---|
+| `licenses/alpinejs-focus.txt` | MIT, for three works (see below) | Copyright © 2019-2025 Caleb Porzio and contributors (@alpinejs/focus); Copyright (c) 2015-2016 David Clark (focus-trap); Copyright (c) 2015 David Clark (tabbable) | b773644c1d1a73f73a1187dc3e9da4dfe6aea89bd83b3a73dc19cfce23b63e7c |
+| `licenses/alpinejs.txt` | MIT | Copyright © 2019-2025 Caleb Porzio and contributors | 5b37296a686d99782de38dc965853680ae1e2c840fd7190beea9f74abe127162 |
+| `licenses/htmx-ext-sse.txt` | BSD Zero Clause License | Copyright (c) 2023, Alexander Petros | 8c9277e18138e2da91de86c620f7e7b80fa9a0353fb3688d45ee6dfa2263dff3 |
+| `licenses/htmx.txt` | Zero-Clause BSD | none in the file | 08fee72a0d13bbd429ae27d80ed5096f8c11fe56739da4092aa68a1f0867881e |
+| `licenses/inter-OFL.txt` | SIL Open Font License, Version 1.1 | Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter) | 5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57 |
+| `licenses/jura-OFL.txt` | SIL Open Font License, Version 1.1 | Copyright 2019 The Jura Project Authors (https://github.com/ossobuffo/jura) | 54d85ef76f1fcf89671e196a9bca6b02683c68277caa89d89ff1b63a5fe9c421 |
+
+### What the files say, and what they do not
+
+- **`alpinejs-focus.txt` covers three works.** Its first section is `@alpinejs/focus` 3.15.12. Its second and third
+  sections are focus-trap 8.0.0 and tabbable 6.4.0, both MIT, and the version numbers there are the ones the licence
+  text itself gives. The minified file contains the focus-trap and tabbable code. It also contains a regenerator-runtime
+  notice (Copyright (c) 2014-present, Facebook, Inc., MIT). The header of `alpinejs-focus.txt` mentions that notice,
+  but the file reproduces only the three MIT texts above, not the regenerator-runtime MIT text. The versions of
+  focus-trap and tabbable were not checked against their npm packages.
+- **The version is in the file for two of the four scripts only.** htmx 2.0.10 prints `version:"2.0.10"` and Alpine
+  3.15.12 prints `version:"3.15.12"`. For `htmx-ext-sse` 2.2.4 and `@alpinejs/focus` 3.15.12 the version comes from the
+  pin and the licence text alone.
+- **`htmx.txt` has no copyright line.** It is the Zero-Clause BSD text with a header that names the npm package. The
+  copyright holder is therefore not recorded in this repository's copy.
+- **The font licences name the font projects, not the woff2 files.** The two OFL texts name Inter and Jura. This section
+  does not read the name tables inside the woff2 files.
+
+This section records what the files say. It makes no legal conclusion about whether these licences permit phaze's
+use, and it does not relicense anything.
+
 ## Open questions
 
 These are recorded for the operator and are not resolved here.
