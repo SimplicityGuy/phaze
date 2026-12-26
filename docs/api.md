@@ -188,7 +188,7 @@ Only **terminal** scans (`completed` / `failed`) are deletable; the delete runs 
 | PATCH  | `/proposals/{id}/undo`        | Revert to pending                  |
 | GET    | `/proposals/{id}/detail`      | Expanded detail panel              |
 | GET    | `/proposals/{id}/timeline`    | Windowed multi-lane analysis timeline |
-| PATCH  | `/proposals/{id}/edit`        | Inline-edit a pending proposal's filename/path |
+| PATCH  | `/proposals/{id}/edit`        | Save a pending proposal's new filename and destination folder in one write (`proposed_filename`, `proposed_path` relative to the scan root, empty = rename in place, and the loaded `expected_updated_at`; a row changed since is refused) |
 | PATCH  | `/proposals/bulk`             | Bulk approve/reject — the live Changes Review bulk path (`action=approve_eligible\|reject` over selected `review_tokens`) |
 
 > **Removed:** `PATCH /proposals/bulk-approve-high-confidence`. The

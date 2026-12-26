@@ -36,7 +36,12 @@
      * undo_method    -- the UNDO verb, templated in BOTH the pending and the approved/lifecycle
                          branch (phaze-ldaq) so the tag facet's POST-only /tags/{id}/undo route
                          works from either row state; rename/move pass none and stay defaulted patch.
-     * edit_facet     -- "filename" or "path"; posted as the hidden `facet` field on SAVE EDIT.
+     * edit_filename / edit_folder / edit_root -- (phaze-ijym2) what EDIT prefills: the proposed name, the
+                         RELATIVE proposed folder ("" for a rename in place) and the scan root it is
+                         relative to, shown as fixed text (None when no root contains the file). SAVE EDIT
+                         sends both inputs and this render's updated_at in one request; an empty folder
+                         is stored as NULL. A caller that passes no edit_folder (the Tag facet) gets no
+                         folder input.
      * row_state      -- "pending" (default) shows Approve/Edit/Reject; "approved"/"applied" show the
                          emerald lifecycle word + a neutral UNDO (Pattern 6); "executing"
                          (phaze-jm3z5) and "queued" show a neutral word and no UNDO. get_pending_proposal_rows
@@ -87,16 +92,25 @@
 <div id="{{ row_id_prefix }}-{{ pid }}"
      data-review-row tabindex="-1"
      class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
-     x-data='{ editing:false, proposalError:null, proposalRefused(event) {
+     x-data='{ editing:false, proposalError:null, fieldErrors:{}, proposalRefused(event) {
         // phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the
         // route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence.
-        let detail = null;
-        try { detail = JSON.parse(event.detail.xhr.responseText).detail; } catch { detail = null; }
+        // phaze-ijym2: a refused Save also names its fields (`fields.filename` / `fields.folder`); those sentences go beside their
+        // inputs, which keep what was typed (htmx swaps nothing on a 4xx), instead of into the row-level line.
+        let body = null;
+        try { body = JSON.parse(event.detail.xhr.responseText); } catch { body = null; }
+        const detail = body && body.detail;
+        const fields = body && body.fields && typeof body.fields === "object" ? body.fields : {};
+        this.fieldErrors = { filename: typeof fields.filename === "string" ? fields.filename : "", folder: typeof fields.folder === "string" ? fields.folder : "" };
+        // proposalError is still set when a field is named, which also keeps the generic shell failure box away (action_feedback.html);
+        // the row-level line just stays hidden then, so one refusal is shown once, beside its field.
         this.proposalError = typeof detail === "string" && detail ? detail : "Review could not be confirmed. Refresh review evidence before trying again.";
      },
      discardEdit() {
         this.editing = false;
-        this.val = {{ after|tojson }};
+        this.name = {{ (edit_filename if edit_filename is defined else after)|tojson }};
+        this.folder = {{ (edit_folder | default(""))|tojson }};
+        this.fieldErrors = {};
         this.$nextTick(() => this.$root.focus());
      }{% if live_bulk_eligibility | default(false) %},
      bulkFloor() { return typeof threshold === "undefined" ? {{ bulk_threshold }} : threshold; },
@@ -113,7 +127,7 @@
         return {{ bulk_collision | tojson }} === null
             ? "Confidence meets " + this.bulkFloor() + "%; preview must confirm destinations and reviewed versions."
             : "Eligible for selected bulk approval at " + this.bulkFloor() + "%.";
-     }{% endif %}, val:{{ after|tojson }}{% if _tag_approval %}, tagApprovalStale:false, tagApprovalError:false{% endif %} }'
+     }{% endif %}, name:{{ (edit_filename if edit_filename is defined else after)|tojson }}, folder:{{ (edit_folder | default(""))|tojson }}{% if _tag_approval %}, tagApprovalStale:false, tagApprovalError:false{% endif %} }'
      {% if not _tag_approval %}
      @htmx:response-error.camel="proposalRefused($event)"
      {% endif %}
@@ -187,15 +201,16 @@
         </div>
         {% if show_edit|default(true) %}
         <div class="flex gap-1.5 shrink-0 max-sm:grid max-sm:grid-cols-2 max-sm:gap-3 sm:ml-4" x-show="editing">
-            {# SAVE EDIT targets ONLY its own row (R-6); hx-include pulls this row's `proposed` + `facet` inputs. #}
-            <button type="button" hx-patch="{{ edit_url }}" hx-include="#{{ row_id_prefix }}-{{ pid }}" hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" class="{{ _primary }}">SAVE EDIT</button>
+            {# SAVE EDIT targets ONLY its own row (R-6); hx-include pulls this row's name and folder inputs, and hx-vals the version
+               the row was loaded at (phaze-ijym2), so an edit against a row changed since is refused. #}
+            <button type="button" data-review-action="save-edit" hx-patch="{{ edit_url }}" hx-include="#{{ row_id_prefix }}-{{ pid }}" hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}' hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _primary }}">SAVE EDIT</button>
             <button type="button" @click="discardEdit()" class="{{ _sec }}">DISCARD</button>
         </div>
         {% endif %}
         {% endif %}
     </div>
     {% if not _tag_approval %}
-    <p role="alert" x-show="proposalError" x-cloak x-text="proposalError" class="mt-2 text-xs text-danger"></p>
+    <p role="alert" x-show="proposalError && !fieldErrors.filename && !fieldErrors.folder" x-cloak x-text="proposalError" class="mt-2 text-xs text-danger"></p>
     {% endif %}
     {% if _tag_approval %}
     {# Refusals replace only this local feedback, leaving the reviewed token, sibling edits and selections intact. #}
@@ -218,8 +233,14 @@
         <template x-if="!editing">{{ diff_value(after, _segments.after) }}</template>
         {% if show_edit|default(true) %}
         <template x-if="editing">
-            <input x-ref="edit" x-model="val" name="proposed"
-                   class="w-full rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
+            <div class="min-w-0">
+                {# form= points away from the Changes Review bulk form, so htmx (which sends the enclosing form) and a bulk submit never pick up
+                   this row's edit inputs; SAVE EDIT's hx-include sends them, and only them. #}
+                <input x-ref="edit" x-model="name" name="proposed_filename" form="{{ row_id_prefix }}-{{ pid }}-edit" aria-label="New file name"
+                       :aria-invalid="fieldErrors.filename ? 'true' : 'false'" aria-describedby="edit-filename-error-{{ pid }}"
+                       class="w-full rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
+                <p id="edit-filename-error-{{ pid }}" role="alert" x-show="fieldErrors.filename" x-text="fieldErrors.filename" class="mt-1 text-xs text-danger"></p>
+            </div>
         </template>
         {% endif %}
     </div>
@@ -230,7 +251,27 @@
         <div class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:items-center sm:gap-3">
             {{ diff_value(secondary_before, _secondary_segments.before, removed=true) }}
             <span class="text-muted ">&rarr;</span>
+            {% if show_edit|default(true) and edit_folder is defined %}
+            {# x-show, not x-if: the destination stays in the server-rendered row for every reader, editing or not. #}
+            <div class="min-w-0" x-show="!editing">{{ diff_value(secondary_after, _secondary_segments.after) }}</div>
+            {# phaze-ijym2: the folder is edited RELATIVE to the scan root, which is fixed text; empty means rename in place. #}
+            <template x-if="editing">
+                <div class="min-w-0">
+                    {# A scan root can be far longer than the column (a 69-character root is ~500 px of mono text). On a phone it gets its own
+                       line above the input; wider, it stays inline but shrinks and wraps, and the input never drops below 9.5rem. #}
+                    <div class="flex min-w-0 flex-col gap-1 font-mono sm:flex-row sm:items-center">
+                        <span data-edit-root class="min-w-0 break-all text-muted">{{ (edit_root ~ "/") if edit_root else "(scan root)/" }}</span>
+                        <input x-model="folder" name="proposed_path" form="{{ row_id_prefix }}-{{ pid }}-edit" aria-label="Destination folder, relative to {{ edit_root or 'the scan root' }}"
+                               :aria-invalid="fieldErrors.folder ? 'true' : 'false'" aria-describedby="edit-folder-hint-{{ pid }} edit-folder-error-{{ pid }}"
+                               class="w-full min-w-[9.5rem] flex-1 rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
+                    </div>
+                    <p id="edit-folder-hint-{{ pid }}" class="mt-1 text-xs text-muted">Leave empty to rename in place: the file stays in its current folder.</p>
+                    <p id="edit-folder-error-{{ pid }}" role="alert" x-show="fieldErrors.folder" x-text="fieldErrors.folder" class="mt-1 text-xs text-danger"></p>
+                </div>
+            </template>
+            {% else %}
             {{ diff_value(secondary_after, _secondary_segments.after) }}
+            {% endif %}
         </div>
     </div>
     {% endif %}
@@ -273,9 +314,5 @@
     </p>
     {% elif eligibility_reason is defined and eligibility_reason and not eligibility_reason.startswith("Eligible") %}
     <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>
-    {% endif %}
-    {% if show_edit|default(true) %}
-    {# Hidden facet field -- SAVE EDIT posts it so the endpoint edits proposed_filename vs proposed_path. #}
-    <input type="hidden" name="facet" value="{{ edit_facet }}">
     {% endif %}
 </div>

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import enum
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from sqlalchemy import ARRAY, DateTime, bindparam, case, column, func, or_, select, update, values
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
@@ -76,6 +77,20 @@ class ProposalStaleWriteError(Exception):
     def __init__(self, proposal_id: str) -> None:
         super().__init__(f"proposal {proposal_id} changed since it was loaded -- reload to re-review")
         self.proposal_id = proposal_id
+
+
+class _ClearField(enum.Enum):
+    """The one value of :data:`CLEAR_FIELD`."""
+
+    CLEAR = "clear"
+
+
+CLEAR_FIELD: Final = _ClearField.CLEAR
+"""Pass as ``proposed_path`` to :func:`update_proposal_fields` to store NULL ("rename in place", phaze-ijym2).
+
+``None`` there means "not supplied, leave the column alone" -- the meaning every caller already relied
+on -- so clearing the folder needs a value of its own rather than a reinterpreted ``None``.
+"""
 
 
 class ProposalEditRefusedError(Exception):
@@ -841,8 +856,9 @@ async def update_proposal_fields(
     proposal_id: uuid_mod.UUID,
     *,
     proposed_filename: str | None = None,
-    proposed_path: str | None = None,
+    proposed_path: str | Literal[_ClearField.CLEAR] | None = None,
     allowed_from: Iterable[ProposalStatus] | None = None,
+    expected_updated_at: datetime_mod.datetime | None = None,
 ) -> RenameProposal | None:
     """Persist an operator edit to a proposal's ``proposed_filename`` / ``proposed_path`` (D-05).
 
@@ -850,6 +866,9 @@ async def update_proposal_fields(
     provided Text field(s) instead of ``.status``. The row keeps its status (edit is pre-approve --
     no status change) and the LLM is NOT re-run. Keeps the re-select-with-``selectinload(file)``
     tail so the returned row can render its diff. Returns ``None`` if the proposal does not exist.
+
+    A field left ``None`` is not written. ``proposed_path=CLEAR_FIELD`` writes NULL, which means
+    "rename in place" (phaze-ijym2); an empty string is never stored.
 
     phaze-3tj4: ``allowed_from`` gates the edit to the given from-states, evaluated INSIDE the
     UPDATE's WHERE clause. The docstring's long-claimed "the row stays PENDING (edit is pre-approve)"
@@ -863,22 +882,33 @@ async def update_proposal_fields(
     :class:`ProposalTransitionError`. An edit has no "attempted status" to name -- reusing the
     status-transition error meant passing the row's current status as both arguments, producing a
     409 detail like "illegal transition approved -> approved".
+
+    phaze-ijym2: ``expected_updated_at`` is folded into the SAME WHERE clause, as
+    :func:`update_proposal_status` does for Approve, so an edit typed against a version of the row
+    that has since changed (another tab's save, a re-proposal) matches nothing and raises
+    :class:`ProposalStaleWriteError` instead of overwriting what the operator never saw. The status
+    refusal is checked first: a row that is no longer editable says so, whatever its version.
     """
     values: dict[str, Any] = {}
     if proposed_filename is not None:
         values["proposed_filename"] = proposed_filename
-    if proposed_path is not None:
+    if proposed_path is CLEAR_FIELD:
+        values["proposed_path"] = None
+    elif proposed_path is not None:
         values["proposed_path"] = proposed_path
 
     stmt = update(RenameProposal).where(RenameProposal.id == proposal_id)
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
+    if expected_updated_at is not None:
+        stmt = stmt.where(RenameProposal.updated_at == expected_updated_at)
     stmt = stmt.values(**values)
     cursor_result: Any = await session.execute(stmt)
     await session.commit()
 
     if int(cursor_result.rowcount) == 0:
-        # No row matched: 404 (proposal gone) vs 409 (status outside allowed_from).
+        # No row matched: 404 (proposal gone), 409 (status outside allowed_from), or 409 (changed
+        # since the caller's token was minted).
         # phaze-5x8za: nested selectinload alongside the file -- ONE extra statement for this
         # single row, never a per-row query -- so a 409 refusal can still render its glyph.
         current = await session.execute(
@@ -889,9 +919,12 @@ async def update_proposal_fields(
         proposal = current.scalar_one_or_none()
         if proposal is None:
             return None
-        if allowed_from is not None:
+        if allowed_from is not None and proposal.status not in {s.value for s in allowed_from}:
             raise ProposalEditRefusedError(proposal.status)
-        return proposal
+        # The row exists and may be edited, yet nothing was written: its version no longer matches the
+        # caller's token, or it changed between the UPDATE and this read. Either way it changed since
+        # it was loaded, and reporting the unwritten row as a success would hide that.
+        raise ProposalStaleWriteError(str(proposal_id))
 
     # Re-fetch with selectinload to ensure the file relationship is available for the row render
     # (session.refresh does not honor selectinload on lazy='raise' relationships).

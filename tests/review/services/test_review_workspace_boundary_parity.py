@@ -57,7 +57,11 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     # phaze-vecbf: the additive violations channel is empty for these valid destinations.
     assert all(row["violations"] == [] for row in actual.rows)
     original_rows = [
-        {key: value for key, value in row.items() if key not in {"other_warnings", "violations", "reason", "extension_change", "destination_display"}}
+        {
+            key: value
+            for key, value in row.items()
+            if key not in {"other_warnings", "violations", "reason", "extension_change", "destination_display", "scan_root"}
+        }
         for row in actual.rows
     ]
     assert actual._replace(rows=original_rows) == expected

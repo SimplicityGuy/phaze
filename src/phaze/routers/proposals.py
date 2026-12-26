@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 import uuid
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import StringConstraints
 from sqlalchemy import select
@@ -30,7 +30,7 @@ from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_frag
 from phaze.routers.shell import build_changes_review_context
 from phaze.routers.view_state import ListViewState
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
-from phaze.services.collision import get_review_collision_ids
+from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import (
     describe_violations,
@@ -40,6 +40,7 @@ from phaze.services.destination_validation import (
     validate_proposed_path,
 )
 from phaze.services.proposal_queries import (
+    CLEAR_FIELD,
     ProposalEditRefusedError,
     ProposalPendingConflictError,
     ProposalReviewToken,
@@ -55,11 +56,13 @@ from phaze.services.proposal_queries import (
     update_proposal_status,
 )
 from phaze.services.review_changes import (
+    COLLISION_CONFLICT_MESSAGE,
     _changes_review_warnings,
     agent_scan_roots,
     destination_violation_messages,
     extension_change_for,
     proposal_reason,
+    scan_root_text,
 )
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
@@ -244,7 +247,7 @@ def _diff_row_context(
     consumer now is :func:`_diff_row_response`, which swaps the row it was targeted at.
     """
     file_record = proposal.file
-    before, after, edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet, scan_roots)
+    before, after, _edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet, scan_roots)
     pid = proposal.id
     threshold_query = f"?threshold={threshold}" if threshold != 90 else ""
     violations = destination_violation_messages(proposal)
@@ -259,7 +262,10 @@ def _diff_row_context(
         "reject_url": f"/proposals/{pid}/reject{threshold_query}",
         "undo_url": f"/proposals/{pid}/undo{threshold_query}",
         "edit_url": f"/proposals/{pid}/edit{threshold_query}",
-        "edit_facet": edit_facet,
+        # phaze-ijym2: Edit changes the name and the RELATIVE folder together; the scan root is shown as fixed text.
+        "edit_filename": proposal.proposed_filename,
+        "edit_folder": proposal.proposed_path or "",
+        "edit_root": scan_root_text(proposal, scan_roots),
         "row_state": row_state,
         "confidence": proposal.confidence,
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
@@ -294,18 +300,33 @@ def _diff_row_context(
 
 
 async def _diff_row_response(
-    request: Request, session: AsyncSession, proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90
+    request: Request,
+    session: AsyncSession,
+    proposal: RenameProposal,
+    row_id_prefix: str,
+    facet: str,
+    row_state: str,
+    *,
+    threshold: int = 90,
+    collides: bool | None = None,
 ) -> HTMLResponse:
     """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
 
     phaze-5xnfk: the owning agent's scan roots are read here so the swapped row names its destination's root
     the way the page render does.
+
+    phaze-ijym2: ``collides`` is this row's answer from :func:`review_collides`, for a response that has
+    just changed the row's destination (an edit). ``None`` (every other swap) means no collision proof
+    was gathered, and the row says nothing about conflicts, as before.
     """
     roots = await agent_scan_roots(session, {proposal.file.agent_id})
     context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()))
+    if collides:
+        context["conflicts"] = [COLLISION_CONFLICT_MESSAGE]
+        context["show_approve"] = False
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
         context["live_bulk_eligibility"] = True
-        context["bulk_collision"] = None  # A row swap has no current population collision proof.
+        context["bulk_collision"] = collides  # None: a swap that gathered no population collision proof.
         context["bulk_threshold"] = threshold
         context["warnings"] = _changes_review_warnings(proposal, threshold=threshold, include_confidence=False)
     context["request"] = request
@@ -541,34 +562,42 @@ async def proposal_timeline(
     )
 
 
-def _validate_proposed_value(proposed: str, *, is_path: bool, source_name: str) -> str:
-    """Validate + normalize an operator-edited ``proposed`` value (D-05, T-60-02, phaze-vecbf).
+_EDIT_FIELD_LABELS: dict[str, str] = {"filename": "Filename", "folder": "Folder"}
 
-    Whitespace around the value is dropped, and a folder loses its trailing ``/`` and doubled ``//``.
-    Everything else is checked as typed by the one destination validator
-    (:mod:`phaze.services.destination_validation`) for the facet being edited, and every broken rule
-    is named in the ``400``: a hostile or mistaken edit never reaches the row a later move consumes.
-    A leading ``/`` is refused rather than stripped (review R5 F3: ``/etc/cron.d`` used to be stored
-    as the relative ``etc/cron.d`` with no notice). Only the edited facet is checked, so an operator
-    can repair a stored proposal one field at a time.
+
+def _normalize_folder(proposed_path: str) -> str | None:
+    """The folder an operator typed, as it would be stored; ``None`` for an empty one (rename in place).
+
+    Whitespace around the value is dropped, and a relative folder loses its trailing ``/`` and doubled
+    ``//``. A value starting with ``/`` (or ``\\``) is kept as typed so the validator refuses it as
+    absolute: review R5 F3 found ``/etc/cron.d`` stored as the relative ``etc/cron.d`` with no notice,
+    and ``///`` must not quietly become "rename in place".
     """
-    value = proposed.strip()
+    value = proposed_path.strip()
     if not value:
-        # phaze-ggrx5: the name an operator sees is "Filename"/"Folder", not "Proposed value". The edit route's `proposed` field defaults to ""
-        # so a blank box reaches here: with a required Form field FastAPI answered 422 with a LIST of errors, which the row showed as "[object Object]".
-        raise HTTPException(status_code=400, detail="Folder cannot be empty" if is_path else "Filename cannot be empty")
-    if is_path:
-        value = value.rstrip("/")
-        while "//" in value:
-            value = value.replace("//", "/")
-        if not value:
-            raise HTTPException(status_code=400, detail="Folder cannot be empty")
-        violations = validate_proposed_path(value)
-    else:
-        violations = validate_proposed_filename(value, source_name)
-    if violations:
-        raise HTTPException(status_code=400, detail=describe_violations(violations))
+        return None
+    if value.startswith(("/", "\\")):
+        return value
+    value = value.rstrip("/")
+    while "//" in value:
+        value = value.replace("//", "/")
     return value
+
+
+def _edit_violations(filename: str, folder: str | None, source_name: str) -> dict[str, str]:
+    """Each edited field that breaks a rule, mapped to the sentences of the rules it breaks (phaze-vecbf, phaze-ijym2).
+
+    Both fields go through the one destination validator (:mod:`phaze.services.destination_validation`)
+    before anything is written, so an edit is stored whole or not at all.
+    """
+    found: dict[str, str] = {}
+    name_violations = validate_proposed_filename(filename, source_name)
+    if name_violations:
+        found["filename"] = describe_violations(name_violations)
+    folder_violations = validate_proposed_path(folder)
+    if folder_violations:
+        found["folder"] = describe_violations(folder_violations)
+    return found
 
 
 async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> tuple[str, str | None, str] | None:
@@ -588,50 +617,87 @@ async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> 
     return None if row is None else (row[0], row[1], row[2])
 
 
-@router.patch("/{proposal_id}/edit", response_class=HTMLResponse, description="Persist an operator edit to a proposal BEFORE approve.")
+@router.patch("/{proposal_id}/edit", response_class=HTMLResponse, description="Save an operator edit of a proposal's name and folder BEFORE approve.")
 async def edit_proposal(
     request: Request,
     proposal_id: uuid.UUID,
-    proposed: str = Form(default=""),
-    facet: str = Form("filename"),
+    proposed_filename: str | None = Form(default=None),
+    proposed_path: str | None = Form(default=None),
+    expected_updated_at: str | None = Form(default=None),
     session: AsyncSession = Depends(get_session),
     threshold: int = Query(default=90, ge=90, le=99),
-) -> HTMLResponse:
-    """REVIEW-01 (D-05): persist an operator edit to a proposal BEFORE approve.
+) -> Response:
+    """REVIEW-01 (D-05), phaze-ijym2: save the edited file name AND destination folder in one write.
 
-    Thin write over the persisted row -- validates the edited value (T-60-02) then updates
-    ``proposed_filename`` (``facet="filename"``) or ``proposed_path`` (``facet="path"``). The row
-    stays PENDING and the LLM is NOT re-run (generation logic untouched). Returns only the row
-    markup so ``hx-swap="outerHTML"`` replaces just that row (R-6). Plan 60-02 re-points this at the
-    shared ``pipeline/partials/_diff_row.html`` partial; until then the existing proposals row
-    partial keeps this endpoint's own test green.
+    Both values are validated first; if either breaks a rule, neither is written and the ``400``
+    names the field (``Filename:`` / ``Folder:``) in ``detail``, with each field's sentences under
+    ``fields`` so the row can show them beside the input. An empty folder stores NULL, "rename in
+    place", never ``""``. ``expected_updated_at`` is the row's version when the page loaded, as
+    Approve sends it; it is required, and folded into the UPDATE, so an edit typed against a row
+    that has changed since is refused (409) instead of overwriting what the operator never saw.
+
+    The row stays PENDING and the LLM is NOT re-run. The response is the row itself
+    (``hx-swap="outerHTML"``, R-6), carrying the row's new version and digest so the next Save or
+    Approve is accepted, and the destination conflict the edit created or cleared.
     """
-    is_path = facet == "path"
+    parsed_updated_at = _parse_updated_at_token(expected_updated_at)
+    if parsed_updated_at is None:
+        raise HTTPException(status_code=400, detail="A loaded proposal version is required")
+    # Both fields are always sent, so a client that leaves the folder out cannot clear it by accident: an empty
+    # folder ("rename in place") has to be asked for. Presence is read off the form itself, because FastAPI hands
+    # an empty form value to the handler as the parameter's default, which would make "" and "not sent" look alike.
+    # Exactly one value per field, too: a row sits inside the Changes Review bulk form, and a second value would be
+    # another row's input, which FastAPI would silently pick over this row's own (the last value wins).
+    sent = await request.form()
+    malformed = {
+        field: f"{_EDIT_FIELD_LABELS[field]} was not sent." if not sent.getlist(key) else f"{_EDIT_FIELD_LABELS[field]} was sent more than once."
+        for field, key in (("filename", "proposed_filename"), ("folder", "proposed_path"))
+        if len(sent.getlist(key)) != 1
+    }
+    if malformed:
+        return JSONResponse(status_code=400, content={"detail": " ".join(malformed.values()), "fields": malformed})
     stored = await _stored_destination(session, proposal_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    value = _validate_proposed_value(proposed, is_path=is_path, source_name=source_name_of(stored[2]))
+    filename = (proposed_filename or "").strip()
+    folder = _normalize_folder(proposed_path or "")
+    violations = _edit_violations(filename, folder, source_name_of(stored[2]))
+    if violations:
+        detail = " ".join(f"{_EDIT_FIELD_LABELS[field]}: {message}" for field, message in violations.items())
+        return JSONResponse(status_code=400, content={"detail": detail, "fields": violations})
     # phaze-3tj4: edits are only legal on PENDING rows. Without this guard an edit that lands after
     # a concurrent approval rewrote the proposed_path an APPROVED row feeds into execution_dispatch,
     # redirecting a reviewed move to an unreviewed destination (and edits to terminal EXECUTED/FAILED
-    # rows corrupted the historical record). update_proposal_fields now evaluates the from-state
-    # inside the UPDATE and raises ProposalEditRefusedError (phaze-3mru), which we translate to 409.
+    # rows corrupted the historical record). update_proposal_fields evaluates the from-state and the
+    # loaded version inside the UPDATE and raises ProposalEditRefusedError (phaze-3mru) or
+    # ProposalStaleWriteError (phaze-ijym2), both 409 with different words.
     try:
-        if is_path:
-            proposal = await update_proposal_fields(session, proposal_id, proposed_path=value, allowed_from=_APPROVE_REJECT_FROM)
-        else:
-            proposal = await update_proposal_fields(session, proposal_id, proposed_filename=value, allowed_from=_APPROVE_REJECT_FROM)
+        proposal = await update_proposal_fields(
+            session,
+            proposal_id,
+            proposed_filename=filename,
+            proposed_path=CLEAR_FIELD if folder is None else folder,
+            allowed_from=_APPROVE_REJECT_FROM,
+            expected_updated_at=parsed_updated_at,
+        )
     except ProposalEditRefusedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProposalStaleWriteError as exc:
+        raise HTTPException(
+            status_code=409, detail="This proposal changed since you loaded it. Refresh to see its current name and folder before editing."
+        ) from exc
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    # phaze-3a2j: a v7 diff-row workspace expects the shared _diff_row.html back (the row stays
-    # PENDING with the edited "after" value), not the legacy <tr> proposal_row.html.
-    # phaze-3tj4: derive row_state from the real status rather than hardcoding "pending" so a row is
-    # never re-rendered with pending affordances it no longer has.
     row_id_prefix, facet = _row_target(request, proposal_id)
     return await _diff_row_response(
-        request, session, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)],
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id),
     )
 
 

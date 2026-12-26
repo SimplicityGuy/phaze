@@ -243,16 +243,22 @@ async def test_repeat_reject_is_a_harmless_200(client: AsyncClient, session: Asy
     assert "rejected" in again.text.lower()
 
 
+def _edit_form(proposal: RenameProposal, filename: str, folder: str | None = None) -> dict[str, str]:
+    """The Save form Changes Review sends (phaze-ijym2): both fields and the version the row was loaded at."""
+    return {
+        "proposed_filename": filename,
+        "proposed_path": (proposal.proposed_path or "") if folder is None else folder,
+        "expected_updated_at": proposal.updated_at.isoformat(),
+    }
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("facet", "message"), [("filename", "Filename cannot be empty"), ("path", "Folder cannot be empty")])
 @pytest.mark.parametrize("value", ["", "   "])
-async def test_edit_with_an_empty_value_is_one_plain_400_not_a_validation_list(
-    client: AsyncClient, session: AsyncSession, facet: str, message: str, value: str
-) -> None:
+async def test_edit_with_an_empty_filename_is_one_plain_400_not_a_validation_list(client: AsyncClient, session: AsyncSession, value: str) -> None:
     proposal = await create_test_proposal(session)
-    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": value, "facet": facet})
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data=_edit_form(proposal, value))
     assert response.status_code == 400
-    assert response.json()["detail"] == message
+    assert response.json()["detail"] == "Filename: The file name is empty."
 
 
 @pytest.mark.asyncio
@@ -961,7 +967,7 @@ async def test_edit_from_v7_workspace_returns_diff_row(client: AsyncClient, sess
     proposal = await create_test_proposal(session)
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "Edited Name.mp3", "facet": "filename"},
+        data=_edit_form(proposal, "Edited Name.mp3"),
         headers={"HX-Request": "true", "HX-Target": f"rename-row-{proposal.id}"},
     )
     assert response.status_code == 200
@@ -982,7 +988,7 @@ async def test_edit_on_approved_proposal_returns_409(client: AsyncClient, sessio
     proposal = await create_test_proposal(session, status=ProposalStatus.APPROVED, proposed_path="performances/Reviewed")
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "performances/Unreviewed", "facet": "path"},
+        data=_edit_form(proposal, "Artist - Track.mp3", "performances/Unreviewed"),
     )
     assert response.status_code == 409
     # phaze-3mru: the detail names the refusal, not a self-contradictory "approved -> approved".
@@ -995,7 +1001,7 @@ async def test_edit_on_pending_proposal_succeeds(client: AsyncClient, session: A
     proposal = await create_test_proposal(session, status=ProposalStatus.PENDING)
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "Renamed Track.mp3", "facet": "filename"},
+        data=_edit_form(proposal, "Renamed Track.mp3"),
     )
     assert response.status_code == 200
     assert "Renamed Track.mp3" in response.text
@@ -1007,10 +1013,10 @@ async def test_edit_rejects_whitespace_only_value(client: AsyncClient, session: 
     proposal = await create_test_proposal(session, proposed_filename="Original.mp3")
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "   ", "facet": "filename"},
+        data=_edit_form(proposal, "   "),
     )
     assert response.status_code == 400
-    assert response.json()["detail"] == "Filename cannot be empty"
+    assert response.json()["detail"] == "Filename: The file name is empty."
 
     updated = await session.get(RenameProposal, proposal.id)
     assert updated is not None
@@ -1019,7 +1025,7 @@ async def test_edit_rejects_whitespace_only_value(client: AsyncClient, session: 
 
 @pytest.mark.asyncio
 async def test_edit_path_facet_collapses_double_slashes(client: AsyncClient, session: AsyncSession) -> None:
-    """The path facet drops trailing '/' and collapses '//' (T-60-02).
+    """The edited folder drops trailing '/' and collapses '//' (T-60-02).
 
     phaze-vecbf: a LEADING '/' is no longer stripped -- an absolute folder is refused (review R5 F3),
     see ``test_edit_refuses_each_invalid_value_with_the_named_violation`` in test_destination_boundaries.py.
@@ -1027,7 +1033,7 @@ async def test_edit_path_facet_collapses_double_slashes(client: AsyncClient, ses
     proposal = await create_test_proposal(session, proposed_path="Artist/Event")
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "New Artist//New Event//", "facet": "path"},
+        data=_edit_form(proposal, "Artist - Track.mp3", "New Artist//New Event//"),
     )
     assert response.status_code == 200
 
@@ -1038,16 +1044,14 @@ async def test_edit_path_facet_collapses_double_slashes(client: AsyncClient, ses
 
 @pytest.mark.asyncio
 async def test_edit_path_facet_all_slashes_is_rejected(client: AsyncClient, session: AsyncSession) -> None:
-    """A path facet value that normalizes away to nothing (all slashes) is rejected, not persisted
-    as an empty path.
-    """
+    """A folder of only slashes is refused as absolute (phaze-ijym2), never stored as a rename in place."""
     proposal = await create_test_proposal(session, proposed_path="Artist/Event")
     response = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "///", "facet": "path"},
+        data=_edit_form(proposal, "Artist - Track.mp3", "///"),
     )
     assert response.status_code == 400
-    assert response.json()["detail"] == "Folder cannot be empty"
+    assert "is absolute" in response.json()["fields"]["folder"]
 
     updated = await session.get(RenameProposal, proposal.id)
     assert updated is not None
@@ -1059,7 +1063,7 @@ async def test_edit_not_found_returns_404(client: AsyncClient) -> None:
     """PATCH /proposals/{random_uuid}/edit returns 404, mirroring approve/reject/undo."""
     response = await client.patch(
         f"/proposals/{uuid.uuid4()}/edit",
-        data={"proposed": "Something.mp3", "facet": "filename"},
+        data={"proposed_filename": "Something.mp3", "proposed_path": "", "expected_updated_at": "2026-01-01T00:00:00+00:00"},
     )
     assert response.status_code == 404
 

@@ -49,7 +49,7 @@ async def test_stale_tag_approval_explains_refusal_and_requires_refresh(page: An
     await checkbox.check()
     sibling_row = page.locator(f"#rename-row-{sibling.id}")
     await sibling_row.get_by_role("button", name="EDIT", exact=True).click()
-    await sibling_row.locator('input[name="proposed"]').fill("Unsaved reviewed title.mp3")
+    await sibling_row.locator('input[name="proposed_filename"]').fill("Unsaved reviewed title.mp3")
     row = page.locator(f"#tagwrite-row-{file.id}")
     approve = row.get_by_role("button", name="APPROVE", exact=True)
     old_token = await approve.get_attribute("hx-vals")
@@ -69,7 +69,7 @@ async def test_stale_tag_approval_explains_refusal_and_requires_refresh(page: An
     assert await approve.is_disabled()
     assert await approve.get_attribute("hx-vals") == old_token
     assert await checkbox.is_checked()
-    assert await sibling_row.locator('input[name="proposed"]').input_value() == "Unsaved reviewed title.mp3"
+    assert await sibling_row.locator('input[name="proposed_filename"]').input_value() == "Unsaved reviewed title.mp3"
     assert await row.evaluate("node => node === window.__tagRow")
     assert await seed.session.scalar(select(func.count()).select_from(TagWriteLog)) == 0
 

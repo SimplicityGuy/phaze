@@ -69,18 +69,23 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
     await seed.proposal(filename="typing.mp3")
     await seed.proposal(filename="sibling.mp3")
     await open_shell(page, "/s/rename?status=all")
-    first = await page.locator("[data-review-row]").first.get_attribute("id")
+    first, second = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
     writes: list[Any] = []
     page.on("request", lambda request: writes.append(request) if request.method == "PATCH" else None)
     await page.locator(f"#{first}").focus()
     await page.keyboard.press("e")
-    field = page.locator(f"#{first} input[name=proposed]")
-    await page.wait_for_function("selector => document.querySelector(selector) === document.activeElement", arg=f"#{first} input[name=proposed]")
+    field = page.locator(f"#{first} input[name=proposed_filename]")
+    await page.wait_for_function(
+        "selector => document.querySelector(selector) === document.activeElement", arg=f"#{first} input[name=proposed_filename]"
+    )
     await field.fill("")
     await page.keyboard.type("aes zjk")
     assert await field.input_value() == "aes zjk"
     assert not writes
     await page.locator(f"#{first}").get_by_role("button", name="DISCARD").click()
+    # DISCARD hands focus back to the row on Alpine's next tick. Wait for that before focusing anything else, or the
+    # late refocus lands on the row after the injected element below took focus, and the keys meant for it reach the row.
+    await focused(page, first)
     for tag in ["textarea", "select", "contenteditable"]:
         await page.evaluate(
             """tag => {
@@ -101,13 +106,15 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
         await page.keyboard.press(key)
     assert not writes
     await page.keyboard.press("Escape")
+    await page.wait_for_function("() => !document.getElementById('keyboard-dialog').open")
     await page.locator(f"#{first}").focus()
     await page.keyboard.press("Control+a")
     assert not writes
     # Reject asks nothing first: no native prompt, so the keyboard model is never left waiting on one.
     assert await page.locator(f"#{first} [data-review-action=reject]").get_attribute("hx-confirm") is None
+    await focused(page, first)
     await page.keyboard.press("j")
-    assert await page.evaluate("document.activeElement.id") != first
+    await focused(page, second)
 
 
 async def test_tag_shortcut_preserves_the_tag_review_token_and_post_route(page: Any, seed: Any) -> None:
@@ -176,15 +183,17 @@ async def test_reject_is_named_everywhere_needs_no_prompt_and_undo_restores_the_
 
 
 async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(page: Any, seed: Any) -> None:
-    first = await seed.proposal(filename="first.mp3")
+    await seed.proposal(filename="first.mp3")
     await seed.proposal(filename="second.mp3")
     await open_shell(page, "/s/rename?status=all")
-    row_id = f"rename-row-{first.id}"
+    # Edit the row that is FIRST ON THE PAGE. Rows of equal confidence are ordered by id, a random uuid, so the first-seeded
+    # one is last half the time, and J on the last row stays put: J/K stop at the ends, they do not wrap.
+    row_id = await page.locator("[data-review-row]").first.get_attribute("id")
     row = page.locator(f"#{row_id}")
     before = await row.locator("code[data-diff-side=after]").first.inner_text()
     await row.focus()
     await page.keyboard.press("e")
-    field = row.locator("input[name=proposed]")
+    field = row.locator("input[name=proposed_filename]")
     await field.wait_for(state="visible")
     await field.fill("typed-and-abandoned.mp3")
     await page.keyboard.press("Escape")
@@ -193,7 +202,7 @@ async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(pag
     assert await row.locator("code[data-diff-side=after]").first.inner_text() == before
     ids = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
     await page.keyboard.press("j")
-    await page.wait_for_function("id => document.activeElement.id === id", arg=ids[(ids.index(row_id) + 1) % len(ids)])
+    await page.wait_for_function("id => document.activeElement.id === id", arg=ids[ids.index(row_id) + 1])
     await page.keyboard.press("k")
     await page.wait_for_function("id => document.activeElement.id === id", arg=row_id)
 
@@ -208,7 +217,7 @@ async def test_an_empty_filename_shows_one_plain_message_and_nothing_else(page: 
     await open_shell(page, "/s/rename?status=all")
     row = page.locator(f"#rename-row-{proposal.id}")
     await row.locator("[data-review-action=edit]").click()
-    field = row.locator("input[name=proposed]")
+    field = row.locator("input[name=proposed_filename]")
     await field.fill(text)
     async with page.expect_response(lambda response: urlsplit(response.url).path == f"/proposals/{proposal.id}/edit") as result:
         await row.get_by_role("button", name="SAVE EDIT").click()
@@ -216,7 +225,7 @@ async def test_an_empty_filename_shows_one_plain_message_and_nothing_else(page: 
     alert = row.get_by_role("alert")
     await alert.first.wait_for(state="visible")
     assert await alert.count() == 1
-    assert (await alert.first.inner_text()).strip() == "Filename cannot be empty"
+    assert (await alert.first.inner_text()).strip() == "The file name is empty."
     assert "object Object" not in await row.inner_text()
     assert await row.locator("[data-action-failure]").count() == 0
 
