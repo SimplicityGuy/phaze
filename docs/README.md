@@ -141,6 +141,7 @@ Idea backlog only — nothing here is a decision or a commitment; each idea need
 | Document | Purpose |
 | -------- | ------- |
 | **[Repository Conventions](../CONVENTIONS.md)** | 🔒 No-local-identifiers policy and safe placeholders |
+| **[Third-Party Notice](../NOTICE.md)** | ⚖️ Essentia and the MTG models: versions, licences as upstream states them, which images contain them |
 | **[Planning Archive Boundary](../.planning/README.md)** | 🕰️ What remains historical evidence and what is maintained |
 | **[Spike Archive Boundary](spikes/README.md)** | 🧪 How to read retained spike evidence and unresolved historical links |
 | **[Specification Archive Boundary](superpowers/specs/README.md)** | 📜 Status of retained design specifications |

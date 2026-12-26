@@ -78,6 +78,9 @@ Run these steps from a terminal. Each `just` recipe is defined in the `justfile`
    just download-models models     # runs scripts/download-models.sh -> ./models/
    ```
 
+   The MTG models it fetches are under a NonCommercial Creative Commons licence, not under
+   phaze's MIT licence; see [Third-party licences](../README.md#third-party-licences).
+
    This is required before the analyze stage can run. Skipping it causes the analysis
    step to fail (see [Common setup issues](#-common-setup-issues)).
 
