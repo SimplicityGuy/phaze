@@ -36,10 +36,25 @@ async def _wait_text(page: Any, selector: str, expected: str) -> None:
     )
 
 
+async def _wait_name(page: Any, node: str, expected: str) -> None:
+    """The board link's accessible name (aria-labelledby over its own live text) carries the figure and follows the store."""
+    await page.wait_for_function(
+        """([node, want]) => {
+            const link = document.querySelector(`svg a[data-flow-node="${node}"]`);
+            const name = link.getAttribute('aria-labelledby').split(' ').map(id => document.getElementById(id).textContent).join(' ');
+            return name.replace(/\\s+/g, ' ').includes(want);
+        }""",
+        arg=[node, expected],
+        timeout=5_000,
+    )
+
+
 async def test_the_flow_card_counts_advance_with_the_poll_and_agree_with_the_sidebar(page: Any, seed: Any) -> None:
     first = await seed.file(filename="<set-01>.mp3")
     await seed.file(filename="<set-02>.mp3")
     await seed.analysis(first)
+    # Between md and xl the stage cards are the visible pipeline (the board is xl+); the board and text list are still bound.
+    await page.set_viewport_size({"width": 800, "height": 900})
     await open_shell(page, "/s/summary")
 
     assert "1 / 2 files" in await _card_text(page, "Analyze")
@@ -68,16 +83,17 @@ async def test_the_flow_card_counts_advance_with_the_poll_and_agree_with_the_sid
 
     # The board's SVG node labels and the screen-reader text list carry the same figures and move with them.
     await _wait_text(page, '[data-flow-node="Analyze"]', "2 / 5")
-    await _wait_text(page, '[data-flow-text-node="Analyze"]', "2 of 5 files")
+    await _wait_name(page, "Analyze", "2 / 5")
     await _wait_text(page, '[data-flow-text-edge="analyze-join"]', "2 files analyzed")
     await _wait_text(page, card.format("Tracklists"), "1 files with tracklists")
     await _wait_text(page, '[data-flow-node="Tracklists"]', "1 files")
-    await _wait_text(page, '[data-flow-text-node="Tracklists"]', "1 files with tracklists")
+    await _wait_name(page, "Tracklists", "1 files")
     # The same null that a degraded read publishes must update availability everywhere, then recover.
     for count, label in [(None, "unavailable"), (1, "optional")]:
         await page.evaluate("count => { Alpine.store('pipeline').summaryFlow.tracklists = count; }", count)
-        for selector in (card.format("Tracklists"), '[data-flow-node="Tracklists"]', '[data-flow-text-node="Tracklists"]'):
+        for selector in (card.format("Tracklists"), '[data-flow-node="Tracklists"]'):
             await _wait_text(page, selector, label)
+        await _wait_name(page, "Tracklists", label)
     await page.locator(card.format("Tracklists")).click()
     await page.wait_for_url("**/s/tracklist")
     await page.wait_for_selector("[data-summary-overview]", state="detached")

@@ -527,23 +527,23 @@ def _mixed_overview() -> dict[str, Any]:
     return _derive_summary_overview(progress, _inputs(proposal_pending=4, proposal_approved=7))
 
 
-def test_board_is_an_image_with_title_and_desc_and_the_links_stay_canonical() -> None:
+def test_board_is_a_labelled_group_with_title_and_desc_and_the_links_stay_canonical() -> None:
     soup = _render(_mixed_overview())
     svg = soup.select_one("figure[data-flow-board] svg")
     assert svg is not None
-    assert svg["role"] == "img"
+    assert svg["role"] == "group", "an img role would make the node links presentational"
     title = soup.select_one(f"#{svg['aria-labelledby']}")
     desc = soup.select_one(f"#{svg['aria-describedby']}")
     assert title is not None and title.name == "title" and title.parent is svg
     assert desc is not None and desc.name == "desc" and desc.parent is svg
-    assert not svg.select("a, [tabindex], [hx-get]"), "an image's children are presentational: no links inside it"
+    assert len(svg.select("a[href]")) == 7, "one link per stage, each a real href"
     caption = soup.select_one("figure[data-flow-board] figcaption")
     assert caption is not None
     assert "files holding each stage's output" in caption.get_text()
 
     rendered = str(soup)
     assert "Parallel enrichment" in soup.get_text(" ", strip=True)
-    assert {"md:grid-cols-2", "md:grid-cols-3", "xl:grid-cols-3"} <= set(rendered.replace('"', " ").split())
+    assert {"md:grid-cols-2", "md:grid-cols-3"} <= set(rendered.replace('"', " ").split())
     assert "w-[" not in rendered
     links = soup.select("a[hx-get]")
     assert links
@@ -553,20 +553,81 @@ def test_board_is_an_image_with_title_and_desc_and_the_links_stay_canonical() ->
     assert len(ids) == len(set(ids)), "no duplicate ids between the board and the rest of the page"
 
 
-def test_hidden_list_carries_every_node_and_edge_value_with_a_dash_for_unknown() -> None:
+def _incident_overview(**inputs: Any) -> dict[str, Any]:
+    progress = _progress(
+        total=10,
+        metadata=_bucket(8, not_started=0, done=6, failed=2),
+        analyze=_bucket(8, not_started=8, done=0),
+        proposals={"done": 0, "total": None},
+        execute={"done": 0, "total": 2},
+    )
+    overview = _derive_summary_overview(progress, _inputs(proposal_approved=7, **inputs))
+    assert overview["attention"], "the fixture must produce an incident"
+    return overview
+
+
+def test_review_changes_is_offered_beside_an_incident_action_with_the_pending_proposal_count() -> None:
+    soup = _render(_incident_overview(proposal_pending=1234))
+    item = soup.select_one("[data-incident-id]")
+    assert item is not None
+    link = item.select_one("a[data-review-changes]")
+    assert link is not None and link["href"] == "/s/rename" and link["hx-get"] == "/s/rename"
+    assert " ".join(link.get_text().split()) == "Review 1,234 changes →"
+    assert link["hx-target"] == "#stage-workspace"
+    # Beside the incident's own action, not instead of it.
+    assert item.select("a")[0]["href"] != "/s/rename"
+    assert item.select("a")[0].get("data-review-changes") is None
+
+
+def test_review_changes_shows_a_dash_for_an_unreadable_count_and_is_absent_when_none_wait() -> None:
+    unread = _render(_incident_overview(proposal_pending=None))
+    link = unread.select_one("[data-incident-id] a[data-review-changes]")
+    assert link is not None and " ".join(link.get_text().split()) == "Review — changes →"
+    assert 'x-text="formatCount($store.pipeline.summaryFlow?.pendingRows)"' in str(link)
+    assert _render(_incident_overview(proposal_pending=0)).select_one("a[data-review-changes]") is None
+
+
+def test_the_next_action_leads_the_page_and_the_cards_are_the_below_xl_view() -> None:
+    soup = _render(_mixed_overview())
+    root = soup.select_one("[data-summary-overview]")
+    assert root is not None
+    first_section = root.find("section", recursive=False)
+    assert first_section is not None and first_section["aria-labelledby"] == "next-action-title"
+    cards = soup.select_one("[data-flow-cards]")
+    assert cards is not None and "xl:hidden" in cards["class"]
+    assert len(cards.select("[data-flow-card]")) == 7
+    board = soup.select_one("figure[data-flow-board]")
+    assert board is not None and {"hidden", "xl:block"} <= set(board["class"])
+
+
+def test_board_nodes_are_labelled_links_in_reading_order_and_the_hidden_list_carries_only_the_edges() -> None:
     overview = _mixed_overview()
     soup = _render(overview)
     text = soup.select_one("[data-flow-text]")
     assert text is not None and "sr-only" in text["class"]
+    assert not text.select("[data-flow-text-node]"), "the nodes are announced by their own links, not a second time here"
 
-    nodes = {li["data-flow-text-node"]: li.get_text(" ", strip=True) for li in text.select("li[data-flow-text-node]")}
-    assert list(nodes) == [node["name"] for node in overview["flow"]]
-    assert nodes["Discover"].startswith("Discover: 10 files")
-    assert nodes["Metadata"].startswith("Metadata: 6 of 8 files; status complete, 1 failed, 1 missing")
-    assert nodes["Analyze"].startswith("Analyze: 0 of 8 files")
-    assert nodes["Propose"].startswith("Propose: 0 of — files; status unavailable")
-    assert nodes["Review"].startswith("Review: 4 awaiting decision")
-    assert nodes["Execute"].startswith("Execute: 0 files executed, 7 approved now")
+    svg = soup.select_one("figure[data-flow-board] svg")
+    assert svg is not None and svg["role"] == "group"
+    links = svg.select("a[data-flow-node]")
+    assert [a["data-flow-node"] for a in links] == ["Discover", "Metadata", "Analyze", "Tracklists", "Propose", "Review", "Execute"]
+    by_name = {node["name"]: node for node in overview["flow"]}
+    for link in links:
+        assert link["href"] == link["hx-get"] == by_name[link["data-flow-node"]]["href"]
+        assert link["hx-target"] == "#stage-workspace" and link.has_attr("@click.prevent")
+        # The accessible name is the node's own text, referenced by id, so a live store update keeps it right.
+        parts = [svg.select_one(f"#{ref}") for ref in link["aria-labelledby"].split()]
+        assert all(part is not None and part.name == "text" and link in part.parents for part in parts)
+    label = {
+        link["data-flow-node"]: " ".join(" ".join(svg.select_one(f"#{r}").get_text(" ", strip=True) for r in link["aria-labelledby"].split()).split())
+        for link in links
+    }
+    assert label["Discover"] == "Discover 10 complete"
+    assert label["Metadata"].startswith("Metadata 6 / 8 complete 1 failed 1 missing")
+    assert label["Analyze"].startswith("Analyze 0 / 8")
+    assert label["Propose"].startswith("Propose 0 / — unavailable")
+    assert label["Review"].startswith("Review 4 waiting") and label["Execute"].startswith("Execute 0 executed")
+    assert "7 approved now" in label["Execute"], "what the Execute card says that the board's value line does not"
 
     edges = {li["data-flow-text-edge"]: li.get_text(" ", strip=True) for li in text.select("li[data-flow-text-edge]")}
     assert list(edges) == [edge["id"] for edge in overview["flow_edges"]]
@@ -598,7 +659,7 @@ def test_outlined_node_and_callout_follow_the_top_attention_item() -> None:
     soup = _render(overview)
     top = overview["attention"][0]
     assert top["id"] == "metadata-failed"
-    outlined = soup.select("svg g[data-bottleneck]")
+    outlined = soup.select("svg a[data-bottleneck]")
     assert [group["data-flow-node"] for group in outlined] == ["Metadata"]
     callout = soup.select_one("[data-flow-bottleneck]")
     assert callout is not None
@@ -607,7 +668,7 @@ def test_outlined_node_and_callout_follow_the_top_attention_item() -> None:
 
 def test_missing_and_failed_stay_distinct_on_the_board_and_the_cards() -> None:
     soup = _render(_mixed_overview())
-    board = soup.select_one('svg g[data-flow-node="Metadata"]')
+    board = soup.select_one('svg a[data-flow-node="Metadata"]')
     assert board is not None
     assert "1 failed" in board.get_text() and "1 missing" in board.get_text()
     badges = [badge.get_text(" ", strip=True) for badge in soup.select("a[href='/s/metadata'] span.rounded-full")]
@@ -632,12 +693,12 @@ async def test_real_failure_reaches_the_rendered_board_as_unknown(client: Any, s
         assert path is not None and path["data-edge-state"] == "unknown" and path["stroke-dasharray"] == "4 4"
         line = soup.select_one(f'[data-flow-text-edge="{edge_id}"]')
         assert line is not None and ": —" in line.get_text()
-    assert _texts(soup, '[data-flow-text-node="Metadata"]')[0].startswith("Metadata: 2 of 2 files")
-    assert _texts(soup, '[data-flow-text-node="Analyze"]')[0].startswith("Analyze: — of 2 files; status unavailable")
+    assert _texts(soup, 'svg a[data-flow-node="Metadata"]')[0].startswith("Metadata 2 / 2")
+    assert _texts(soup, 'svg a[data-flow-node="Analyze"]')[0].startswith("Analyze — / 2 unavailable")
     analyze_card = soup.select_one("a[href='/s/analyze'] p")
     assert analyze_card is not None and analyze_card.get_text(" ", strip=True).startswith("—")
     assert _texts(soup, "[data-flow-bottleneck]") == ["Bottleneck unknown: Inspect unavailable status"]
-    assert soup.select("svg g[data-bottleneck]") == []
+    assert soup.select("svg a[data-bottleneck]") == []
     assert "Inspect unavailable status" in _texts(soup, "#next-action-title")
 
 
@@ -665,7 +726,6 @@ def test_tracklists_are_authoritative_optional_file_counts(count: int) -> None:
     assert "proposals do not require a tracklist" in card.get_text()
     assert "summaryFlow?.tracklists" in str(card)
     assert f"{count} files" in soup.select_one('[data-flow-node="Tracklists"]').get_text(" ", strip=True)
-    assert f"{count} files with tracklists" in soup.select_one('[data-flow-text-node="Tracklists"]').get_text(" ", strip=True)
 
 
 def test_unmeasured_tracklist_count_never_becomes_zero_or_complete() -> None:
@@ -676,4 +736,4 @@ def test_unmeasured_tracklist_count_never_becomes_zero_or_complete() -> None:
     assert overview["flow_counts"]["tracklists"] is None
     soup = _render(overview)
     assert "— files with tracklists" in soup.select_one('[data-flow-card="Tracklists"]').get_text(" ", strip=True)
-    assert "unavailable" in soup.select_one('[data-flow-text-node="Tracklists"]').get_text()
+    assert "unavailable" in soup.select_one('svg a[data-flow-node="Tracklists"]').get_text()
