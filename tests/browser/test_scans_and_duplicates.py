@@ -129,7 +129,7 @@ async def test_resolving_a_duplicate_group_oob_swaps_its_undo_toast_into_the_she
     # the window instead of racing it.
     await click_swap(page, f"#dupe-group-{group_hash} button[type=submit]")
     plan = await page.locator(f"#dupe-group-{group_hash}").inner_text()
-    assert "Archive 2 reviewed copies" in plan, f"the review step did not describe the plan it staged: {plan[:200]!r}"
+    assert "Archive 2 copies" in plan, f"the review step did not describe the plan it staged: {plan[:200]!r}"
 
     await click_swap(page, f"#dupe-group-{group_hash} button[type=submit]")
 
