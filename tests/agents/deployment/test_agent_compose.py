@@ -822,3 +822,24 @@ def test_deployment_doc_body_size_figures_match_the_schema() -> None:
     doc = _deployment_doc()
     assert f"{EMBEDDING_VECTOR_CHARS:,} base64 characters" in doc
     assert f"caps `embeddings` at {MAX_EMBEDDING_WINDOWS:,} windows" in doc
+
+
+_ENV_TEMPLATE = Path(__file__).resolve().parents[3] / ".env.example.agent"
+
+
+def test_the_agent_env_template_never_ships_latest_as_the_image_tag() -> None:
+    """phaze-xxmru: a copied template must not satisfy the ``:?`` guard with the moving ``latest`` tag.
+
+    The compose files refuse an unset OR empty ``PHAZE_IMAGE_TAG`` (``:?``, not ``?``), so the template may
+    leave it empty -- the operator then has to choose a release -- or pin one. It may never assign ``latest``
+    (or ``latest-arm64``), which would put back exactly the default the guard removed.
+    """
+    assignments = [
+        line.split("=", 1)[1].strip().strip("\"'")
+        for line in _ENV_TEMPLATE.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("PHAZE_IMAGE_TAG=")
+    ]
+    assert len(assignments) == 1, f"expected exactly one PHAZE_IMAGE_TAG assignment in {_ENV_TEMPLATE.name}; got {assignments!r}"
+    value = assignments[0]
+    assert not value.startswith("latest"), f"{_ENV_TEMPLATE.name} must not ship PHAZE_IMAGE_TAG={value!r}"
+    assert value == "" or re.fullmatch(r"\d{4}\.\d{1,2}\.\d+", value), f"PHAZE_IMAGE_TAG must be empty or a release tag; got {value!r}"
