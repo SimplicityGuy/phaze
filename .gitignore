@@ -186,6 +186,10 @@ graphify-out/graph.html
 # Update script backups
 .backups/
 
+# `just backup-db` output (phaze-r6tvl): database dumps hold real archive paths and roles.sql holds
+# password hashes. Never tracked; tests/shared/test_backup_restore_db.py checks it.
+/backups/
+
 # Beadhive gate lock — transient, written per-session
 /.beads.gate.lock
 

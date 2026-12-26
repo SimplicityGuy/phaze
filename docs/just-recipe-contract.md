@@ -20,6 +20,7 @@ not consumers; where a recipe exists to reproduce historical evidence, that is s
 
 | Recipe | Classification | Verified consumer or current operator use | Old name (alias) |
 |---|---|---|---|
+| `backup-db` | external contract | `docs/runbook.md` backup before every apply | — |
 | `build-docker` | operator convenience | local application image build | `docker-build` |
 | `build-image-arm64` | operator convenience | native arm64 agent image fallback build | `image-build-arm64` |
 | `build-tailwind` | internal helper | `install`, `up-dev`, and `test-browser` UI asset build | `tailwind` |
@@ -66,6 +67,7 @@ not consumers; where a recipe exists to reproduce historical evidence, that is s
 | `refresh-repowise-coverage-ci` | operator convenience | refresh Repowise from a CI coverage artifact | `repowise-coverage-ci` |
 | `regen-parity-golden` | operator convenience | regenerate a local x86 parity reference | `parity-golden-regen` |
 | `release-test-db-seat` | external contract | AGENTS.md non-destructive seat cleanup | `test-db-release` |
+| `restore-db` | external contract | `docs/runbook.md` restore procedure | — |
 | `run-bandit` | external contract | `.github/workflows/security.yml` and the local pre-commit `bandit` hook | `bandit` |
 | `run-benchmarks` | operator convenience | one-shot benchmark suite: up, seed, explain, analyze, always down | — |
 | `run-pip-audit` | external contract | `.github/workflows/security.yml` dependency audit | `pip-audit` |
