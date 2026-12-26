@@ -1,6 +1,6 @@
 """Control-side SAQ cron: retro-heal stage backlog rows stranded ``SENTINEL``-parked (phaze-uqyn).
 
-CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
+CONTROL-ONLY (D-03, the control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
 this needs PostgreSQL via ``ctx["async_session"]`` and MUST NEVER be imported or registered by
 ``phaze.tasks.agent_worker`` or anything under ``phaze.tasks._shared`` (the agent path is
 deliberately Postgres-free -- ``tests/shared/core/test_task_split.py`` enforces this).

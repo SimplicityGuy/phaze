@@ -5,8 +5,7 @@ This module owns SAQ job metadata, API audit/report ordering, per-proposal
 isolation, and the terminal progress token whose loss must make SAQ replay the
 job. Every filesystem operation goes through one ``FilesystemPrimitives`` object:
 a plain ``LocalFilesystemPrimitives``, unless a test hands in its own as
-``ctx["filesystem_primitives"]``. Nothing in production sets that key. The private
-wrappers that used to be this module's supported patch points are gone (phaze-fobb2).
+``ctx["filesystem_primitives"]``. Nothing in production sets that key.
 
 The task reads paths from its payload and never imports application ORM models,
 the database layer, or SQLAlchemy (D-23 and the agent import-boundary guard).
@@ -271,8 +270,8 @@ async def _claim_refusal(
 ) -> str | None:
     """Ask the controller whether ``item`` is still this batch's to move; ``None`` means yes, a string is the refusal.
 
-    Review R1 F1, agent half: the job is frozen at dispatch, and the controller's only answer used to
-    come in reply to the post-move report, after the file had already moved.
+    The job is frozen at dispatch, so without this ask the controller's only answer would come in reply
+    to the post-move report, after the file had already moved.
 
     Replay never re-asks for a proposal whose file work began. A proposal whose ``moved:`` or ``move_intent_hash:`` key
     is in the job's metadata passed this check on an earlier attempt and may already be on disk at

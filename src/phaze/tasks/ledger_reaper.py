@@ -1,6 +1,6 @@
 """Control-side SAQ cron: clear ``scheduling_ledger`` rows whose work is finished (phaze-2u8v.2).
 
-CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
+CONTROL-ONLY (D-03, the control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
 this needs PostgreSQL via ``ctx["async_session"]`` and MUST NEVER be imported or registered by
 ``phaze.tasks.agent_worker`` or anything under ``phaze.tasks._shared`` (the agent path is deliberately
 Postgres-free -- ``tests/shared/core/test_task_split.py`` enforces this).
@@ -8,8 +8,9 @@ Postgres-free -- ``tests/shared/core/test_task_split.py`` enforces this).
 WHY THIS EXISTS
 ---------------
 A ``scheduling_ledger`` row is written once at the ``before_enqueue`` chokepoint and deleted ONLY by a
-terminal-outcome callback (``after_process``, or a control-side agent-stage callback). Until this task
-there was NO reconciler anywhere: if that one clear never ran, the row stood forever.
+terminal-outcome callback (``after_process``, or a control-side agent-stage callback). This task is
+the only reconciler for rows whose work is FINISHED: without it, a row whose one clear never ran stands
+forever. (``awaiting_ownership`` separately removes stale rows whose work is still owed.)
 
 That is not a rare interleaving. Named producers, all live:
 
@@ -45,7 +46,7 @@ THREE GUARDS, all load-bearing:
   checked alongside ``saq_jobs`` because compute dispatch has no controller-side broker row at all; on
   ``saq_jobs`` alone every dispatched file would look reapable mid-flight.
 - **Scoped to rows with a per-file ledger key AND a completion predicate.** That is the two enrich
-  stages (via ``resolved_ledger_clause``) plus, since phaze-k95r7, the two CLOUD-LANE functions
+  stages (via ``resolved_ledger_clause``) plus the two CLOUD-LANE functions
   ``push_file`` / ``s3_upload`` (via ``resolved_cloud_ledger_clause``). The controller functions stay
   deliberately untouched: their clear rides the broker's own ``after_process``, so a surviving row
   there is genuinely orphaned, not leaked.
@@ -67,8 +68,8 @@ IDEMPOTENT by construction: the predicate is a pure function of committed state 
 DELETE of the rows it matched, so a second pass over an unchanged database matches nothing and returns
 ``{"reaped": 0}``. Re-running is a no-op, never a double-effect.
 
-Degrade-safe: the whole statement runs in a SAVEPOINT; any error (a missing/unreadable ``saq_jobs`` in
-a pre-migration env) rolls the nested scope back alone and returns ``reaped=0``. A reaper hiccup must
+Degrade-safe: the whole statement runs in a SAVEPOINT; any error (a missing/unreadable ``saq_jobs``)
+rolls the nested scope back alone and returns ``reaped=0``. A reaper hiccup must
 never abort a controller cron tick. Note the ASYMMETRY with ``clear_ledger_entry``, which falls back to
 an UNGUARDED delete when its liveness probe fails: that fallback is safe for a caller that already
 knows its own job just went terminal, and is NOT safe here, where the probe IS the evidence. When the
@@ -137,11 +138,10 @@ async def _reap_keys(session: AsyncSession, label: str, function: str, keys: Sel
     the stage lanes is the Stage VALUE, not the function :func:`~phaze.telemetry.pipeline.record_transition`
     expects.
 
-    phaze-qyqig: every row this reap actually deletes is a "resolved" ledger transition that no
-    producer counted before this fix -- this reaper was one of three uncounted bulk-delete paths,
-    so a reap clearing a real backlog (176 stale analyze rows on the live archive, per the module
-    docstring) was invisible to the stall alert's arming term. One ``add(rowcount, ...)`` per lane
-    keeps this a single telemetry call regardless of how many rows a lane resolved.
+    phaze-qyqig: every row this reap deletes is a "resolved" ledger transition and must be counted,
+    or a reap clearing a real backlog is invisible to the stall alert's arming term. One
+    ``add(rowcount, ...)`` per lane keeps this a single telemetry call regardless of how many rows a
+    lane resolved.
     """
     stmt = delete(SchedulingLedger).where(SchedulingLedger.key.in_(keys))
     try:

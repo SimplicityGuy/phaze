@@ -1,6 +1,6 @@
 """Control-side SAQ cron: reap RUNNING scans that have stopped making progress.
 
-CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary). This task needs
+CONTROL-ONLY (D-03, the control-vs-agent DB boundary). This task needs
 PostgreSQL via ``ctx["async_session"]`` -- the async sessionmaker wired in
 ``phaze.tasks.controller.startup``. The agent worker is deliberately
 Postgres-free (the import-boundary test ``tests/shared/core/test_task_split.py`` enforces

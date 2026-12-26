@@ -1,16 +1,15 @@
-"""Control-side tiered multi-backend drain: route AWAITING_CLOUD files across N backends (Phase 69).
+"""Control-side tiered multi-backend drain: route AWAITING_CLOUD files across N backends.
 
-THE SINGLE "STAY ONE AHEAD" DRIVER (CLOUDPIPE-01/-05, SCHED-01/-02). Phase 49's per-file router HOLDS
-every cloud-routed long file in ``FileState.AWAITING_CLOUD`` (it enqueues NOTHING directly -- that path
-was removed in Phase 50 so the window cannot be bypassed). This cron is the ONLY thing that introduces
+THE SINGLE "STAY ONE AHEAD" DRIVER (CLOUDPIPE-01/-05, SCHED-01/-02). The per-file router HOLDS every
+cloud-routed long file in ``FileState.AWAITING_CLOUD`` and enqueues NOTHING directly, so the window
+cannot be bypassed. This cron is the ONLY thing that introduces
 new dispatch work: every ~5 min it tops each backend's in-flight window up to its per-backend ``cap`` by
 dispatching the oldest held files, rank-first. Registered as a SINGLE narrow
 ``CronJob(stage_cloud_window, "*/5 * * * *")`` on the controller.
 
-Phase 69 tiered scheduler (SCHED-01/-02, D-05): the Phase-50 single-backend window is generalized.
-ONCE per tick, under the single advisory lock, the drain snapshots EVERY resolved backend's
-``is_available()`` and ``remaining = cap - in_flight_count()`` (the per-backend ``cloud_job``-derived
-count that D-05-retired the global FileState ``{PUSHING, PUSHED}`` window). It then SELECTs up to
+Tiered scheduler (SCHED-01/-02, D-05): ONCE per tick, under the single advisory lock, the drain
+snapshots EVERY resolved backend's ``is_available()`` and ``remaining = cap - in_flight_count()`` (the
+per-backend ``cloud_job``-derived count). It then SELECTs up to
 ``sum(remaining over available backends)`` AWAITING_CLOUD files ``ORDER BY created_at ASC`` (FIFO)
 ``FOR UPDATE SKIP LOCKED`` and routes each candidate to the pure ``select_backend`` policy's rank-first
 choice, calling ``backend.dispatch()`` and decrementing that backend's local ``remaining``. The
@@ -85,17 +84,13 @@ logger = structlog.get_logger(__name__)
 # sees the committed window. This stable key is private to the drain/reconcile protocol.
 _STAGE_CLOUD_WINDOW_ADVISORY_LOCK_KEY = 5_000_504
 
-# DRAIN-02: the per-probe availability timeout for the once-per-tick snapshot. Mirrors the
-# read-path bound ``services.backends._PROBE_TIMEOUT_SEC`` (1.5s) VERBATIM in value; declared locally
-# (not imported) because ``backends`` imports THIS module (the advisory-lock key + push-job key), so a
-# top-level ``from ...backends import _PROBE_TIMEOUT_SEC`` would close the backends<->drain import cycle
-# the deferred imports in stage_cloud_window exist to avoid. Kept in sync by this comment + the mirrored
-# value. Without this bound a HUNG (not raising) cluster probe -- KueueBackend.is_available -> kr8s
-# LocalQueue refresh() on an httpx client built ``timeout=None`` -- blocks the snapshot ``await``
-# indefinitely WHILE holding pg_advisory_xact_lock, stalling every later drain tick AND every
-# KueueBackend.reconcile per-row (they take the same lock). The try/except in the snapshot loop already
-# catches RAISES; this wait_for converts a HANG into a TimeoutError that the SAME except treats as
-# "unavailable" (0 slots this tick), so one hung cluster degrades to 0 slots instead of stalling the drain.
+# DRAIN-02: the per-probe availability timeout for the once-per-tick snapshot. Must equal
+# ``services.backends._PROBE_TIMEOUT_SEC`` (1.5s); declared here, not imported, because ``backends``
+# imports THIS module and a top-level import would close the backends<->drain cycle. Without it a HUNG
+# cluster probe (kr8s LocalQueue refresh() on an httpx client built ``timeout=None``) blocks the
+# snapshot WHILE holding pg_advisory_xact_lock, stalling every later drain tick and every
+# KueueBackend.reconcile row (same lock). The wait_for turns a hang into a TimeoutError, which the
+# snapshot loop's except already treats as "unavailable" (0 slots this tick).
 _PROBE_TIMEOUT_SEC = 1.5
 
 # phaze-9sqa: keyset pagination steps past unroutable FIFO heads until free slots fill or the scan
@@ -132,11 +127,10 @@ _MAX_CANDIDATE_SCAN = 500
 # which costs at most ``ceil(prefix / _MAX_CANDIDATE_SCAN)`` ticks of re-walking and nothing in correctness.
 # Only a COMMITTED tick advances it; the CR-02 rollback path leaves it where it was.
 #
-# phaze-2al7q.3: ONE cursor per band (``CLOUD_BANDS``: ``cue`` then ``rest``). The awaiting set used to be one
-# walk ordered CUE-rank-first, so a single cursor that had left the CUE rank could not see a file linked to a CUE
-# (or released from a hold) behind it until the walk wrapped -- up to ceil(70k / 500) ticks at production scale.
-# Each band now walks from its own position, the CUE band first every tick. A band's cursor changes only on a
-# tick that walked that band, under exactly the rules above.
+# phaze-2al7q.3: ONE cursor per band (``CLOUD_BANDS``: ``cue`` then ``rest``), the CUE band first every tick.
+# With one cursor, a walk that had left the CUE rank could not see a file newly linked to a CUE (or released
+# from a hold) behind it until the walk wrapped -- up to ceil(70k / 500) ticks at production scale. A band's
+# cursor changes only on a tick that walked that band, under exactly the rules above.
 _resume_cursors: dict[CloudBand, tuple[datetime, uuid.UUID] | None] = dict.fromkeys(CLOUD_BANDS)
 
 # phaze-2al7q.3: the CUE band walks first, so it may spend at most this share of a tick's scan budget; the rest
@@ -146,8 +140,8 @@ _CUE_BAND_SCAN_SHARE = 2
 
 # How many CONSECUTIVE ticks that hold 100% of what they scanned it takes to escalate from the routine
 # per-tick INFO line to a WARNING. 3 ticks at the */5 cadence is ~15 min of a fully-stalled lane -- long
-# enough to ride out a transient full window (which clears on the next tick), short enough that the
-# >24 h silent stall this bead came from would have been visible on the same morning.
+# enough to ride out a transient full window (which clears on the next tick), short enough that a
+# silent stall shows the same morning (phaze-9sqa).
 _ALL_HELD_WARN_AFTER_TICKS = 3
 
 # Consecutive all-held tick counter. Process-local by design: it is an alerting heuristic, not state the
@@ -200,15 +194,14 @@ async def _cloud_budget_for(session: AsyncSession, file_id: uuid.UUID) -> tuple[
     """Return ``(this chain's cloud_job.attempts, the durable cross-chain ledger or None)`` for one candidate.
 
     Both halves of the D-04 budget the pure ``select_backend`` policy enforces, fetched in ONE round trip
-    (the same single lookup the attempts-only predecessor cost -- two outer joins off the guaranteed
-    ``files`` row, since either sidecar may legitimately be absent):
+    (two outer joins off the guaranteed ``files`` row, since either sidecar may legitimately be absent):
 
     * ``cloud_job.attempts`` -- 0 when the file has never been dispatched (no sidecar row). Bounds the
-      CURRENT chain. Attempts live on the sidecar, not on ``FileRecord`` (Plan 01 signature note).
+      CURRENT chain. Attempts live on the sidecar, not on ``FileRecord``.
     * ``cloud_budget`` -- ``None`` until the file has burned at least one whole chain. Bounds the NUMBER
       of chains (phaze-2mwyo), and is the half that survives ``routers/agent_analysis``'s D-14 reaper:
-      the reaper deletes the ``awaiting`` sidecar on every analyze terminal, so reading ``attempts``
-      alone made a re-analysed file look brand new and handed it a fresh full budget.
+      the reaper deletes the ``awaiting`` sidecar on every analyze terminal, so ``attempts`` alone
+      would make a re-analysed file look brand new and hand it a fresh full budget.
     """
     row = (
         await session.execute(
@@ -284,14 +277,7 @@ class _WalkState:
 
 @dataclass(frozen=True, slots=True)
 class _TickContext:
-    """The environment ONE tick's paged FIFO walk routes against (phaze-bk9el.27, primitive_obsession).
-
-    ``session``, ``snapshot``, ``cfg``, ``task_router`` and ``state`` travelled together, unchanged and
-    in the same order, through every walk helper below; the four primitive_obsession findings on this
-    file were that ONE recurring group seen from four frames, not four separate shapes. Bundling it
-    names the concept it always was -- "the environment this tick's walk runs in" -- and is the same
-    resolution :class:`phaze.tasks.reconcile_cloud_jobs._RowReconcile` gave the identical shape one bead
-    earlier. A helper that does not need a field simply does not read it.
+    """The environment ONE tick's paged FIFO walk routes against (phaze-bk9el.27).
 
     ``frozen=True`` freezes the BINDINGS, never the objects behind them. ``snapshot``'s per-backend
     ``remaining`` counters and ``state``'s tally are still mutated IN PLACE by the walk, which is
@@ -304,9 +290,7 @@ class _TickContext:
 
     Deliberately NOT folded in: ``page`` and ``page_limit`` (the rows a given call is routing and the
     LIMIT they were fetched with), and the per-candidate ``lane_entered_at`` / ``cloud_attempts`` /
-    ``cloud_budget`` triple. Every one of those varies WITHIN a single tick's walk, so folding them in
-    would blur "the environment this call runs in" with "what this particular call is working on" --
-    the same distinction ``_RowReconcile`` draws.
+    ``cloud_budget`` triple. Every one of those varies WITHIN a single tick's walk.
     """
 
     session: AsyncSession
@@ -455,8 +439,7 @@ def _route_candidate(
     (assume-UTC, the scan_reaper / pipeline_scans convention) so the pure select_backend staleness
     subtraction (now - lane_entered_at) never raises. ``lane_entered_at`` is the awaiting
     ``cloud_job.updated_at`` surfaced by get_cloud_staging_candidates (D-07): the staleness clock lives
-    on the sidecar row, NOT file.updated_at, so it survives Phase 90's removal of the dual-written
-    file.state. The parked row is never mutated here.
+    on the sidecar row, NOT file.updated_at. The parked row is never mutated here.
     """
     # Deferred import (Pitfall: keep the module graph acyclic): backend_selection imports backends,
     # which imports THIS module for the push-job key + compute enqueue leg, so a top-level import
@@ -486,7 +469,7 @@ async def _stage_candidate_page(walk: _TickContext, page: list[tuple[FileRecord,
         target, hold_reason = _route_candidate(walk, lane_entered_at, cloud_attempts, cloud_budget)
         if target is None:
             # Clean per-candidate hold: no eligible backend for this file this tick. No state change
-            # -- the file stays AWAITING_CLOUD (guards the updated_at staleness signal, RESEARCH A3).
+            # -- the file stays AWAITING_CLOUD (guards the updated_at staleness signal).
             # phaze-9sqa: bin the labelled reason. This is the ONLY hold that leaves free slots open
             # (every other skip below claimed a slot), so it is the one the walk must step past.
             walk.state.hold_reasons[hold_reason] += 1
@@ -558,9 +541,8 @@ async def _walk_candidate_pages(walk: _TickContext, band: CloudBand, budget: int
     that same pair so it composes with :func:`_next_candidate_page`, which returns it in exactly this
     shape; the loop below re-binds one from the other without reshaping either.
 
-    Every invariant the original single-page loop held is unchanged: ONE transaction, ONE advisory
-    lock, ONE post-loop commit in the CALLER, no mid-loop rollback -- pagination only widens WHICH rows
-    a tick may consider, never when it commits. This function issues no COMMIT/ROLLBACK of its own; it
+    ONE transaction, ONE advisory lock, ONE post-loop commit in the CALLER, no mid-loop rollback --
+    pagination only widens WHICH rows a tick may consider, never when it commits. This function issues no COMMIT/ROLLBACK of its own; it
     runs inside the caller's CR-02 safety net and may raise into it, which is why ``walk.state`` carries
     the counters rather than a return value.
     """
@@ -682,38 +664,29 @@ async def stage_cloud_window(ctx: dict[str, Any]) -> dict[str, int]:
     the held files in AWAITING_CLOUD for a later tick. NEVER raises (T-50-cron-raise discipline).
 
     phaze-9sqa: the FIFO fetch is a PAGED keyset walk, not a single ``LIMIT sum(free slots)`` query. The
-    first page is still exactly the free-slot count -- a healthy tick issues the identical query and
-    returns the identical tally -- but when a page leaves free slots unfilled the drain pages forward
+    first page is exactly the free-slot count, but when a page leaves free slots unfilled the drain pages forward
     (:func:`_next_candidate_page`) instead of ending the tick, so an unroutable prefix is walked past
     rather than re-read every 5 min while the queue behind it starves. ``skipped`` therefore counts holds
     across every page walked, and a tick that holds 100% of what it scanned ``_ALL_HELD_WARN_AFTER_TICKS``
     times running escalates to a WARNING naming the hold reasons.
 
     phaze-1l03t: one tick's walk is bounded by ``_MAX_CANDIDATE_SCAN``, so a held prefix at least that long
-    used to starve the lane exactly as phaze-9sqa's did. A tick that spends the whole budget with slots
-    still free now carries its keyset position to the next tick (``_resume_cursors``, one per band), which starts past it;
-    the walk wraps to the FIFO head once it reaches the end of the queue. A routable file behind a held
+    would starve the lane. A tick that spends the whole budget with slots still free carries its keyset
+    position to the next tick (``_resume_cursors``, one per band), which starts past it; the walk wraps to the FIFO head once it reaches the end of the queue. A routable file behind a held
     prefix of P rows is therefore reached within ``ceil(P / _MAX_CANDIDATE_SCAN) + 1`` ticks, and no single
     tick examines more than ``_MAX_CANDIDATE_SCAN`` rows.
 
-    phaze-1i0h6.9: the orchestration is decomposed into named units (:func:`_snapshot_backend_slots`,
-    :func:`_route_candidate`, :func:`_stage_candidate_page`, :func:`_walk_candidate_pages`,
-    :func:`_report_tick_outcome`) but the TRANSACTION is not. This function remains the sole owner of
-    the session, the ONE ``pg_advisory_xact_lock``, the ONE post-loop commit, the parked-enqueue flush,
-    and the CR-02 rollback -- no helper commits, rolls back, or takes a lock. Fragmenting that
-    ownership is what would re-open the over-stage class (Landmine L1).
-
-    phaze-bk9el.27: the walk helpers take that environment as ONE :class:`_TickContext` rather than as
-    the same five loose parameters restated per signature. Handing them the session inside a bundle does
-    NOT hand them the transaction -- the ownership sentence above is unchanged and still exact, and the
-    frozen bundle in fact narrows what a helper can do to the tick (it cannot rebind the session, the
-    snapshot or the tally). This function constructs the bundle at the single call site below and keeps
-    its own ``snapshot`` / ``state`` references, which is what the CR-02 rollback path reads.
+    The orchestration is split into named helpers but the TRANSACTION is not. This function is the sole
+    owner of the session, the ONE ``pg_advisory_xact_lock``, the ONE post-loop commit, the parked-enqueue
+    flush, and the CR-02 rollback -- no helper commits, rolls back, or takes a lock. Fragmenting that
+    ownership re-opens the over-stage class. The helpers get the session inside a frozen
+    :class:`_TickContext`, which does NOT hand them the transaction; this function keeps its own
+    ``snapshot`` / ``state`` references, which is what the CR-02 rollback path reads.
     """
     # ControlSettings-scoped: this cron is registered ONLY on the control worker (PHAZE_ROLE=control),
     # so effective_settings(get_settings()) returns ControlSettings here (mirrors controller.startup's config access).
     cfg = cast("ControlSettings", effective_settings(get_settings()))
-    # Phase 67 (D-14, REG-04): registry on/off gate. An all-local registry (cloud_enabled False) ->
+    # D-14: registry on/off gate. An all-local registry (cloud_enabled False) ->
     # clean no-op BEFORE the advisory lock + snapshot, so the cron introduces NO new dispatch work.
     if not cfg.cloud_enabled:
         return {"staged": 0, "skipped": 0}
@@ -727,12 +700,12 @@ async def stage_cloud_window(ctx: dict[str, Any]) -> dict[str, int]:
         resolve_backends,
     )
 
-    # Phase 69 (SCHED-01): resolve ALL backends (resolve_backends no longer raises on >1 non-local).
+    # SCHED-01: resolve ALL backends.
     backends = resolve_backends(cfg)
     state = _WalkState()
 
     async with ctx["async_session"]() as session:
-        # Phase 71 (BEUI-02, D-08): the force-local override. When engaged, this drain becomes a clean
+        # The force-local override (BEUI-02). When engaged, this drain becomes a clean
         # no-op BEFORE the advisory lock + snapshot -- exactly like the cloud_enabled=False early return
         # above -- so it introduces NO new dispatch work and already-held AWAITING_CLOUD files stay held
         # (runbook A4). get_route_control degrades to False (cloud-enabled) on any DB error, so a hiccup
@@ -758,10 +731,8 @@ async def stage_cloud_window(ctx: dict[str, Any]) -> dict[str, int]:
             return {"staged": 0, "skipped": 0}
 
         # FIFO oldest-first candidates, bounded to the total free slots, row-locked (one transaction).
-        # phaze-9sqa: this is the FIRST PAGE of a keyset walk rather than the whole window. It stays
-        # sized at exactly ``limit``, so a healthy tick -- one whose oldest rows are routable -- issues the
-        # same single query over the same rows and produces the same tally as before; the walk engages
-        # ONLY once a page leaves free slots unfilled.
+        # phaze-9sqa: this is the FIRST PAGE of a keyset walk, sized at exactly ``limit``, so a healthy
+        # tick issues one query; the walk engages ONLY once a page leaves free slots unfilled.
         # phaze-1l03t: the first page starts past the carried cursor when the previous tick spent its scan
         # budget with slots still free, so a held prefix longer than _MAX_CANDIDATE_SCAN is walked past
         # over successive ticks instead of being the only thing any tick ever reads.
@@ -797,9 +768,9 @@ async def stage_cloud_window(ctx: dict[str, Any]) -> dict[str, int]:
         # commit raises), or a raise from _cloud_budget_for outside the per-candidate try -- can
         # NEVER propagate out of this cron. On any such error we roll back the WHOLE tick (discarding every
         # partial/uncommitted write so no phantom dispatch is ever committed) and report a clean hold; the
-        # held candidates stay AWAITING_CLOUD and re-stage next tick. This is the ONLY rollback: we never
+        # held candidates stay AWAITING_CLOUD and re-stage next tick. This is the ONLY rollback: never
         # roll back mid-walk (that would end the txn and release the pg_advisory_xact_lock, re-opening the
-        # over-stage class, Landmine L1). The advisory-lock scope + single post-loop commit are unchanged.
+        # over-stage class).
         try:
             await _walk_bands(_TickContext(session, snapshot, cfg, ctx["task_router"], state), (first_band, candidates, first_limit))
             await session.commit()
@@ -831,8 +802,7 @@ async def stage_cloud_window(ctx: dict[str, Any]) -> dict[str, int]:
             logger.warning("stage_cloud_window: tick aborted by an unexpected error -> rolling back, holding all", exc_info=True)
             await session.rollback()
             # phaze-9sqa: ``state.scanned`` (every row this tick examined across all pages), not the first
-            # page's length -- the rollback discards the whole tick, so everything walked is held. It is at
-            # least ``len(candidates)``, so the single-page abort still reports exactly what it always did.
+            # page's length -- the rollback discards the whole tick, so everything walked is held.
             return {"staged": 0, "skipped": max(state.scanned, len(candidates))}
 
     _report_tick_outcome(state, limit, fileserver_agent.id)

@@ -1,6 +1,6 @@
 """Control-side SAQ cron: release proposals a dead Execute batch left in EXECUTING (phaze-o63kv, review R1 F3).
 
-CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary): needs ``ctx["async_session"]`` and
+CONTROL-ONLY (D-03, the control-vs-agent DB boundary): needs ``ctx["async_session"]`` and
 ``ctx["redis"]``, both wired in ``phaze.tasks.controller.startup``. Never imported or registered by
 ``phaze.tasks.agent_worker`` or anything under ``phaze.tasks._shared``.
 
