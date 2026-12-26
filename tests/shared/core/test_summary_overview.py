@@ -427,7 +427,6 @@ def test_template_uses_shared_primitives_native_htmx_links_and_responsive_grids(
     assert "$store.pipeline.summaryRecentLifetime" in rendered
     assert "md:grid-cols-2" in rendered
     assert "md:grid-cols-3" in rendered
-    assert "xl:grid-cols-3" in rendered
     assert "w-[" not in rendered
     links = soup.select("a[hx-get]")
     assert links

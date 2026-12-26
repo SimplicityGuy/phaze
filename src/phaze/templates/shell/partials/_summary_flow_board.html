@@ -1,58 +1,36 @@
 {# phaze-vvzam: the Summary flow board. Values come from summary.flow / summary.flow_edges / summary.bottleneck
    (routers/shell/summary.py, phaze-g9gua); nothing here computes a number.
 
-   The <svg> is role="img": a picture, so it holds NO links -- an image's children are presentational and a
-   focusable link inside one is unreachable to assistive technology. The stage links are the cards below it,
-   which carry the same status text. The picture is md+ only (it does not scale down to a phone legibly); the
-   cards stay at every width, and the visually hidden list carries every node and edge value at every width.
+   The <svg> is role="group", not "img": an image's children are presentational, and the nodes are links. Each node is an <a>
+   to its stage (the cards' job below xl), named from its own live text via aria-labelledby, so the name follows the store.
+   The picture is xl+ only: its text is 13 user units in a 960-unit viewBox, so it renders at >= 12 px only once the
+   board is ~890 px wide, which is what xl's workspace gives (phaze-e5rr3). Below xl the cards are the view. Each width shows the
+   pipeline once; the visually hidden list carries the EDGES only, because the nodes are announced by their own links.
 
    Unknown is never zero: an unmeasured edge has width None and is drawn dashed at a fixed stroke, a measured
    zero keeps its own hairline, and both read in text as a dash or a 0 respectively. #}
 {% import "shell/partials/_flow_figure.html" as flow %}
 {% set _nodes = summary.flow %}
 {% set _box = {
-    0: {"x": 10, "y": 72, "w": 110},
-    1: {"x": 160, "y": 14, "w": 140},
-    2: {"x": 160, "y": 130, "w": 140},
-    3: {"x": 360, "y": 72, "w": 130},
-    4: {"x": 530, "y": 72, "w": 130},
-    5: {"x": 700, "y": 72, "w": 130},
-    6: {"x": 160, "y": 206, "w": 140},
+    0: {"x": 10, "y": 70, "w": 140},
+    1: {"x": 200, "y": 10, "w": 170},
+    2: {"x": 200, "y": 130, "w": 170},
+    3: {"x": 420, "y": 70, "w": 140},
+    4: {"x": 610, "y": 70, "w": 140},
+    5: {"x": 800, "y": 70, "w": 150},
+    6: {"x": 200, "y": 250, "w": 170},
 } %}
 {% set _paths = {
-    "discover-metadata": "M120 100 C140 100 140 42 160 42",
-    "discover-analyze": "M120 100 C140 100 140 158 160 158",
-    "metadata-join": "M300 42 C315 42 315 100 330 100",
-    "analyze-join": "M300 158 C315 158 315 100 330 100",
-    "join-propose": "M330 100 L360 100",
-    "propose-review": "M490 100 L530 100",
-    "review-apply": "M660 100 L700 100",
-    "discover-tracklists": "M65 128 C65 234 120 234 160 234",
+    "discover-metadata": "M150 116 C175 116 175 56 200 56",
+    "discover-analyze": "M150 116 C175 116 175 176 200 176",
+    "metadata-join": "M370 56 C382 56 382 116 395 116",
+    "analyze-join": "M370 176 C382 176 382 116 395 116",
+    "join-propose": "M395 116 L420 116",
+    "propose-review": "M560 116 L610 116",
+    "review-apply": "M750 116 L800 116",
+    "discover-tracklists": "M80 162 C80 296 140 296 200 296",
 } %}
 {% set _bottleneck = summary.bottleneck %}
-{% macro _value(node) -%}
-{%- if node.href == '/s/rename' -%}{{ node.detail }}
-{%- elif node.href == '/s/apply' -%}{{ node.done | thousands }} files executed, {{ node.detail }}
-{%- elif node.href == '/s/discover' -%}{{ node.done | thousands }} files
-{%- elif node.href == '/s/tracklist' -%}{{ node.done | thousands }} files with tracklists, optional enrichment
-{%- else -%}{{ node.done | thousands }} of {{ node.total | thousands }} files
-{%- endif -%}
-{%- endmacro %}
-{# The text list's twin of _value: the same words with each figure bound live (HTML context, so spans). #}
-{% macro _value_live(node) -%}
-{%- if node.href == '/s/rename' -%}{{ flow.fig(node.store_keys.total, node.total) }} {{ node.detail_suffix }}
-{%- elif node.href == '/s/apply' -%}{{ flow.fig(node.store_keys.done, node.done) }} files executed, {{ flow.fig(node.store_keys.total, node.total) }} {{ node.detail_suffix }}
-{%- elif node.href == '/s/discover' -%}{{ flow.fig(node.store_keys.done, node.done) }} files
-{%- elif node.href == '/s/tracklist' -%}{{ flow.fig(node.store_keys.done, node.done) }} files with tracklists, optional enrichment
-{%- else -%}{{ flow.fig(node.store_keys.done, node.done) }} of {{ flow.fig(node.store_keys.total, node.total) }} files
-{%- endif -%}
-{%- endmacro %}
-{% macro _status(node) -%}
-{{ node.status.label }}{% if node.status.failed %}, {{ node.status.failed | thousands }} failed{% endif %}{% if node.status.missing %}, {{ node.status.missing | thousands }} missing{% endif %}
-{%- endmacro %}
-{% macro _status_live(node) -%}
-{% if node.href == '/s/tracklist' %}{{ flow.tracklist_status(node.status.label) }}{% else %}{{ _status(node) }}{% endif %}
-{%- endmacro %}
 {% macro _bottleneck_text(bottleneck) -%}
 {%- if bottleneck.source == 'unavailable' -%}Bottleneck unknown: {{ bottleneck.title }}
 {%- elif bottleneck.node -%}Bottleneck: {{ bottleneck.node }} — {{ bottleneck.title }}
@@ -62,41 +40,57 @@
 
 <p data-flow-bottleneck="{{ _bottleneck.source }}" class="mt-3 text-xs text-gray-700 dark:text-gray-300">{{ _bottleneck_text(_bottleneck) }}</p>
 
-<figure data-flow-board class="mt-3 hidden min-w-0 md:block">
-    <svg role="img" aria-labelledby="summary-flow-board-title" aria-describedby="summary-flow-board-desc" viewBox="0 0 840 272" preserveAspectRatio="xMidYMid meet" class="block h-auto w-full max-w-full" focusable="false">
+<figure data-flow-board class="mt-3 hidden min-w-0 xl:block">
+    <svg role="group" aria-labelledby="summary-flow-board-title" aria-describedby="summary-flow-board-desc" viewBox="0 0 960 350" preserveAspectRatio="xMidYMid meet" class="block h-auto w-full max-w-full" focusable="false">
         <title id="summary-flow-board-title">Pipeline flow board</title>
-        <desc id="summary-flow-board-desc">{% for node in _nodes %}{{ node.name }}: {{ _value(node) }}, {{ _status(node) }}. {% endfor %}{% for edge in summary.flow_edges %}{{ edge.source }} to {{ edge.target }}: {{ edge.value | thousands }} {{ edge.unit }}. {% endfor %}{{ _bottleneck_text(_bottleneck) }}.</desc>
+        <desc id="summary-flow-board-desc">Each stage is a link to its page. {% for edge in summary.flow_edges %}{{ edge.source }} to {{ edge.target }}: {{ edge.value | thousands }} {{ edge.unit }}. {% endfor %}{{ _bottleneck_text(_bottleneck) }}.</desc>
         {% for edge in summary.flow_edges %}
         <path data-flow-edge="{{ edge.id }}" data-edge-state="{{ edge.state }}" d="{{ _paths[edge.id] }}" fill="none" stroke-linecap="round"
             {% if edge.state == 'unknown' %}stroke-width="2" stroke-dasharray="4 4" class="stroke-gray-400 dark:stroke-gray-500"
             {% elif edge.state == 'empty' %}stroke-width="{{ edge.width }}" class="stroke-gray-300 dark:stroke-gray-600"
             {% else %}stroke-width="{{ edge.width }}" class="stroke-blue-500/70 dark:stroke-blue-400/70"{% endif %}></path>
         {% endfor %}
-        <circle cx="330" cy="100" r="3" class="fill-gray-400 dark:fill-gray-500"></circle>
-        {% for node in _nodes %}
-        {% set box = _box[loop.index0] %}
+        <circle cx="395" cy="116" r="3" class="fill-gray-400 dark:fill-gray-500"></circle>
+        {# Reading and Tab order: Discover, Metadata, Analyze, Tracklists, Propose, Review, Execute (the data order ends with
+           Tracklists; the boxes are indexed by data order, so only the walk is reordered). #}
+        {% for idx in [0, 1, 2, 6, 3, 4, 5] %}
+        {% set node = _nodes[idx] %}
+        {% set box = _box[idx] %}
         {% set outlined = _bottleneck.node == node.name %}
-        <g data-flow-node="{{ node.name }}"{% if outlined %} data-bottleneck="true"{% endif %}>
-            <rect x="{{ box.x }}" y="{{ box.y }}" width="{{ box.w }}" height="56" rx="6"
-                {% if outlined %}stroke-width="3" class="fill-white stroke-amber-500 dark:fill-phaze-panel dark:stroke-amber-400"{% else %}stroke-width="1" class="fill-white stroke-gray-300 dark:fill-phaze-panel dark:stroke-phaze-border"{% endif %}></rect>
-            <text x="{{ box.x + 8 }}" y="{{ box.y + 14 }}" font-size="9" letter-spacing="1.5" class="fill-gray-900 uppercase dark:fill-gray-100">{{ node.name }}</text>
-            <text x="{{ box.x + 8 }}" y="{{ box.y + 29 }}" font-size="10" font-weight="600" class="fill-gray-900 font-mono dark:fill-gray-100">{% if node.href == '/s/discover' %}{{ flow.fig_svg(node.store_keys.done, node.done) }}{% elif node.href == '/s/tracklist' %}{{ flow.fig_svg(node.store_keys.done, node.done) }} files{% elif node.href == '/s/rename' %}{{ flow.fig_svg(node.store_keys.total, node.total) }} waiting{% elif node.href == '/s/apply' %}{{ flow.fig_svg(node.store_keys.done, node.done) }} executed{% else %}{{ flow.fig_svg(node.store_keys.done, node.done) }} / {{ flow.fig_svg(node.store_keys.total, node.total) }}{% endif %}</text>
-            <text x="{{ box.x + 8 }}" y="{{ box.y + 41 }}" font-size="9" class="fill-gray-600 dark:fill-gray-300">{% if node.href == '/s/tracklist' %}{{ flow.tracklist_status_svg(node.status.label) }}{% else %}{{ node.status.label }}{% endif %}</text>
-            {% if node.status.failed or node.status.missing %}
-            <text x="{{ box.x + 8 }}" y="{{ box.y + 52 }}" font-size="9" class="fill-red-700 dark:fill-red-300">{% if node.status.failed %}{{ node.status.failed | thousands }} failed{% endif %}{% if node.status.failed and node.status.missing %} · {% endif %}{% if node.status.missing %}{{ node.status.missing | thousands }} missing{% endif %}</text>
+        {% set ns = namespace(row=0, ids=["fn" ~ idx ~ "-name", "fn" ~ idx ~ "-value", "fn" ~ idx ~ "-status"]) %}
+        {# Each node is a link to its stage, like its card: an SVG <a> is not an HTMLAnchorElement, so htmx does not cancel the
+           native navigation for it; @click.prevent does, and htmx still swaps. aria-labelledby names it from its own live text. #}
+        <a data-flow-node="{{ node.name }}" href="{{ node.href }}" hx-get="{{ node.href }}" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" @click.prevent
+           {% if outlined %}data-bottleneck="true" {% endif %}aria-labelledby="{{ ns.ids | join(' ') }}{% if node.href == '/s/apply' %} fn{{ idx }}-approved{% endif %}{% if node.status.failed %} fn{{ idx }}-failed{% endif %}{% if node.status.missing %} fn{{ idx }}-missing{% endif %}"
+           class="group cursor-pointer focus:outline-none">
+            <rect x="{{ box.x }}" y="{{ box.y }}" width="{{ box.w }}" height="92" rx="6"
+                {% if outlined %}stroke-width="3" class="fill-white stroke-amber-500 group-hover:fill-gray-50 dark:fill-phaze-panel dark:stroke-amber-400 dark:group-hover:fill-white/5"{% else %}stroke-width="1" class="fill-white stroke-gray-300 group-hover:fill-gray-50 dark:fill-phaze-panel dark:stroke-phaze-border dark:group-hover:fill-white/5"{% endif %}></rect>
+            <rect x="{{ box.x - 4 }}" y="{{ box.y - 4 }}" width="{{ box.w + 8 }}" height="100" rx="9" fill="none" stroke-width="3" class="stroke-blue-500 opacity-0 group-focus-visible:opacity-100"></rect>
+            <text id="fn{{ idx }}-name" x="{{ box.x + 8 }}" y="{{ box.y + 18 }}" font-size="13" letter-spacing="1" class="fill-gray-900 uppercase dark:fill-gray-100">{{ node.name }}</text>
+            <text id="fn{{ idx }}-value" x="{{ box.x + 8 }}" y="{{ box.y + 35 }}" font-size="13" font-weight="600" class="fill-gray-900 font-mono dark:fill-gray-100">{% if node.href == '/s/discover' %}{{ flow.fig_svg(node.store_keys.done, node.done) }}{% elif node.href == '/s/tracklist' %}{{ flow.fig_svg(node.store_keys.done, node.done) }} files{% elif node.href == '/s/rename' %}{{ flow.fig_svg(node.store_keys.total, node.total) }} waiting{% elif node.href == '/s/apply' %}{{ flow.fig_svg(node.store_keys.done, node.done) }} executed{% else %}{{ flow.fig_svg(node.store_keys.done, node.done) }} / {{ flow.fig_svg(node.store_keys.total, node.total) }}{% endif %}</text>
+            <text id="fn{{ idx }}-status" x="{{ box.x + 8 }}" y="{{ box.y + 52 }}" font-size="13" class="fill-gray-600 dark:fill-gray-300">{% if node.href == '/s/tracklist' %}{{ flow.tracklist_status_svg(node.status.label) }}{% else %}{{ node.status.label }}{% endif %}</text>
+            {% set ns.row = 3 %}
+            {# What the Execute card says that its value line does not: how many approved changes are waiting to run. #}
+            {% if node.href == '/s/apply' %}
+            <text id="fn{{ idx }}-approved" x="{{ box.x + 8 }}" y="{{ box.y + 18 + 17 * ns.row }}" font-size="13" class="fill-gray-600 dark:fill-gray-300">{{ flow.fig_svg(node.store_keys.total, node.total) }} {{ node.detail_suffix }}</text>
+            {% set ns.row = ns.row + 1 %}
             {% endif %}
-        </g>
+            {% if node.status.failed %}
+            <text id="fn{{ idx }}-failed" x="{{ box.x + 8 }}" y="{{ box.y + 18 + 17 * ns.row }}" font-size="13" class="fill-red-700 dark:fill-red-300">{{ node.status.failed | thousands }} failed</text>
+            {% set ns.row = ns.row + 1 %}
+            {% endif %}
+            {% if node.status.missing %}
+            <text id="fn{{ idx }}-missing" x="{{ box.x + 8 }}" y="{{ box.y + 18 + 17 * ns.row }}" font-size="13" class="fill-red-700 dark:fill-red-300">{{ node.status.missing | thousands }} missing</text>
+            {% endif %}
+        </a>
         {% endfor %}
     </svg>
     <figcaption class="mt-2 text-xs text-muted">Edge widths show the files holding each stage's output; Metadata and Analyze count music and video files only. Tracklists are optional enrichment and do not gate proposals. Dashed edges were not measured.</figcaption>
 </figure>
 
-<div data-flow-text class="sr-only">
-    <h3>Pipeline flow values</h3>
+<div data-flow-text class="sr-only hidden xl:block">
+    <h3>Pipeline flow edges</h3>
     <ul>
-        {% for node in _nodes %}
-        <li data-flow-text-node="{{ node.name }}">{{ node.name }}: {{ _value_live(node) }}; status {{ _status_live(node) }}{% if _bottleneck.node == node.name %}; bottleneck{% endif %}</li>
-        {% endfor %}
         {% for edge in summary.flow_edges %}
         <li data-flow-text-edge="{{ edge.id }}">{{ edge.source }} to {{ edge.target }}: {{ flow.fig(edge.key, edge.value) }} {{ edge.unit }}</li>
         {% endfor %}
