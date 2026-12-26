@@ -108,6 +108,9 @@ just download-models models   # only on a host with no model set; see docs/quick
 just up
 ```
 
+The MTG models that `just download-models` fetches are under a NonCommercial Creative Commons
+licence, not under phaze's MIT licence; see [Third-party licences](#third-party-licences).
+
 `just install` synchronizes the Python environment and builds the Tailwind CSS bundle with the
 pinned standalone binary; no Node toolchain is required. `just up` starts the application-server
 stack: API, controller worker, PostgreSQL, and Redis. The API auto-migrates by default and serves
@@ -214,3 +217,25 @@ canonical pages above for current behavior.
 ## License
 
 Phaze is released under the [MIT License](LICENSE).
+
+## Third-party licences
+
+phaze's own code is MIT. The components below are not phaze's code and keep their own licences.
+[NOTICE.md](NOTICE.md) has the versions, the exact upstream files and their SHA-256, what each file
+says word for word, and the open questions. Everything here was read from those upstream files on
+2026-12-26; it is a factual record, not legal advice.
+
+| Component | Version | Licence as the upstream file states it | Read from | Published images that contain it |
+|---|---|---|---|---|
+| Essentia, as the `essentia-tensorflow` wheel | `2.1b6.dev1438` (`uv.lock`), built from MTG/essentia [`8dbdc073`](https://github.com/MTG/essentia/tree/8dbdc0735c0dc54fc2c57e083883b4baba7bf272) | GNU AGPL v3; wheel metadata `AGPL-3.0-only` | the wheel's `COPYING.txt`, identical to [`COPYING.txt` at `8dbdc073`](https://github.com/MTG/essentia/blob/8dbdc0735c0dc54fc2c57e083883b4baba7bf272/COPYING.txt) | `ghcr.io/simplicityguy/phaze:<tag>` and `ghcr.io/simplicityguy/phaze/job:<tag>` (linux/amd64) |
+| Essentia, built from source | MTG/essentia [`b9fa6cb6`](https://github.com/MTG/essentia/tree/b9fa6cb674ca43dfb94d28d293aeda441c6745db) (`ESSENTIA_SHA` in `Dockerfile.agent-arm64`) | GNU AGPL v3; source headers add "or (at your option) any later version" | [`COPYING.txt` at `b9fa6cb6`](https://github.com/MTG/essentia/blob/b9fa6cb674ca43dfb94d28d293aeda441c6745db/COPYING.txt) | `ghcr.io/simplicityguy/phaze:<tag>-arm64` (linux/arm64) |
+| MTG Essentia models: 34 models, 68 files | `version` 1 in each `.json`; list in [NOTICE.md](NOTICE.md#mtg-essentia-models) | Creative Commons NonCommercial 4.0: CC BY-NC-ND in the `LICENSE` heading, CC BY-NC-SA in its link and in `README.md`; a proprietary licence for commercial use on request | [`models/LICENSE`](https://essentia.upf.edu/models/LICENSE), [`models/README.md`](https://essentia.upf.edu/models/README.md) | none; fetched by `just download-models` and mounted at run time |
+
+- **The models' licence is NonCommercial.** Both upstream files name NonCommercial terms, and MTG's
+  `LICENSE` says that "for a commercial use, the models are also available under proprietary license
+  upon request".
+- **Upstream is inconsistent in two places**, quoted as found in [NOTICE.md](NOTICE.md#open-questions):
+  the models' NonCommercial-NoDerivatives heading against the NonCommercial-ShareAlike link, and
+  Essentia's `AGPL-3.0-only` wheel metadata against its "any later version" source headers.
+- **Not covered here:** the amd64 wheel also bundles `libtensorflow` and `libdrm`, and its licence
+  folder carries only Essentia's own files.

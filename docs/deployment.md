@@ -877,6 +877,9 @@ given and refuses to start without it. On a host that has no copy, provision one
 just download-models models        # -> ./models, the default MODELS_PATH bind source
 ```
 
+The MTG models it fetches are under a NonCommercial Creative Commons licence, not under phaze's
+MIT licence; see [Third-party licences](../README.md#third-party-licences).
+
 This runs `bash scripts/download-models.sh models` (the output directory is required; nothing
 pulls ~3.1 GB by default). On a host that already holds the consolidated model directory, set
 `MODELS_PATH` in `.env` to it instead and provision nothing.
