@@ -538,7 +538,9 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     assert "resolved" in await cue.inner_text()
     await row.get_by_role("button", name="UNDO", exact=True).click()
     await row.get_by_role("button", name="APPROVE", exact=True).wait_for()
-    assert "preview must confirm" in await cue.inner_text()
+    # phaze-3n885: an undo's row swap now checks its own destination for a conflict too (the row reserves it again), so it
+    # states eligibility as the page render does, instead of "preview must confirm".
+    assert "Eligible for selected bulk approval at 90%" in await cue.inner_text()
     assert await page.locator(f"#changes-eligibility-{target.id}").count() == 1
     await row.get_by_role("button", name="EDIT", exact=True).click()
     await row.locator('input[name="proposed_filename"]').fill("live-floor-reviewed.mp3")

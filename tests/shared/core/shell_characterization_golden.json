@@ -52,6 +52,7 @@
     "GET /pipeline/tracklist-sets",
     "GET /preview/",
     "GET /proposals/",
+    "GET /proposals/review-counts",
     "GET /proposals/{proposal_id}/detail",
     "GET /proposals/{proposal_id}/timeline",
     "GET /record/{file_id}",
@@ -2030,6 +2031,11 @@
       ],
       [
         "div",
+        "changes-counts-refresh",
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
+      ],
+      [
+        "div",
         "pipeline-stats",
         "{\"hx-get\": \"/pipeline/stats\", \"hx-swap\": \"innerHTML\", \"hx-trigger\": \"every 5s [document.visibilityState === 'visible'], refresh\", \"hx-vals\": \"js:{lane: new URLSearchParams(location.search).get(\\\"lane\\\")}\"}"
       ],
@@ -2316,6 +2322,11 @@
         "button",
         "attention-pill",
         "{\"hx-get\": \"/shell/attention\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#attention-tray-content\", \"hx-trigger\": \"attention:load\"}"
+      ],
+      [
+        "div",
+        "changes-counts-refresh",
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
       ],
       [
         "div",
@@ -2907,6 +2918,11 @@
         "button",
         "attention-pill",
         "{\"hx-get\": \"/shell/attention\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#attention-tray-content\", \"hx-trigger\": \"attention:load\"}"
+      ],
+      [
+        "div",
+        "changes-counts-refresh",
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
       ],
       [
         "div",
