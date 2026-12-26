@@ -40,6 +40,7 @@ not unique, so without it a tied block orders arbitrarily (heap order).
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -162,9 +163,57 @@ class _DispatchRow(NamedTuple):
     sha256_hash: str
 
 
+def _destination_violations(proposed_filename: str, proposed_path: str | None, current_path: str) -> tuple[DestinationViolation, ...]:
+    """The name or folder rules one stored destination breaks. The single rule call every dispatch read shares."""
+    return validate_proposed_destination(proposed_filename, proposed_path, source_name_of(current_path))
+
+
 def _row_violations(row: _DispatchRow) -> tuple[DestinationViolation, ...]:
     """The name or folder rules one approved row breaks (phaze-vecbf). Such a row is never dispatched."""
-    return validate_proposed_destination(row.proposed_filename, row.proposed_path, source_name_of(row.current_path))
+    return _destination_violations(row.proposed_filename, row.proposed_path, row.current_path)
+
+
+# Rows between two hand-backs of the event loop while counting (the rules are pure Python, about 80 ms per 10,000 rows).
+_YIELD_EVERY = 500
+
+
+class ReadyCandidates(NamedTuple):
+    """What the rail's ready count needs from the database: the approved rows' four columns and the agents that may receive work."""
+
+    rows: list[tuple[str, str, str | None, str]]
+    capable: frozenset[str]
+
+
+async def read_ready_candidates(session: AsyncSession) -> ReadyCandidates:
+    """Read, as plain columns, every approved proposal on a non-revoked agent (phaze-ejxke). Reads only; ends with the fetch.
+
+    Never the full proposal row with its stored ``context_used``: that is what made the Execute page's own read cost
+    about four times as much with 10,000 approved rows.
+    """
+    capable = await execute_capable_agent_ids(session)
+    stmt = (
+        select(FileRecord.agent_id, RenameProposal.proposed_filename, RenameProposal.proposed_path, FileRecord.current_path)
+        .select_from(RenameProposal)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None))
+    )
+    return ReadyCandidates([(a, f, p, c) for a, f, p, c in (await session.execute(stmt)).all()], capable)
+
+
+async def count_ready(candidates: ReadyCandidates) -> int:
+    """How many of ``candidates`` the next dispatch would send: capable agent, destination breaking no rule.
+
+    Needs no session, so a caller can release its connection first. It hands the event loop back every
+    ``_YIELD_EVERY`` rows, because the rules are pure Python.
+    """
+    ready = 0
+    for index, (agent_id, proposed_filename, proposed_path, current_path) in enumerate(candidates.rows):
+        if agent_id in candidates.capable and not _destination_violations(proposed_filename, proposed_path, current_path):
+            ready += 1
+        if index % _YIELD_EVERY == _YIELD_EVERY - 1:
+            await asyncio.sleep(0)
+    return ready
 
 
 def _log_refused(batch_id: uuid.UUID, refused: dict[uuid.UUID, tuple[DestinationViolation, ...]]) -> None:

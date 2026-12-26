@@ -68,9 +68,9 @@ async def test_live_store_counts_keep_their_separators_after_every_update(page: 
         assert str(discovered) not in (rail or "").replace(expected, ""), "the raw, unformatted count is also on the page"
 
     analyze = await page.locator('[data-rail-stage="analyze"]').text_content()
-    assert "94,772 / 103,338" in (analyze or "")
+    assert "94,772 of 103,338 done" in (analyze or "")
     proposals = await page.locator('[data-rail-stage="propose"]').text_content()
-    assert "1,000 / 54,321" in (proposals or "")
+    assert "1,000 of 54,321 done" in (proposals or "")
     # The Agents secondary line formats visible inventory independently of activity.
     agents = await page.locator('[data-rail-stage="agents"]').text_content()
     assert "1,200 agents · 3,399 clusters" in (agents or "")

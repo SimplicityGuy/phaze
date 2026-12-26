@@ -430,7 +430,7 @@ async def test_shell_rail_marks_metadata_status_unavailable(
     assert "$store.pipeline.metadataStatusKnown ?" in response.text
     assert "$store.pipeline.metadataStatusDone" in response.text
     assert "Metadata status unavailable" in response.text
-    assert ">— / —</span>" in response.text
+    assert ">— of —</span>" in response.text
 
 
 @pytest.mark.asyncio
