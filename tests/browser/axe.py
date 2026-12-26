@@ -38,7 +38,9 @@ Loading
 axe is read from a checked-in copy (``tests/vendor/cdn/``, phaze-irjg4) and verified against a pinned
 SHA-384 digest BEFORE it is injected, then handed to the page as inline script content. It used to be
 fetched from the CDN once per session, which made a CDN blip fail the accessibility gate; the pinned URL
-is kept as the name the copy stands for and as the key ``tests/browser/cdn_assets.py`` serves it under.
+is kept as the name of the release the copy is. It is the one file left under ``tests/vendor/cdn/``: the
+product's own scripts and fonts moved to ``src/phaze/static/vendor/`` (phaze-efzqq), and the browser suite
+loads those from the app like any operator's browser does.
 
 * **Verified in Python, not by SRI.** Playwright's ``add_script_tag`` has no ``integrity``
   parameter, and hand-writing the tag would put the check in a place whose failure mode is a silent
@@ -52,6 +54,7 @@ is kept as the name the copy stands for and as the key ``tests/browser/cdn_asset
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
 
@@ -59,6 +62,7 @@ from typing import Any
 # anything -- the same reasoning behind the repo's frozen pre-commit hook SHAs.
 AXE_URL = "https://cdn.jsdelivr.net/npm/axe-core@4.10.3/axe.min.js"
 AXE_SHA384 = "17w4i/EfU4m8vRTTBQs69gAb/fjBpQi0/OOcQTspZXbRlDA0OcGoZX3ZUxQpgTYL"
+AXE_PATH = Path(__file__).resolve().parents[1] / "vendor" / "cdn" / "axe-core-4.10.3.min.js"
 
 _SOURCE_CACHE: dict[str, str] = {}
 
@@ -70,9 +74,7 @@ def axe_source() -> str:
 
     import base64
 
-    from tests.browser.cdn_assets import asset_path
-
-    content = asset_path(AXE_URL).read_bytes()
+    content = AXE_PATH.read_bytes()
     digest = base64.b64encode(hashlib.sha384(content).digest()).decode()
     if digest != AXE_SHA384:
         raise RuntimeError(

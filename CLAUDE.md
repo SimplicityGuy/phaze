@@ -735,8 +735,9 @@ alphabetically sorted dependencies.
 `pyproject.toml` is authoritative for versions; this section is for the *reasons*.
 
 **FastAPI** + **Jinja2 / HTMX 2 / Alpine.js / Tailwind 4** — server-rendered admin UI, no JS build
-step (Tailwind compiles at image-build time from a pinned standalone binary; HTMX and Alpine from
-CDN). **SQLAlchemy 2 async + asyncpg + Alembic** on **PostgreSQL 18**. **SAQ** (`saq[postgres]`) for
+step (Tailwind compiles at image-build time from a pinned standalone binary; HTMX, Alpine and the
+Inter/Jura fonts are checked-in files phaze serves itself, never a CDN — see "Vendored UI files"
+below). **SQLAlchemy 2 async + asyncpg + Alembic** on **PostgreSQL 18**. **SAQ** (`saq[postgres]`) for
 the task queue — the broker moved from Redis to Postgres in Phase 36, so **Valkey 9** (the
 Redis-protocol server; clients stay on redis-py) is now cache, LLM rate limiting, execution progress
 and counters only. **mutagen** for tag read *and* write.
@@ -752,6 +753,40 @@ and counters only. **mutagen** for tag read *and* write.
 | **FFmpeg 7.1.x via the base image tag — deliberately NOT `ffmpeg=<version>`** | Debian locks the upstream MAJOR.MINOR line per release, so `trixie` **is** the pin; an explicit version would select *away* from security updates. 7.1 is also the line the essentia wheel statically links (amd64) and the arm64 agent compiles against (`libav*-dev`, same Debian source package as the CLI) — so base and analysis library move together or not at all. Reaching it required moving the agent base bookworm → trixie, not adding a pin. **CI still tests 8.1** — a settled operator decision, `docs/design/0013-ffmpeg-pin.md` §7. |
 | **chromaprint (system)** | Retained permanently with **no known consumer**. It is *not* an essentia runtime dependency (`ldd` on the deployed `_essentia` extension shows no link; `import essentia` succeeds without it) and no phaze source calls `fpcalc`/`acoustid`. **Operator decision 2026-07-29: keep** — a runtime `dlopen` path was never exhaustively ruled out and the install cost is trivial. **Do not re-open as a cleanup task.** See `docs/design/0002-fingerprint-removal.md`. |
 | **pyacoustid** | Never a dependency and never used. The fingerprinting feature it would have served was removed from the product on 2026-07-28 (epic `phaze-0jpe`). |
+
+**Vendored UI files: phaze serves its own htmx, Alpine and fonts.** htmx, the htmx SSE extension,
+Alpine, Alpine Focus and the Inter/Jura fonts live in `src/phaze/static/vendor/` (each library's
+licence text in `licenses/` beside them) and `shell.html` loads them through `static_url()`. No
+template asks another host for a script, stylesheet or font. They used to come from unpkg, jsdelivr
+and Google Fonts, and with those hosts unreachable every button was dead and nothing said so.
+**Operator decision 2026-12-25** (AskUserQuestion, dispatch session). Question as put: *"The admin
+UI loads htmx, Alpine and fonts from public CDNs. If the internet is down, every button is dead and
+nothing says so. The review left the fix to you. Which one?"* Answer as given (selected option
+label, verbatim): *"Serve them from phaze (Recommended)"*. Durable record: epic `phaze-hlvrl`; the
+work is bead `phaze-efzqq`. If one of these scripts still fails to load, the shell shows a notice
+naming it (`#asset-load-notice`). The guards: `tests/shared/core/test_vendored_assets.py` (every
+file's version and SHA-256, the load order, the build context), `test_no_external_assets.py` (every
+template and served stylesheet), `tests/browser/test_offline_assets.py` (the UI with all non-local
+requests blocked, and the notice), and a CI step in `docker-validate.yml` that checks the built image
+carries every file byte for byte.
+
+To update a vendored file:
+
+1. Download the new release from the `upstream` URL its pin names in `test_vendored_assets.py`,
+   with the version changed. Keep the version in the filename (`htmx-2.0.11.min.js`) so every
+   release gets a new URL; `git mv` the old file rather than adding a second one.
+2. Change the `static_url('vendor/…')` name in `shell.html`. Keep the order: htmx, then the SSE
+   extension, then Alpine Focus, then Alpine core. **Focus must load before Alpine core.** Bump
+   Focus and Alpine together.
+3. Update that file's `Pin` (version, `sha256` from `shasum -a 256 <file>`, upstream) and, if the
+   licence text changed, the file under `licenses/` and its pin in `LICENCES`. Read the release
+   notes before you take a new digest: the pin only means something if somebody looked at what
+   changed.
+4. For the fonts, fetch the Google Fonts stylesheet with a Chrome user agent, keep its rules
+   verbatim, point each `url()` at a file beside `fonts.css` instead of `fonts.gstatic.com`, and
+   pin each new woff2. Layout tests measure text in these faces (`test_files_details_width.py`).
+5. Run `just test-browser`: the htmx and Alpine version checks in `test_offline_assets.py` pin the
+   running versions too.
 
 **One Redis-protocol image everywhere: `valkey/valkey:9-alpine`** — production compose, both CI
 service containers, the local harness (`test_valkey_image` in the justfile) and the real-server test

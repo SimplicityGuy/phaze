@@ -136,7 +136,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from tests.browser.cdn_assets import serve_cdn_assets_locally
+from tests.browser.offline import block_foreign_requests
 
 
 if TYPE_CHECKING:
@@ -469,7 +469,7 @@ async def _browser_pages(chromium_browser: Any, live_server: str, request: pytes
             contexts.append(context)
             await context.tracing.start(screenshots=True, snapshots=True, sources=True)
             await _pin_theme(context, theme)
-            await serve_cdn_assets_locally(context, live_server)
+            await block_foreign_requests(context, live_server)
             return await context.new_page()
 
         yield _open

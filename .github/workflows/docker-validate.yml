@@ -71,6 +71,18 @@ jobs:
           docker run --rm "phaze-validate-api:ci" \
             uv run python -c "import phaze.main; print('✅ import phaze.main OK — native backends (psycopg/essentia) load on the slim base')"
 
+      # phaze-efzqq: the admin UI's htmx, Alpine and fonts are served by phaze from src/phaze/static/vendor/, not a CDN, so an
+      # image without them has a dead UI. tests/shared/core/test_vendored_assets.py pins the checkout's copies; this step checks
+      # the BUILT image carries every one of them byte for byte (sha256sum --strict -c fails on a missing or changed file).
+      - name: 🔎 Vendored UI files are in the api image
+        if: matrix.name == 'api'
+        run: |
+          echo "🔎 Checking the vendored UI files inside the built api image..."
+          (cd src/phaze/static/vendor && find . -type f -print0 | sort -z | xargs -0 sha256sum) > vendor.sha256
+          test -s vendor.sha256
+          docker run --rm -i -w /app/src/phaze/static/vendor "phaze-validate-api:ci" sha256sum --strict -c - < vendor.sha256
+          echo "✅ $(wc -l < vendor.sha256 | tr -d ' ') vendored UI files present and identical in the image"
+
   validate-docker-compose:
     runs-on: ubuntu-latest
     timeout-minutes: 5

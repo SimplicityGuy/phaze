@@ -5,6 +5,33 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ document_title }} | Phaze</title>
 
+    {# phaze-efzqq: the load-failure notice's hook. It must exist before the first vendored script, because each of those names
+       itself here from its onerror attribute. A script that fails to load, or a page whose htmx or Alpine is still missing at
+       the load event, un-hides #asset-load-notice (top of the page body). Nothing here runs on a timer, so a slow load that succeeds
+       never shows it. Plain DOM on purpose: the notice has to work when htmx and Alpine are the scripts that failed. #}
+    <script>
+        (function () {
+            var failed = [];
+            function show() {
+                var notice = document.getElementById('asset-load-notice');
+                if (!notice || !failed.length) return;
+                notice.querySelector('[data-asset-names]').textContent = failed.join(', ');
+                // The role arrives with the message: a hidden element must not count as one of the page's alerts.
+                notice.setAttribute('role', 'alert');
+                notice.hidden = false;
+            }
+            window.phazeAssetFailed = function (name) {
+                if (failed.indexOf(name) === -1) failed.push(name);
+                show();
+            };
+            document.addEventListener('DOMContentLoaded', show);
+            window.addEventListener('load', function () {
+                if (typeof window.htmx === 'undefined') window.phazeAssetFailed('htmx');
+                if (typeof window.Alpine === 'undefined') window.phazeAssetFailed('Alpine.js');
+            });
+        })();
+    </script>
+
     <!-- Favicon -->
     <link rel="icon" type="image/x-icon" href="{{ static_url('favicon.ico') }}">
     <link rel="icon" type="image/svg+xml" sizes="32x32" href="{{ static_url('favicon-32.svg') }}">
@@ -32,26 +59,28 @@
          phaze-mw9l no-cache fallback. -->
     <link rel="stylesheet" href="{{ static_url('css/app.css') }}">
 
-    <!-- Jura font (design language primary) + Inter (body) -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Jura:wght@300;500&display=swap" rel="stylesheet">
+    {# Jura (design language primary) + Inter (body). phaze-efzqq: htmx, its SSE extension, Alpine, Alpine Focus and these fonts
+       are served by phaze from static/vendor/, never from a CDN, so the UI works on a network with no internet access.
+       tests/shared/core/test_vendored_assets.py pins each file's version and checksum; CLAUDE.md says how to update one. #}
+    <link rel="stylesheet" href="{{ static_url('vendor/fonts/fonts.css') }}">
 
     <!-- HTMX -->
-    <script src="https://unpkg.com/htmx.org@2.0.10/dist/htmx.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" crossorigin="anonymous"></script>
+    <script src="{{ static_url('vendor/htmx-2.0.10.min.js') }}" onerror="phazeAssetFailed('htmx')"></script>
     {# phaze-dwevc: the count formatter (window.formatCount) every x-text count binding calls. NOT deferred, and it sits before
        Alpine: a deferred Alpine evaluates its first x-text after this has run, so no binding can see an undefined formatter. #}
     <script src="{{ static_url('js/format_count.js') }}"></script>
     <script defer src="{{ static_url('js/analysis_timeline.js') }}"></script>
 
     <!-- HTMX SSE extension -->
-    <script src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/sse.js" integrity="sha384-QA9wXqexhwzXTuTvuF5QP82pddm3R2hy81UzXi7ioNTqNF2b75hlkkSGjafohhL3" crossorigin="anonymous"></script>
+    <script src="{{ static_url('vendor/htmx-ext-sse-2.2.4.js') }}" onerror="phazeAssetFailed('htmx live-update extension')"></script>
 
     <!-- Alpine Focus plugin (x-trap): powers the record slide-in + ⌘K palette focus-traps.
          MUST load BEFORE Alpine core — plugins register on core init, so load order is
-         load-bearing; version pinned to Alpine core (3.15.12) + SRI SHA-384 (T-61-02 supply-chain). -->
-    <script defer src="https://cdn.jsdelivr.net/npm/@alpinejs/focus@3.15.12/dist/cdn.min.js" integrity="sha384-ysJcnHb6oCzqAGKdoTm+IqKqmPKgxHT+ApZCawkyWOJfMq15WvzW3RRmHl7tWpEY" crossorigin="anonymous"></script>
+         load-bearing; version pinned to Alpine core (3.15.12), checksum pinned by test (T-61-02 supply-chain). -->
+    <script defer src="{{ static_url('vendor/alpinejs-focus-3.15.12.min.js') }}" onerror="phazeAssetFailed('Alpine.js Focus plugin')"></script>
 
     <!-- Alpine.js -->
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.15.12/dist/cdn.min.js" integrity="sha384-pb6hrQvo4s23cEUFtj0CZkzGE3jyK3pj26RIupXXxhSrrcUA/Cn0lZgcCrGH0t6L" crossorigin="anonymous"></script>
+    <script defer src="{{ static_url('vendor/alpinejs-3.15.12.min.js') }}" onerror="phazeAssetFailed('Alpine.js')"></script>
 
     <!-- Theme store: auto/dark/light with localStorage persistence.
 
@@ -282,6 +311,14 @@
 
     <!-- Skip link → the stable swap target (Focus/ARIA baseline) -->
     <a href="#stage-workspace" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:bg-action-brand focus:text-white focus:px-4 focus:py-2 focus:rounded focus:z-50">Skip to workspace</a>
+
+    {# phaze-efzqq: shown only by window.phazeAssetFailed (see <head>) when a script failed to load. Plain HTML and an inline
+       onclick, because htmx and Alpine may be the scripts that are missing. After the skip link, which must stay the first
+       focusable element in <body>. #}
+    <div id="asset-load-notice" hidden class="flex flex-wrap items-center gap-3 border-b border-red-300 bg-red-50 px-4 py-2 text-sm text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-100">
+        <p class="min-w-0 flex-1">Phaze could not load part of its interface (<span data-asset-names></span>), so buttons and live updates on this page may not work. Reload the page. If this keeps happening, check that the phaze server is running and reachable.</p>
+        <button type="button" onclick="window.location.reload()" class="rounded border border-red-400 px-3 py-1 font-semibold hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900">Reload</button>
+    </div>
 
     <!-- Header (h-14): wave logo · ⌘K affordance · D-05 agent status strip · theme toggle. -->
     {% include "shell/partials/header.html" %}
