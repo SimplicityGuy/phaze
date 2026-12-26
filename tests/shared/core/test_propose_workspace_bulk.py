@@ -80,7 +80,9 @@ async def test_propose_routes_decisions_to_review_instead_of_rendering_bulk_cont
     assert 'name="proposal_ids"' not in body
     assert 'aria-label="Select all rows on this page"' not in body
     assert 'hx-patch="/proposals/bulk' not in body
-    assert 'href="/s/rename"' in body and "Review changes" in body
+    assert 'href="/s/rename"' in body and body.count("Open Review") == 1 and "Review changes" not in body, (
+        "one button leads to Changes Review (phaze-qe6dp)"
+    )
 
 
 @pytest.mark.asyncio
