@@ -80,9 +80,27 @@ that is NOT attached to ``Base.metadata``, so **Alembic still never sees it**.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ColumnElement, String, and_, case, cast, column as sa_column, exists, false, func, not_, or_, select, table as sa_table, text
+from sqlalchemy import (
+    ColumnElement,
+    ColumnExpressionArgument,
+    String,
+    and_,
+    case,
+    cast,
+    column as sa_column,
+    exists,
+    false,
+    func,
+    literal,
+    not_,
+    or_,
+    select,
+    table as sa_table,
+    text,
+)
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 import structlog
 
 from phaze.enums.stage import ELIGIBLE_AFTER_FAILURE, FAILURE_IS_TERMINAL, Stage, Status
@@ -92,7 +110,7 @@ from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
-from phaze.models.proposal import RenameProposal
+from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scheduling_ledger import SchedulingLedger
 from phaze.models.stage_skip import StageSkip
 from phaze.services.selected_source_consumers import authoritative_tracklist_clause
@@ -108,8 +126,15 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-def dedup_resolved_clause() -> ColumnElement[bool]:
+def dedup_resolved_clause(file_id: ColumnExpressionArgument[Any] | None = None) -> ColumnElement[bool]:
     """Return the correlated ``dedup-resolved`` predicate for a file (a ``ColumnElement[bool]``).
+
+    ``file_id`` names the column the marker is matched against; it defaults to ``FileRecord.id``.
+    A statement over ``proposals`` alone passes ``RenameProposal.file_id`` (phaze-lolyg): the default
+    form there would correlate to a ``files`` table the statement does not have, and SQLAlchemy
+    would add ``files`` to the FROM list, a cross join. ``~dedup_resolved_clause(...)`` is what the
+    Duplicates page calls a copy that is NOT set aside; being some other copy's keeper
+    (``canonical_file_id``) never counts.
 
     This is a **FILE-LEVEL** predicate, NOT a per-:class:`~phaze.enums.stage.Stage` one -- dedup
     resolution is a corpus-hygiene fact about a file, not one of the pipeline stages. It takes NO
@@ -130,7 +155,53 @@ def dedup_resolved_clause() -> ColumnElement[bool]:
     ``services/dedup.py`` does so at module level. A consumer that sits on the agent side of the
     import boundary must import it INSIDE its function instead (D-00e).
     """
-    return exists(select(DedupResolution.id).where(DedupResolution.file_id == FileRecord.id))
+    return exists(select(DedupResolution.id).where(DedupResolution.file_id == (FileRecord.id if file_id is None else file_id)))
+
+
+async def is_file_set_aside(session: AsyncSession, file_id: uuid.UUID) -> bool:
+    """Whether ``file_id`` is a copy set aside on the Duplicates page: one row read (phaze-lolyg).
+
+    For NAMING a state (a refusal's reason, a record page's word), never for deciding one: every write
+    that refuses a set-aside copy carries :func:`dedup_resolved_clause` in its own WHERE.
+    """
+    return bool(await session.scalar(select(dedup_resolved_clause(literal(file_id, PGUUID(as_uuid=True))))))
+
+
+SET_ASIDE_PROPOSAL_STATUSES: tuple[ProposalStatus, ...] = (ProposalStatus.PENDING, ProposalStatus.APPROVED)
+"""The proposal statuses a set-aside copy keeps without being moved (phaze-lolyg).
+
+Setting a copy aside never changes its proposal: a pending row stays pending and an approved row stays
+approved, so Undo on the Duplicates page restores both exactly. While the marker stands neither can be
+approved or claimed. ``executing`` is deliberately absent: a claimed row's move may already have begun,
+and a begun move finishes and reports normally (the agent claim check refuses only a move not yet begun).
+"""
+
+
+def set_aside_proposal_clause() -> ColumnElement[bool]:
+    """A proposal that is pending or approved for a copy set aside on the Duplicates page (phaze-lolyg).
+
+    Correlates to ``RenameProposal`` (via ``RenameProposal.file_id``), never to ``FileRecord``, so it is
+    safe in a statement over ``proposals`` alone. Every count and list that splits proposals into "needs
+    review", "approved" and "blocked" applies this one predicate, so they all agree on who is set aside.
+    """
+    return and_(RenameProposal.status.in_([status.value for status in SET_ASIDE_PROPOSAL_STATUSES]), dedup_resolved_clause(RenameProposal.file_id))
+
+
+def set_aside_marker_onclause() -> ColumnElement[bool]:
+    """The ON clause that outer-joins a proposal to its file's ``dedup_resolution`` marker, if any.
+
+    ``dedup_resolution.file_id`` is unique, so the join adds no rows. An aggregate that splits every proposal
+    by set-aside state joins once and tests :func:`set_aside_proposal_flag` per row, rather than running the
+    :func:`set_aside_proposal_clause` subquery once per row for each count. Measured with EXPLAIN ANALYZE on
+    11,000 synthetic files and 6,000 proposals (phaze-lolyg bead comment): ``get_proposal_stats`` took a
+    median 8.21 ms and 20,438 shared buffer hits with the subquery per count, 2.86 ms and 125 with the join.
+    """
+    return DedupResolution.file_id == RenameProposal.file_id
+
+
+def set_aside_proposal_flag() -> ColumnElement[bool]:
+    """:func:`set_aside_proposal_clause` over a statement outer-joined with :func:`set_aside_marker_onclause`."""
+    return and_(RenameProposal.status.in_([status.value for status in SET_ASIDE_PROPOSAL_STATUSES]), DedupResolution.id.is_not(None))
 
 
 def applied_clause() -> ColumnElement[bool]:

@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from phaze.database import get_session
 from phaze.models.agent import Agent
+from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import agent_proposals
@@ -254,3 +255,110 @@ async def test_an_unknown_field_is_refused(session: AsyncSession, seed_test_agen
     async with _client(session, token) as ac:
         response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json={**_body(batch_id), "status": "executing"})
     assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# phaze-lolyg: a copy set aside on the Duplicates page while its batch was queued
+# ---------------------------------------------------------------------------
+
+
+async def _set_aside(session: AsyncSession, proposal: RenameProposal) -> None:
+    session.add(DedupResolution(id=uuid.uuid4(), file_id=proposal.file_id, canonical_file_id=None))
+    await session.commit()
+
+
+async def _state(session: AsyncSession, proposal_id: uuid.UUID) -> tuple[str, uuid.UUID | None, object]:
+    stmt = select(RenameProposal).where(RenameProposal.id == proposal_id).execution_options(populate_existing=True)
+    row = (await session.execute(stmt)).scalar_one()
+    return row.status, row.exec_batch_id, row.exec_started_at
+
+
+async def test_a_copy_set_aside_before_its_claim_is_409_and_goes_back_to_approved(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
+    """Set aside, then the agent asks: refused with the reason, and released in the same transaction so it never reads as Moving."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    await _set_aside(session, proposal)
+    async with _client(session, token) as ac:
+        response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+        again = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+    assert response.status_code == 409
+    assert response.json()["detail"] == agent_proposals.SET_ASIDE_REFUSAL
+    assert await _state(session, proposal.id) == (ProposalStatus.APPROVED.value, None, None)
+    # A replayed ask finds the row already released: the ordinary write-free refusal.
+    assert (again.status_code, again.json()["detail"]) == (409, "proposal is approved, not executing")
+
+
+async def test_a_copy_set_aside_after_its_claim_is_answered_204_again_with_its_first_stamp(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str]
+) -> None:
+    """The dispatcher's change 1: stamped, then set aside, then asked again (a lost 204, an SAQ replay) = 204, stamp unchanged."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    async with _client(session, token) as ac:
+        assert (await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))).status_code == 204
+        stamped = await _state(session, proposal.id)
+        await _set_aside(session, proposal)
+        retried = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+    assert retried.status_code == 204, retried.text
+    assert await _state(session, proposal.id) == stamped
+    assert stamped[2] is not None
+
+
+async def test_a_set_aside_copy_named_for_another_batch_is_refused_without_a_write(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
+    """The release is guarded on THIS batch: a stale job's ask leaves another batch's row exactly as it was."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    await _set_aside(session, proposal)
+    async with _client(session, token) as ac:
+        response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(uuid.uuid4()))
+    assert (response.status_code, response.json()["detail"]) == (409, "proposal is claimed by a different batch")
+    assert await _state(session, proposal.id) == (ProposalStatus.EXECUTING.value, batch_id, None)
+
+
+@pytest.mark.parametrize("first", ["cancel", "refusal"])
+async def test_cancel_and_the_set_aside_refusal_release_the_row_once_whichever_lands_first(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str], first: str
+) -> None:
+    """Both releases carry the same guard (executing, this batch, not started), so the second matches nothing.
+
+    The two cannot run truly at once on the test fixtures (one connection); under READ COMMITTED the second
+    UPDATE waits on the first's row lock and re-checks its WHERE against the committed row, which is the
+    ordering exercised here.
+    """
+    from phaze.services.execution_cancel import release_unstarted_proposals
+
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    await _set_aside(session, proposal)
+    async with _client(session, token) as ac:
+        if first == "cancel":
+            assert await release_unstarted_proposals(session, batch_id) == 1
+            await session.commit()
+            response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+            assert (response.status_code, response.json()["detail"]) == (409, "proposal is approved, not executing")
+        else:
+            response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
+            assert (response.status_code, response.json()["detail"]) == (409, agent_proposals.SET_ASIDE_REFUSAL)
+            assert await release_unstarted_proposals(session, batch_id) == 0
+            await session.commit()
+    assert await _state(session, proposal.id) == (ProposalStatus.APPROVED.value, None, None)
+
+
+async def test_a_begun_move_is_never_released_even_when_a_stale_ask_names_another_destination(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str]
+) -> None:
+    """The release is guarded on ``exec_started_at IS NULL``: a row whose move began stays EXECUTING for the agent to report."""
+    agent, token = seed_test_agent
+    batch_id = uuid.uuid4()
+    proposal = await _seed(session, agent.id, batch_id=batch_id)
+    async with _client(session, token) as ac:
+        assert (await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))).status_code == 204
+        stamped = await _state(session, proposal.id)
+        await _set_aside(session, proposal)
+        stale = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id, proposed_filename="Other.mp3"))
+    assert (stale.status_code, stale.json()["detail"]) == (409, "proposed filename changed since dispatch")
+    assert await _state(session, proposal.id) == stamped

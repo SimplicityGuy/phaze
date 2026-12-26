@@ -41,6 +41,7 @@ from phaze.services.proposal_queries import (
     ProposalEditRefusedError,
     ProposalPendingConflictError,
     ProposalReviewToken,
+    ProposalSetAsideError,
     ProposalStaleWriteError,
     ProposalTransitionError,
     bulk_approve_selected_with_tokens,
@@ -103,6 +104,8 @@ async def _guarded_status_update(
     except ProposalPendingConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProposalStaleWriteError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProposalSetAsideError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

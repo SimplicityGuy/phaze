@@ -6,6 +6,8 @@ import hashlib
 from typing import TYPE_CHECKING
 import uuid
 
+import pytest
+
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.tasks.execution import execute_approved_batch
@@ -22,8 +24,6 @@ from tests.review.tasks._execution_contract_scenarios import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 async def test_crash_retry_already_moved_reports_completed_not_stale_failed(
@@ -799,3 +799,42 @@ async def test_cross_fs_unlink_failure_leaves_complete_copy_and_retry_does_not_r
     # Move completed forward: original gone, complete copy preserved.
     assert not original.exists()
     assert proposed.read_bytes() == content
+
+
+@pytest.mark.parametrize("filesystem", ["same", "cross"])
+async def test_a_copy_moved_onto_its_keeper_fails_and_leaves_the_keeper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filesystem: str) -> None:
+    """phaze-lolyg, the dispatcher's point 5b: after Undo on the Duplicates page, a copy's kept approval can name the
+    destination its keeper was already moved to. An EXECUTED row reserves no destination, so nothing on the controller
+    stops the claim; the agent's no-clobber publish does. ``_reclaim_or_refuse_existing_destination`` in
+    ``tasks/execution_filesystem.py`` accepts an occupied destination only with THIS proposal's own commit marker, so a
+    byte-identical keeper there is refused: the copy fails, stays where it was, and the keeper is untouched.
+    """
+    _patch_settings(monkeypatch, [str(tmp_path)])
+    content = b"identical-set-bytes" * 4096
+    destination = tmp_path / "Clean" / "Artist - Set.mp3"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(content)  # the keeper, moved here by an earlier batch
+    copy = tmp_path / "incoming" / "copy.mp3"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(content)
+    api = _make_api_client_mock()
+    ctx: dict[str, object] = {"api_client": api, "job": _make_job_mock()}
+    if filesystem == "cross":
+        ctx["filesystem_primitives"] = _cross_fs_primitives(monkeypatch)
+    item = ExecuteBatchProposalItem(
+        proposal_id=uuid.uuid4(),
+        file_id=uuid.uuid4(),
+        source_path=str(copy),
+        proposed_path="Clean",
+        proposed_filename=destination.name,
+        sha256_hash=hashlib.sha256(content).hexdigest(),
+    )
+    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=[item])
+    result = await execute_approved_batch(ctx, **payload.model_dump(mode="json"))
+
+    assert (result["status"], result["error_count"]) == ("completed_with_errors", 1)
+    assert api.patch_proposal_state.await_args.args[1].proposal_state == "failed"
+    assert "destination already exists, refusing to overwrite" in api.patch_execution_log.await_args.args[1].error_message
+    assert destination.read_bytes() == content
+    assert copy.read_bytes() == content
+    assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == ["Artist - Set.mp3", "copy.mp3"]

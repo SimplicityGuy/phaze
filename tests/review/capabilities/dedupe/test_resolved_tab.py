@@ -77,7 +77,7 @@ async def test_confirm_step_lists_the_keeper_and_every_copy_by_full_path(client:
     copy_paths = re.findall(r"<li data-dedupe-copy-path[^>]*>([^<]*)</li>", body)
     assert keeper_paths == [keeper.current_path]
     assert sorted(copy_paths) == sorted(copy.current_path for copy in copies)
-    assert "Archive 2 copies" in body
+    assert "Set aside 2 copies" in body
 
 
 @pytest.mark.asyncio

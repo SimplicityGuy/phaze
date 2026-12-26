@@ -193,7 +193,7 @@ async def test_staging_a_keeper_the_instant_the_dedupe_workspace_swaps_in_still_
         await page.wait_for_function(
             """hash => {
                 const card = document.querySelector(`#dupe-group-${hash}`);
-                return card !== null && card.innerText.includes('Archive');
+                return card !== null && card.innerText.includes('Set aside');
             }""",
             arg=group_hash,
         )

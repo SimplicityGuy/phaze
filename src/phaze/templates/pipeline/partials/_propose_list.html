@@ -107,7 +107,7 @@
     {% endif %}
     {% set _ = ns.rows.append([
         {'text': p.filename, 'mono': True, 'title': p.filename},
-        {'text': p.proposed_filename},
+        {'text': p.proposed_filename ~ ((" (copy " ~ dedupe_words.past ~ ")") if p.set_aside else "")},
         {'text': (p.proposed_path or "—"), 'mono': True, 'wrap': True, 'title': (p.proposed_path or "No proposed path")},
         {'text': (p.llm_model or 'not recorded'), 'mono': True, 'title': (p.llm_model or 'Written before the model was recorded'), 'color': 'text-muted '},
         {'text': _conf_text, 'mono': True, 'color': _conf_color},

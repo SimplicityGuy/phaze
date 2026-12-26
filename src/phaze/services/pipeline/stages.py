@@ -32,8 +32,10 @@ from phaze.services.pipeline.buckets import StageBucketSnapshot, _empty_buckets,
 from phaze.services.pipeline.common import _BUSY_FUNCTION_TO_STAGE, MUSIC_VIDEO_TYPES, _safe_count, mark_read_degraded, measure_read
 from phaze.services.selected_source_consumers import authoritative_tracklist_clause, explicit_tracklist_clause, selected_discogs_clause
 from phaze.services.stage_status import (
+    dedup_resolved_clause,
     done_clause,
     inflight_clause,
+    set_aside_proposal_clause,
 )
 
 
@@ -246,11 +248,16 @@ async def get_stage_progress(
     # ``_get_summary_aggregates``, fixed alongside this). Add the same two conjuncts so this
     # denominator agrees with BOTH the pending-set gate above it and the analyze/metadata "done"
     # buckets it is meant to total.
+    #
+    # phaze-lolyg: a copy set aside on the Duplicates page leaves the Propose gate, so it leaves this
+    # denominator (and the numerator below, which shares these clauses) too -- otherwise ``total - done``
+    # would stop being ``count_proposal_pending_files``.
     convergence_clauses = (
         done_clause(Stage.METADATA),
         ~inflight_clause(Stage.METADATA),
         done_clause(Stage.ANALYZE),
         ~inflight_clause(Stage.ANALYZE),
+        ~dedup_resolved_clause(),
     )
     convergence_stmt = select(func.count(FileRecord.id)).where(*convergence_clauses)
     tracklist_stmt = select(func.count(FileRecord.id)).where(authoritative_tracklist_clause())
@@ -269,8 +276,9 @@ async def get_stage_progress(
     )
     # phaze-jm3z5: a file whose proposal a running batch has claimed (EXECUTING) is still approved work
     # the Execute stage has not finished, so it stays in the total rather than vanishing at dispatch.
+    # phaze-lolyg: an approved row for a set-aside copy will not be moved, so it is not Execute's work.
     execute_total_stmt = select(func.count(distinct(RenameProposal.file_id))).where(
-        RenameProposal.status.in_((ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value))
+        RenameProposal.status.in_((ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value)), ~set_aside_proposal_clause()
     )
 
     # match.done: distinct tracklist_id reachable from a discogs_link, walked

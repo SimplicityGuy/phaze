@@ -18,6 +18,7 @@ manifest field                               dispatch-path source
 ``conflicts``                                :func:`detect_collisions`
 ``skipped_revoked``                          :func:`count_revoked_skipped_proposals`
 ``awaiting_upgrade``                         :func:`get_approved_dispatch_selection`
+``skipped_set_aside``                        :func:`get_approved_dispatch_selection`
 ===========================================  ==========================================
 
 That is the whole point, and it is not incidental convenience. A manifest assembled from
@@ -205,6 +206,9 @@ class ExecutionPreflight:
     skipped_invalid: int = 0
     # phaze-xxmru: agents the dispatch sends nothing to until they report the pre-move claim check.
     awaiting_upgrade: list[PreflightUpgradeAgent] = field(default_factory=list)
+    # phaze-lolyg: approved rows the dispatch leaves unclaimed because the copy was set aside on the
+    # Duplicates page. Also an exception row (key "set_aside"), so it is in ``excluded_total``.
+    skipped_set_aside: int = 0
 
     @property
     def excluded_total(self) -> int:
@@ -249,7 +253,7 @@ async def get_execution_preflight(
     """
     # Ordered to match start_execution: collisions gate everything, so they are read first.
     conflicts = await detect_collisions(session)
-    groups, invalid_rows, upgrade_counts = await get_approved_dispatch_selection(session)
+    groups, invalid_rows, upgrade_counts, set_aside_rows = await get_approved_dispatch_selection(session)
     skipped_revoked = await count_revoked_skipped_proposals(session)
     awaiting_upgrade = await _resolve_upgrade_agents(session, upgrade_counts)
 
@@ -306,6 +310,7 @@ async def get_execution_preflight(
         skipped_revoked=skipped_revoked,
         skipped_invalid=len(invalid_rows),
         awaiting_upgrade=awaiting_upgrade,
+        skipped_set_aside=len(set_aside_rows),
         pending=pending,
         rejected=rejected,
         tagwrite_pending=tagwrite_pending,
@@ -325,16 +330,19 @@ async def get_execution_preflight(
             "Execution is blocked for the whole batch, not just the conflicting rows."
         )
         blocked_next_action = "Resolve the conflicting destinations in Changes Review, then return here."
-    elif total == 0 and invalid_rows and not skipped_revoked and not awaiting_upgrade:
+    elif total == 0 and invalid_rows and not skipped_revoked and not awaiting_upgrade and not set_aside_rows:
         blocked_reason = "Every approved operation has a destination that breaks the name or folder rules."
         blocked_next_action = "Edit those destinations in Changes Review, then return here."
-    elif total == 0 and skipped_revoked and not awaiting_upgrade:
+    elif total == 0 and skipped_revoked and not awaiting_upgrade and not set_aside_rows:
         blocked_reason = "All approved operations belong to revoked agents."
         blocked_next_action = "Re-register the owning agents in Operations before executing these approved changes."
-    elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows:
+    elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows and not set_aside_rows:
         blocked_reason = f"Every approved operation belongs to an agent that must be upgraded first: {_names(awaiting_upgrade)}."
         blocked_next_action = _upgrade_next_action(awaiting_upgrade)
-    elif total == 0 and awaiting_upgrade:
+    elif total == 0 and set_aside_rows and not skipped_revoked and not invalid_rows and not awaiting_upgrade:
+        blocked_reason = "Every approved operation is for a copy that was set aside on the Duplicates page."
+        blocked_next_action = _SET_ASIDE_NEXT_ACTION
+    elif total == 0 and (awaiting_upgrade or set_aside_rows):
         blocked_reason = "No approved operation can be sent yet. Each one is listed under the exceptions below with its reason."
         blocked_next_action = "Work through those exceptions, then return here."
     elif total == 0:
@@ -356,11 +364,15 @@ async def get_execution_preflight(
         skipped_files=skipped_files,
         skipped_invalid=len(invalid_rows),
         awaiting_upgrade=awaiting_upgrade,
+        skipped_set_aside=len(set_aside_rows),
     )
 
 
-_BATCH_EXCEPTION_KEYS = frozenset({"conflict", "revoked", "invalid", "upgrade"})
+_BATCH_EXCEPTION_KEYS = frozenset({"conflict", "revoked", "invalid", "upgrade", "set_aside"})
 """Rows that are this batch's own exceptions; every other work row is adjacent guidance."""
+
+
+_SET_ASIDE_NEXT_ACTION = "Nothing to do. To move one, undo its group on the Duplicates page (Resolved); its approval is kept."
 
 
 def _names(agents: Sequence[PreflightUpgradeAgent]) -> str:
@@ -396,6 +408,7 @@ def _build_work_rows(
     tagwrite_pending_at_least: bool = False,
     skipped_invalid: int = 0,
     awaiting_upgrade: Sequence[PreflightUpgradeAgent] = (),
+    skipped_set_aside: int = 0,
 ) -> list[PreflightExclusion]:
     """Batch exceptions and adjacent guidance, blocking first, then zero-count rows dropped.
 
@@ -433,6 +446,14 @@ def _build_work_rows(
             count=sum(agent.count for agent in awaiting_upgrade),
             reason=_upgrade_reason(awaiting_upgrade) if awaiting_upgrade else "",
             next_action=_upgrade_next_action(awaiting_upgrade) if awaiting_upgrade else "",
+            blocking=False,
+        ),
+        PreflightExclusion(
+            key="set_aside",
+            label="Copy set aside as a duplicate",
+            count=skipped_set_aside,
+            reason="These copies were set aside on the Duplicates page, so they stay Approved and are not moved.",
+            next_action=_SET_ASIDE_NEXT_ACTION,
             blocking=False,
         ),
         PreflightExclusion(

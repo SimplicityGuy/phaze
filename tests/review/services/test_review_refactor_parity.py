@@ -193,7 +193,19 @@ _ADDED_SINCE_PRE_REFACTOR = {
     "other_warnings",
     "violations",
     "llm_model",
-}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only)
+    "set_aside",
+}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg
+
+
+def _strip_added_stats(stats: tuple[int, ...]) -> tuple[int, ...]:
+    """The new ``ChangesReviewStats`` without the field phaze-lolyg appended, after checking it is zero.
+
+    phaze-lolyg adds ``set_aside`` (rows for a copy set aside on the Duplicates page, counted apart from
+    the tabs) as the LAST field. No parity fixture seeds a set-aside copy, so it must be 0 here; the
+    remaining fields are compared with the same raw ``==`` as before.
+    """
+    assert stats.set_aside == 0, stats  # type: ignore[attr-defined]
+    return tuple(stats)[:-1]
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -229,8 +241,10 @@ async def test_changes_review_page_parity(
     old_page = await old_review.get_changes_review_page(session, status="all", page=1, page_size=25)
     new_page = await new_review.get_changes_review_page(session, status="all", page=1, page_size=25)
 
-    assert old_page.stats == new_page.stats
+    assert old_page.stats == _strip_added_stats(new_page.stats)
     assert old_page.pagination == new_page.pagination
+    # phaze-lolyg: no seeded file is set aside, so no row carries a set-aside note.
+    assert all(row["set_aside"] is None for row in new_page.rows)
     # phaze-x1qr3.9: the new side carries `set_profile` -- none of these seeded proposals' files
     # have one, so it must be None on every row, never silently dropped.
     assert all(row["set_profile"] is None for row in new_page.rows)
@@ -274,6 +288,8 @@ async def test_proposal_workspace_page_parity(
     assert old_page.pagination == new_page.pagination
     # phaze-qe6dp: the new side carries `llm_model` -- neither seeded row recorded one, so None, never dropped.
     assert all(row["llm_model"] is None for row in new_page.rows)
+    # phaze-lolyg: neither seeded file is set aside.
+    assert all(row["set_aside"] is False for row in new_page.rows)
     assert _strip_removed(_rekey(old_page.rows)) == _strip_added(new_page.rows)
 
 

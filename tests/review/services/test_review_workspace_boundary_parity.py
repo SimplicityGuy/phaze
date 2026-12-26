@@ -15,7 +15,7 @@ import pytest
 from phaze.models.proposal import ProposalStatus
 from phaze.services import review
 from tests.review.capabilities.tag_write.test_degrade import _seed_applied_tagwrite_file
-from tests.review.services.test_review_refactor_parity import _load_old_review_module
+from tests.review.services.test_review_refactor_parity import _load_old_review_module, _strip_added_stats
 
 
 if TYPE_CHECKING:
@@ -56,8 +56,10 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert actual.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     # phaze-vecbf: the additive violations channel is empty for these valid destinations.
     assert all(row["violations"] == [] for row in actual.rows)
-    original_rows = [{key: value for key, value in row.items() if key not in {"other_warnings", "violations"}} for row in actual.rows]
-    assert actual._replace(rows=original_rows) == expected
+    # phaze-lolyg: no seeded file is set aside, so the additive set-aside note is None on every row.
+    assert all(row["set_aside"] is None for row in actual.rows)
+    original_rows = [{key: value for key, value in row.items() if key not in {"other_warnings", "violations", "set_aside"}} for row in actual.rows]
+    assert actual._replace(rows=original_rows, stats=_strip_added_stats(actual.stats)) == expected
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
     absent_page = await review.get_changes_review_page(session, status="needs_review", page=1, page_size=1)
@@ -158,5 +160,7 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
         # not an empty list the workspace showed as "nothing here". The transaction shape is unchanged.
         assert expected == []
         expected = _DEGRADE_RESULT_CHANGED_SINCE_BASELINE[reader]
+    if reader == "get_changes_review_page":
+        actual = actual._replace(stats=_strip_added_stats(actual.stats))  # phaze-lolyg's additive field, checked zero
     assert actual == expected
     assert expected_probe.begin_nested_calls == actual_probe.begin_nested_calls == 1
