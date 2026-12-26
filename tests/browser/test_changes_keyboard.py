@@ -30,6 +30,7 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         first, second, third = rows
         writes: list[Any] = []
         page.on("request", lambda request: writes.append(request) if request.method == "PATCH" else None)
+        await page.get_by_text("How this works", exact=True).click()
         assert await page.locator("[data-review-hotkeys]").is_visible()
         help_text = await page.locator("[data-review-hotkeys]").inner_text()
         assert "J/K move" in help_text

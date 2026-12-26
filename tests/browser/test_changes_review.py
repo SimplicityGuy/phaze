@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell, settled
+from tests.browser.helpers import open_bulk_panel, open_shell, settled
 
 
 pytestmark = pytest.mark.browser
@@ -215,6 +215,7 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
     async with page_at(viewport="phone", theme=theme) as page:
         await page.emulate_media(reduced_motion="reduce")
         await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc&page_size=50")
+        await open_bulk_panel(page)
         preview = page.get_by_role("region", name="Bulk approval preview")
         await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
         slider = page.get_by_label("Minimum confidence:", exact=False)
@@ -268,6 +269,7 @@ async def test_selected_preview_response_cannot_restore_old_selection(page: Page
     first = await seed.proposal(filename="race-first.mp3", confidence=0.99)
     second = await seed.proposal(filename="race-second.mp3", confidence=0.99)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
     held = asyncio.Event()
@@ -338,6 +340,7 @@ async def test_selected_preview_response_cannot_restore_old_selection(page: Page
 async def test_failed_preview_clears_confirmation_and_refresh_recovers(page: Page, seed: Seeder) -> None:
     proposal = await seed.proposal(filename="failed-preview.mp3", confidence=0.99)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 90%", exact=True).wait_for()
     patches: list[Any] = []
@@ -360,6 +363,7 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
 
     proposal = await seed.proposal(filename="undo-threshold.mp3", confidence=0.99)
     await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 90%", exact=True).wait_for()
     page.once("dialog", lambda dialog: dialog.accept())
@@ -367,6 +371,7 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     await page.get_by_text("1 approved, 0 skipped.", exact=True).wait_for()
     await page.locator("[data-action-status]").wait_for(state="detached", timeout=8000)
     assert await page.get_by_role("button", name="Undo this approval batch", exact=True).is_enabled()
+    await open_bulk_panel(page)
     slider = page.get_by_label("Minimum confidence:", exact=False)
     await slider.focus()
     await slider.press("End")
@@ -424,6 +429,7 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
     await seed.session.commit()
     async with page_at(viewport="phone", theme="dark") as page:
         await open_shell(page, "/s/rename?threshold=99")
+        await open_bulk_panel(page)
         preview = page.get_by_role("region", name="Bulk approval preview")
         await preview.get_by_text("500 eligible at 99%", exact=True).wait_for()
         assert "More than 500 eligible proposals match" in await preview.inner_text()
@@ -463,6 +469,7 @@ async def test_old_threshold_response_cannot_replace_current_99_preview(page: Pa
     high = await seed.proposal(filename="threshold-high.mp3", confidence=0.99)
     low = await seed.proposal(filename="threshold-low.mp3", confidence=0.95)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
     held = asyncio.Event()
@@ -515,6 +522,7 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     collision = await seed.proposal(filename="live-collision.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
     await seed.proposal(filename="live-collision-other.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
     await open_shell(page, "/s/rename?status=all")
+    await open_bulk_panel(page)
     slider = page.get_by_label("Minimum confidence:", exact=False)
     cue = page.locator(f"#changes-eligibility-{target.id}")
     checkbox = page.get_by_role("checkbox", name="Select live-floor.mp3", exact=True)

@@ -4,7 +4,16 @@
    (pipeline/partials/_changes_counts.html) renders too, so a refreshed line reads exactly as a fresh load's. #}
 {% call ws.workspace(title=page_name('rename'), subcount=changes_subcount|tojson|forceescape) %}
     <div class="px-4 pt-4 sm:px-6">
-        {{ ui.banner("Approval boundary", "Filename and destination are one atomic proposal approval. Tags are a separate, reversible write after execution; approving a proposal never authorizes tags.") }}
+        {{ ui.banner("Approval", "Approving accepts the new name and folder. Files move only when you press Execute.") }}
+        <details class="mt-2 text-sm" data-how-this-works>
+            <summary class="cursor-pointer py-1 text-link hover:underline">How this works</summary>
+            <ul class="mt-1 list-disc space-y-1 pl-5 text-xs text-muted">
+                <li>A proposal's filename and destination are approved together, as one decision.</li>
+                <li>Tags are a separate, reversible write after a file has moved. Approving a proposal never writes tags.</li>
+                <li>Bulk approval lists every proposal it will approve, and nothing is approved until you confirm. Only pending proposals at or above the confidence you set qualify. Lower or missing confidence can still be approved one at a time. The server rechecks every row when you confirm.</li>
+                <li data-review-hotkeys>Keyboard: J/K move · A approve · E edit · R reject · Z undo the last decision. Shortcuts pause while editing or a dialog is open.</li>
+            </ul>
+        </details>
     </div>
     {# phaze-3n885: the counts refresh. Every decision on this page (a row's Approve, Reject, Undo or Edit, a tag write
        or undo, a bulk approval or undo) answers with the `changes-review-changed` event, and this element then asks for

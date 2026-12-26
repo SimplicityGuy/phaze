@@ -102,11 +102,12 @@ async def test_z_while_a_decision_is_still_saving_does_not_undo_the_previous_one
 
     await page.route(f"**/proposals/{second.removeprefix('rename-row-')}/approve*", slow)
     patches = track_patches(page)
-    await page.locator(f"#{second} [data-review-action=approve]").click()
-    await page.keyboard.press("z")
-    await says(page, "Still saving, try again")
-    assert not any(path.endswith("/undo") for path in patches)
+    # Armed BEFORE the click: the held request is issued by it, so arming afterwards would wait for a settle that already counts as past.
     async with swap_settles(page):
+        await page.locator(f"#{second} [data-review-action=approve]").click()
+        await page.keyboard.press("z")
+        await says(page, "Still saving, try again")
+        assert not any(path.endswith("/undo") for path in patches)
         release.set()
     await page.keyboard.press("z")
     await says(page, "Undid approval of")
@@ -206,9 +207,12 @@ async def test_the_message_is_on_screen_and_uncovered_wherever_the_list_is_scrol
         assert box["y"] >= 0 and box["y"] + box["height"] <= size["height"]
         assert box["x"] >= 0 and box["x"] + box["width"] <= size["width"]
         covered = await page.evaluate(
-            """() => { const r = document.querySelector('[data-undo-status]').getBoundingClientRect();
+            """() => { const el = document.querySelector('[data-undo-status]'); const r = el.getBoundingClientRect();
+            // The line takes no clicks (pointer-events-none); lift that only for the hit test, to ask what is stacked above it.
+            el.style.pointerEvents = 'auto';
             const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-            return !hit || !(hit === document.querySelector('[data-undo-status]') || document.querySelector('[data-undo-status]').contains(hit)); }"""
+            el.style.pointerEvents = '';
+            return !hit || !(hit === el || el.contains(hit)); }"""
         )
         assert covered is False
         after = await page.locator(f"#{last}").bounding_box()
