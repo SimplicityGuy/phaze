@@ -195,7 +195,8 @@ _ADDED_SINCE_PRE_REFACTOR = {
     "reason",
     "extension_change",
     "destination_display",
-}  # phaze-5xnfk: reason, extension_change, destination_display
+    "scan_root",
+}  # phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:

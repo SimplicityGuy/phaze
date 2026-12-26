@@ -74,8 +74,10 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
     page.on("request", lambda request: writes.append(request) if request.method == "PATCH" else None)
     await page.locator(f"#{first}").focus()
     await page.keyboard.press("e")
-    field = page.locator(f"#{first} input[name=proposed]")
-    await page.wait_for_function("selector => document.querySelector(selector) === document.activeElement", arg=f"#{first} input[name=proposed]")
+    field = page.locator(f"#{first} input[name=proposed_filename]")
+    await page.wait_for_function(
+        "selector => document.querySelector(selector) === document.activeElement", arg=f"#{first} input[name=proposed_filename]"
+    )
     await field.fill("")
     await page.keyboard.type("aes zjk")
     assert await field.input_value() == "aes zjk"
@@ -184,7 +186,7 @@ async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(pag
     before = await row.locator("code[data-diff-side=after]").first.inner_text()
     await row.focus()
     await page.keyboard.press("e")
-    field = row.locator("input[name=proposed]")
+    field = row.locator("input[name=proposed_filename]")
     await field.wait_for(state="visible")
     await field.fill("typed-and-abandoned.mp3")
     await page.keyboard.press("Escape")
@@ -208,7 +210,7 @@ async def test_an_empty_filename_shows_one_plain_message_and_nothing_else(page: 
     await open_shell(page, "/s/rename?status=all")
     row = page.locator(f"#rename-row-{proposal.id}")
     await row.locator("[data-review-action=edit]").click()
-    field = row.locator("input[name=proposed]")
+    field = row.locator("input[name=proposed_filename]")
     await field.fill(text)
     async with page.expect_response(lambda response: urlsplit(response.url).path == f"/proposals/{proposal.id}/edit") as result:
         await row.get_by_role("button", name="SAVE EDIT").click()
@@ -216,7 +218,7 @@ async def test_an_empty_filename_shows_one_plain_message_and_nothing_else(page: 
     alert = row.get_by_role("alert")
     await alert.first.wait_for(state="visible")
     assert await alert.count() == 1
-    assert (await alert.first.inner_text()).strip() == "Filename cannot be empty"
+    assert (await alert.first.inner_text()).strip() == "The file name is empty."
     assert "object Object" not in await row.inner_text()
     assert await row.locator("[data-action-failure]").count() == 0
 

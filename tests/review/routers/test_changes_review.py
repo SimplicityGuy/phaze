@@ -273,7 +273,12 @@ async def test_individual_edit_and_undo_keep_active_bulk_threshold(
     proposal = await seed_pending_proposal(0.95, original_filename="threshold-row.mp3")
     body = (await client.get("/s/rename?threshold=99")).text
     assert f"/proposals/{proposal.id}/edit?threshold=99" in body
-    edited = await client.patch(f"/proposals/{proposal.id}/edit?threshold=99", data={"proposed": "Reviewed.mp3"})
+    form = {
+        "proposed_filename": "Reviewed.mp3",
+        "proposed_path": proposal.proposed_path or "",
+        "expected_updated_at": proposal.updated_at.isoformat(),
+    }
+    edited = await client.patch(f"/proposals/{proposal.id}/edit?threshold=99", data=form)
     assert edited.status_code == 200
     assert "Below the 99% bulk-approval threshold" in edited.text
     assert "Eligible for selected bulk approval." not in edited.text

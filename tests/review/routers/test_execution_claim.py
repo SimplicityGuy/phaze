@@ -186,8 +186,12 @@ async def test_undo_edit_and_reject_are_refused_on_a_dispatched_proposal_and_lea
     token = {"expected_updated_at": claimed.updated_at.isoformat()}
 
     undo = await client.patch(f"/proposals/{proposal.id}/undo", data=token)
-    edit = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "JUDGE EDITED NAME.mp3", "facet": "filename"})
-    edit_path = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "elsewhere/Unreviewed", "facet": "path"})
+    edit = await client.patch(
+        f"/proposals/{proposal.id}/edit", data={"proposed_filename": "JUDGE EDITED NAME.mp3", "proposed_path": claimed.proposed_path or "", **token}
+    )
+    edit_path = await client.patch(
+        f"/proposals/{proposal.id}/edit", data={"proposed_filename": claimed.proposed_filename, "proposed_path": "elsewhere/Unreviewed", **token}
+    )
     reject = await client.patch(f"/proposals/{proposal.id}/reject", data=token)
 
     assert [undo.status_code, edit.status_code, edit_path.status_code, reject.status_code] == [409, 409, 409, 409]

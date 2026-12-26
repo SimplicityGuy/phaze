@@ -11,7 +11,7 @@ import structlog
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
-from phaze.services.destination_display import display_destination
+from phaze.services.destination_display import display_destination, owning_scan_root
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_queries import Pagination, ProposalStats
 from phaze.services.review_diff import extension_change
@@ -148,6 +148,12 @@ def destination_display_for(proposal: RenameProposal, scan_roots: Sequence[str])
     return display_destination(proposal.file.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
 
 
+def scan_root_text(proposal: RenameProposal, scan_roots: Sequence[str]) -> str | None:
+    """The scan root the row's folder is relative to, shown as fixed text before the Edit folder input (phaze-ijym2)."""
+    root = owning_scan_root(proposal.file.current_path, scan_roots)
+    return None if root is None else str(root)
+
+
 def extension_change_for(proposal: RenameProposal) -> tuple[str, str] | None:
     """``(old, new)`` suffixes when this proposal changes the file's extension."""
     return extension_change(proposal.file.original_filename, proposal.proposed_filename)
@@ -166,6 +172,10 @@ def destination_violation_messages(proposal: RenameProposal) -> list[str]:
     return [violation.message for violation in violations]
 
 
+COLLISION_CONFLICT_MESSAGE = "Destination collides with another pending or approved operation; approval is blocked."
+"""What a row says when its destination is another reserving row's too: the page render and an edit's row swap (phaze-ijym2)."""
+
+
 def _build_changes_review_row(
     proposal: RenameProposal,
     collision_ids: set[str],
@@ -176,7 +186,7 @@ def _build_changes_review_row(
 ) -> dict[str, Any]:
     raw_status = ProposalStatus(proposal.status)
     review_status = _REVIEW_STATUS_FOR[raw_status]
-    conflicts = ["Destination collides with another pending or approved operation; approval is blocked."] if str(proposal.id) in collision_ids else []
+    conflicts = [COLLISION_CONFLICT_MESSAGE] if str(proposal.id) in collision_ids else []
     violations = destination_violation_messages(proposal)
     return {
         "id": proposal.id,
@@ -186,6 +196,7 @@ def _build_changes_review_row(
         "proposed_filename": proposal.proposed_filename,
         "proposed_path": proposal.proposed_path,
         "destination_display": destination_display_for(proposal, scan_roots),
+        "scan_root": scan_root_text(proposal, scan_roots),
         "extension_change": extension_change_for(proposal),
         "reason": proposal_reason(proposal),
         "confidence": proposal.confidence,

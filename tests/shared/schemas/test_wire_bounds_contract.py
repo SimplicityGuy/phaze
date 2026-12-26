@@ -131,8 +131,11 @@ _NOT_STORED = "never reaches a column; consumed as a control value in-route"
 _PREDICATE_OPERAND = "predicate operand (tsquery/ILIKE), never persisted -- sanitized before bind (phaze-qiwc)"
 
 PARAM_CLASSIFICATIONS: dict[tuple[str, str], str] = {
-    ("/proposals/{proposal_id}/edit", "proposed"): _TEXT,
-    ("/proposals/{proposal_id}/edit", "facet"): _WHITELIST,
+    # phaze-ijym2: Save sends the name and the folder together, plus the version the row was loaded at
+    # (parsed, and only compared in the UPDATE's WHERE clause, like Approve's token below).
+    ("/proposals/{proposal_id}/edit", "proposed_filename"): _TEXT,
+    ("/proposals/{proposal_id}/edit", "proposed_path"): _TEXT,
+    ("/proposals/{proposal_id}/edit", "expected_updated_at"): _NOT_STORED,
     ("/proposals/bulk", "action"): _WHITELIST,
     # phaze-exivg: the APPROVE button's optimistic-concurrency token (the row render's own
     # ``updated_at``, round-tripped via hx-vals). ``_parse_updated_at_token`` parses it before it
