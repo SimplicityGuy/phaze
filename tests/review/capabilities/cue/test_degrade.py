@@ -92,10 +92,11 @@ async def _seed_timed_legacy_cue_tracklist(session: AsyncSession, *, artist: str
 
 
 @pytest.mark.asyncio
-async def test_get_cue_review_cards_degrades_to_empty_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+async def test_get_cue_review_cards_degrades_to_unknown_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """A failed read returns None -- unknown, rendered as a dash -- never [] (phaze-c38fj)."""
     with caplog.at_level(logging.WARNING):
         result = await get_cue_review_cards(_RaisingSession())  # type: ignore[arg-type]
-    assert result == []
+    assert result is None
     assert any("cue_review_cards_degraded" in r.getMessage() for r in caplog.records)
 
 

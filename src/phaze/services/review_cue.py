@@ -29,7 +29,7 @@ class CueReviewReader(Protocol):
 
     async def count_cue_review_candidates(self, session: AsyncSession, *, strict: bool = False) -> int: ...
 
-    async def get_cue_review_cards(self, session: AsyncSession) -> list[dict[str, Any]]: ...
+    async def get_cue_review_cards(self, session: AsyncSession) -> list[dict[str, Any]] | None: ...
 
 
 def _cue_card(
@@ -76,7 +76,8 @@ class SqlCueReviewReader:
             logger.warning("cue_review_count_degraded", exc_info=True)
             return 0
 
-    async def get_cue_review_cards(self, session: AsyncSession) -> list[dict[str, Any]]:
+    async def get_cue_review_cards(self, session: AsyncSession) -> list[dict[str, Any]] | None:
+        """The gated legacy cards, or ``None`` when the read failed (phaze-c38fj: unknown is a dash, never ``0``)."""
         try:
             async with session.begin_nested():
                 gated_stmt = self._gated_tracklist_stmt().order_by(Tracklist.artist, Tracklist.event, Tracklist.id).limit(self._max_rows)
@@ -85,4 +86,4 @@ class SqlCueReviewReader:
                 ]
         except Exception:
             logger.warning("cue_review_cards_degraded", exc_info=True)
-            return []
+            return None

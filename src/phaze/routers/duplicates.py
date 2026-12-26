@@ -111,6 +111,14 @@ async def load_more_groups(
     """
     groups = await get_dedupe_groups(session, offset=offset)
     total = await count_duplicate_groups(session)
+    if groups is None:
+        # phaze-c38fj: the page read failed. Say so in place of the button and offer the same page again;
+        # the cards and the subcount already on screen stay as they are.
+        return templates.TemplateResponse(
+            request=request,
+            name="duplicates/partials/_dedupe_group_page.html",
+            context={"request": request, "groups_unavailable": True, "groups": [], "rendered_through": offset},
+        )
     rendered_through = offset + len(groups)
     return templates.TemplateResponse(
         request=request,

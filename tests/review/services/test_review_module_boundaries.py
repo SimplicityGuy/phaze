@@ -92,8 +92,9 @@ class _AdapterSession:
     [
         ("_changes_reader", "get_pending_proposal_rows", {}, review.PendingProposalRows([], 0, 0)),
         ("_tagwrite_reader", "get_tagwrite_review_page", {}, review.TagwriteReviewPage([], False)),
-        ("_dedupe_reader", "get_dedupe_groups", {"limit": review.GROUP_PAGE_SIZE}, []),
-        ("_cue_reader", "get_cue_review_cards", {}, []),
+        # phaze-c38fj: a failed read is unknown (None), never an empty list.
+        ("_dedupe_reader", "get_dedupe_groups", {"limit": review.GROUP_PAGE_SIZE}, None),
+        ("_cue_reader", "get_cue_review_cards", {}, None),
     ],
 )
 async def test_real_adapters_own_their_degrade_safe_nested_transaction(

@@ -46,11 +46,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from phaze.database import get_session
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
+from phaze.routers.shell.error_pages import render_not_found
 from phaze.routers.shell.stage_context import (
     _STAGE_CONTEXT_BUILDERS,
     _agents_stage_context,
@@ -190,6 +191,12 @@ async def _render_stage(request: Request, stage: str, session: AsyncSession) -> 
     never here, so the merge below is always a plain ``context.update``. Each builder receives
     ``stage`` explicitly (rather than closing over it) so it stays correct under aliasing.
     """
+    # phaze-c38fj: take this request's connection FIRST. Many readers below are degrade-safe and turn
+    # any failure into "unavailable", which is right for one failed query but would hide a database that
+    # cannot be reached at all behind a page of dashes. Checking out the connection here (the pool's
+    # pre-ping is the only round trip; every later query reuses it) lets an unreachable database raise
+    # before anything can swallow it, so error_pages.py answers with the database-down page.
+    await session.connection()
     context: dict[str, Any] = {
         "request": request,
         "stage": stage,
@@ -254,7 +261,7 @@ async def shell_operations_redirect() -> RedirectResponse:
 
 
 @router.get("/s/{stage}", response_class=HTMLResponse, description="GET /s/{stage} -- a single rail-node workspace.")
-async def shell_stage(request: Request, stage: str, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+async def shell_stage(request: Request, stage: str, session: AsyncSession = Depends(get_session)) -> Response:
     """GET /s/{stage} -- a single rail-node workspace.
 
     ``stage`` is whitelisted against ``STAGE_PARTIALS`` (DAG rail stages) OR ``UTILITY_PANES``
@@ -262,5 +269,6 @@ async def shell_stage(request: Request, stage: str, session: AsyncSession = Depe
     unknown stage (in neither map) 404s and is NEVER used to build a template path (T-57-01).
     """
     if stage not in STAGE_PARTIALS and stage not in UTILITY_PANES:
-        raise HTTPException(status_code=404)
+        # phaze-c38fj: the not-found page inside the shell, with links to every stage -- still a 404.
+        return render_not_found(request)
     return await _render_stage(request, stage, session)

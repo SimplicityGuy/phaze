@@ -1,0 +1,39 @@
+{# phaze-c38fj: the workspace body of an error page (routers/shell/error_pages.py). Three kinds:
+   database (Postgres unreachable), not_found (no page at this address) and server (any other error).
+   Renders with no database: nothing here reads a count. `error_compact` is the short inline form for
+   an htmx request aimed at something other than #stage-workspace. #}
+{% if error_compact | default(false) %}
+<p role="alert" data-error-kind="{{ error_kind }}" class="text-sm text-danger">
+    {%- if error_kind == 'database' -%}Database unreachable. Nothing was changed; check that Postgres is running, then try again.
+    {%- elif error_kind == 'not_found' -%}Not found.
+    {%- else -%}Something went wrong on the server. The error is in the server log.{%- endif -%}
+</p>
+{% else %}
+{% import "pipeline/partials/_workspace_scaffold.html" as ws %}
+{% import "ui/primitives.html" as ui %}
+{% call ws.workspace(title=error_title) %}
+<div data-error-kind="{{ error_kind }}" role="alert" class="max-w-3xl space-y-4 px-4 py-6 text-sm text-gray-700 sm:px-6 dark:text-gray-300">
+    {% if error_kind == 'database' %}
+    <p>Phaze cannot reach its PostgreSQL database, so this page cannot show current data. Nothing was changed.</p>
+    <h2 class="font-semibold text-gray-900 dark:text-gray-100">How to check</h2>
+    <ol class="list-decimal space-y-2 pl-5">
+        <li>On the server, see whether the database is running: <code class="font-mono text-xs">docker compose ps postgres</code></li>
+        <li>Read its last messages: <code class="font-mono text-xs">docker compose logs --tail 50 postgres</code></li>
+        <li>If it has stopped, start it: <code class="font-mono text-xs">docker compose up -d postgres</code></li>
+        <li><a href="/health" class="underline focus-visible:ring-2 focus-visible:ring-blue-500">/health</a> answers <code class="font-mono text-xs">ok</code> once the database is back. Then reload this page.</li>
+    </ol>
+    <p><a href="{{ error_path }}" class="{{ ui.btn('secondary', 'md') }}">Reload this page</a></p>
+    {% elif error_kind == 'not_found' %}
+    <p>There is no page at <code class="font-mono text-xs break-all">{{ error_path }}</code>. Go to one of these pages:</p>
+    <ul class="grid grid-cols-1 gap-2 sm:grid-cols-2" aria-label="Pages">
+        {% for key in error_stage_links %}
+        <li><a href="/s/{{ key }}" class="underline focus-visible:ring-2 focus-visible:ring-blue-500">{{ page_name(key) }}</a></li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p>Phaze hit an unexpected error while building this page. This is not a database outage. The error and its details are in the server log: <code class="font-mono text-xs">docker compose logs --tail 100 api</code></p>
+    <p><a href="{{ error_path }}" class="{{ ui.btn('secondary', 'md') }}">Reload this page</a></p>
+    {% endif %}
+</div>
+{% endcall %}
+{% endif %}

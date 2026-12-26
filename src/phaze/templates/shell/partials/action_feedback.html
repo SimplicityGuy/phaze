@@ -43,6 +43,19 @@
     ['htmx:responseError', 'htmx:sendError', 'htmx:timeout', 'htmx:targetError'].forEach(function (name) {
         document.body.addEventListener(name, failed);
     });
+    // phaze-c38fj: a stage navigation whose page failed (database unreachable, not found, server
+    // error) answers 4xx/5xx with an error panel for #stage-workspace and the X-Shell-Error-Page
+    // header. htmx does not swap a 4xx/5xx by default, so the click would otherwise do nothing.
+    // Both conditions are required: row actions, dialogs and polls never get the header, so their
+    // errors keep htmx's default and the handlers above.
+    document.body.addEventListener('htmx:beforeSwap', function (event) {
+        const d = event.detail || {};
+        if (d.xhr && d.xhr.status >= 400 && d.xhr.getResponseHeader('X-Shell-Error-Page')
+            && d.target && d.target.id === 'stage-workspace') {
+            d.shouldSwap = true;
+            d.isError = false;
+        }
+    });
     document.body.addEventListener('htmx:afterRequest', function (event) {
         const element = action(event);
         if (!element || !event.detail.successful) return;

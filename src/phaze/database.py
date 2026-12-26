@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import socket
 from typing import TYPE_CHECKING
 
 from alembic.config import Config
+from asyncpg import exceptions as pg_exc
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 import structlog
 
@@ -16,6 +19,7 @@ from phaze.config import get_settings
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+    from types import TracebackType
 
     from phaze.config import BaseSettings
 
@@ -135,3 +139,75 @@ __all__ = [
     "get_session",
     "run_migrations",
 ]
+
+
+# ---------------------------------------------------------------------------------------------------
+# Tell "the database cannot be reached" apart from every other failure (phaze-c38fj).
+#
+# The error pages use this to decide what to tell the operator. The rule is narrow on purpose: only a
+# failure to reach or keep a connection to Postgres counts. A bad query, an integrity error, a pool
+# timeout (usually our own leaked sessions) or any other bug is NOT reported as the database being down.
+#
+# What counts, each checked on the exception and on its whole cause/context chain:
+#
+# * a connection-level ``OSError`` (refused, reset, aborted, name not resolved, connect timeout) whose
+#   traceback runs through the database driver (``asyncpg`` or ``sqlalchemy``). The driver frame is
+#   required because the same exception types come from other clients too (Valkey, HTTP calls to
+#   agents), and those are not a database problem. Measured with asyncpg 0.32 / SQLAlchemy 2.1: a
+#   closed port raises a bare ``ConnectionRefusedError`` and an unknown host a bare ``socket.gaierror``;
+#   SQLAlchemy does not wrap either.
+# * an asyncpg error that means the server is unreachable or going away: the SQLSTATE class 08
+#   connection errors, "cannot connect now" (starting up), admin and crash shutdown, and a connection
+#   that closed in the middle of an operation.
+# * a SQLAlchemy ``DBAPIError`` whose ``connection_invalidated`` is set, which is the dialect's own
+#   verdict that the connection was lost.
+# ---------------------------------------------------------------------------------------------------
+
+_DRIVER_MODULE_PREFIXES = ("asyncpg", "sqlalchemy")
+
+_CONNECTION_OS_ERRORS: tuple[type[BaseException], ...] = (ConnectionError, socket.gaierror, TimeoutError)
+
+_UNREACHABLE_DRIVER_ERRORS: tuple[type[BaseException], ...] = (
+    pg_exc.PostgresConnectionError,
+    pg_exc.CannotConnectNowError,
+    pg_exc.AdminShutdownError,
+    pg_exc.CrashShutdownError,
+    pg_exc.ConnectionDoesNotExistError,
+)
+
+# A cause chain longer than this is not a real one; stop rather than loop.
+_MAX_CHAIN = 16
+
+
+def _traceback_runs_through_driver(tb: TracebackType | None) -> bool:
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__", "")
+        if isinstance(module, str) and module.startswith(_DRIVER_MODULE_PREFIXES):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _chain(exc: BaseException) -> list[BaseException]:
+    seen: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    while pending and len(seen) < _MAX_CHAIN:
+        current = pending.pop(0)
+        if any(current is known for known in seen):
+            continue
+        seen.append(current)
+        orig = getattr(current, "orig", None) if isinstance(current, DBAPIError) else None
+        pending.extend(link for link in (orig, current.__cause__, current.__context__) if isinstance(link, BaseException))
+    return seen
+
+
+def is_database_unavailable(exc: BaseException) -> bool:
+    """True only when ``exc`` means Postgres could not be reached; see the module docstring for the rule."""
+    for link in _chain(exc):
+        if isinstance(link, DBAPIError) and link.connection_invalidated:
+            return True
+        if isinstance(link, _UNREACHABLE_DRIVER_ERRORS):
+            return True
+        if isinstance(link, _CONNECTION_OS_ERRORS) and _traceback_runs_through_driver(link.__traceback__):
+            return True
+    return False
