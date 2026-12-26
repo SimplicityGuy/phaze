@@ -183,7 +183,9 @@ async def test_preflight_confirmation_carries_the_manifest_not_a_bare_count(
     assert "Execute 1 approved operation?" in body
     assert "Originals survive until verification succeeds" in body
     assert "written to the audit log" in body
-    assert "are excluded and will not be touched." in body
+    # phaze-jl62i: nothing is excluded here (the pending row is outside the batch, not excluded from it), so the dialog
+    # must not say "0 approved operations ... are excluded".
+    assert "excluded and will not be touched" not in body
 
 
 # phaze-tzy6s.17 (CR-12-1 / CR-12-2): the preflight's three adjacent counts must not be

@@ -26,6 +26,7 @@ import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
+import structlog
 
 from phaze.config import get_settings
 from phaze.enums.stage import Stage, Status
@@ -72,6 +73,9 @@ from phaze.services.review import (
 )
 from phaze.services.review_tagwrite import TagwriteReviewPage, get_recent_completed_tagwrite_links
 from phaze.utils.humanize import NO_DATA, format_count
+
+
+logger = structlog.get_logger(__name__)
 
 
 if TYPE_CHECKING:
@@ -565,6 +569,15 @@ async def _cue_stage_context(session: AsyncSession) -> dict[str, Any]:
     return {"cue_cards": await get_cue_review_cards(session)}
 
 
+async def _cue_count_or_none(session: AsyncSession) -> int | None:
+    """The CUE candidate count, or ``None`` when the read failed (the lenient count answers 0 for a failure, which reads as "none")."""
+    try:
+        return await count_cue_review_candidates(session, strict=True)
+    except Exception:
+        logger.warning("apply_cue_count_unreadable", exc_info=True)
+        return None
+
+
 async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
     """Build the Apply (Execute) stage's context: aggregate proposal counts plus the full
     execution preflight manifest.
@@ -580,17 +593,17 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
     means "row cap hit with the candidate set not provably exhausted" (phaze-a2ytu).
     """
     stats = await get_proposal_stats(session)
-    # phaze-3n885: a failed tag read is now None (unknown). Execute keeps its earlier reading of it (no tag rows)
-    # until it learns to show unknown itself -- a known gap, recorded on phaze-jl62i, not a measured zero.
-    tagwrite_page = await get_tagwrite_review_page(session) or TagwriteReviewPage(rows=[], partial=False)
+    # phaze-jl62i: a failed read is UNKNOWN (None), never 0. get_tagwrite_review_page answers None on a failed read and the
+    # strict cue count raises, so Execute shows a dash and "could not be read" instead of a confident zero.
+    tagwrite_page = await get_tagwrite_review_page(session)
     preflight = await get_execution_preflight(
         session,
         pending=stats.pending,
         rejected=stats.rejected,
-        tagwrite_pending=len(tagwrite_page.rows),
-        tagwrite_pending_at_least=tagwrite_page.partial,
+        tagwrite_pending=None if tagwrite_page is None else len(tagwrite_page.rows),
+        tagwrite_pending_at_least=tagwrite_page is not None and tagwrite_page.partial,
         dedupe_pending=await count_duplicate_groups(session),
-        cue_pending=await count_cue_review_candidates(session),
+        cue_pending=await _cue_count_or_none(session),
     )
     # phaze-4hhli (review R1 F2): a batch already in flight is shown on load, not only after a click.
     # Its claimed rows are EXECUTING, so the preflight above reads "nothing approved" while it runs.
