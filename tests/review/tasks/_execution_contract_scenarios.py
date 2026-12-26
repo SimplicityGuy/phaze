@@ -10,6 +10,7 @@ import uuid
 
 from phaze.config import AgentSettings
 from phaze.services.agent_client import AgentApiServerError
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 
 
 if TYPE_CHECKING:
@@ -66,6 +67,17 @@ def _patch_settings(monkeypatch: pytest.MonkeyPatch, scan_roots: list[str]) -> N
     fake_cfg = MagicMock(spec=AgentSettings)
     fake_cfg.scan_roots = scan_roots
     monkeypatch.setattr("phaze.tasks.execution.get_settings", lambda: fake_cfg)
+
+
+def _cross_fs_primitives(monkeypatch: pytest.MonkeyPatch) -> LocalFilesystemPrimitives:
+    """Real local primitives that report every move as cross-filesystem, for ``ctx["filesystem_primitives"]``.
+
+    One tmp tree is one device, so the cross-filesystem branch (stream, publish, marker, unlink) is
+    reachable only by forcing ``same_filesystem``; every other primitive is the real one.
+    """
+    primitives = LocalFilesystemPrimitives()
+    monkeypatch.setattr(primitives, "same_filesystem", lambda _src, _dst_dir: False)
+    return primitives
 
 
 def _payload_from_call(call: object) -> object:

@@ -29,6 +29,7 @@ from phaze.routers import agent_exec_batches, agent_execution, agent_proposals
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
 from phaze.tasks import execution
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests.db_guard import integration_dsns
 from tests.review.tasks._execution_contract_scenarios import _patch_settings
 
@@ -145,7 +146,8 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
     app.dependency_overrides[get_session] = lambda: session
     app.state.redis = redis
     moves = []
-    actual_move = execution._atomic_same_fs_move
+    primitives = LocalFilesystemPrimitives()
+    actual_move = primitives.atomic_same_fs_move
     failed_once = False
 
     def counted_move(source: Path, destination: Path) -> None:
@@ -155,7 +157,7 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
             raise OSError("synthetic transient pre-move filesystem outage")
         if first_failure == "unsupported" and source == Path(items[0].source_path) and not failed_once:
             failed_once = True
-            with patch.object(execution.os, "link", side_effect=OSError(errno.ENOTSUP, "synthetic unsupported exclusive publication")):
+            with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "synthetic unsupported exclusive publication")):
                 actual_move(source, destination)
         else:
             actual_move(source, destination)
@@ -176,12 +178,14 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
                     raise RuntimeError("synthetic interruption after move before metadata commit")
                 await actual_update(**kwargs)
 
-            with patch.object(execution, "_atomic_same_fs_move", counted_move):
+            with patch.object(primitives, "atomic_same_fs_move", counted_move):
                 with (
                     patch.object(job, "update", interrupted_update if fault != "callback" else actual_update),
                     pytest.raises(RuntimeError, match=r"(committed move|move intent|terminal failure)"),
                 ):
-                    await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+                    await execution.execute_approved_batch(
+                        {"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json")
+                    )
                 expected_moves = (0 if first_fails else 1) if fault == "intent" else (1 if first_fails else 2)
                 if fault == "failed_metadata":
                     expected_moves = 0
@@ -214,9 +218,10 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
                 await queue.retry(reloaded, error="synthetic report retry")
                 reloaded = await queue.dequeue(timeout=2.0)
                 assert reloaded is not None
-                result = await execution.execute_approved_batch({"api_client": api, "job": reloaded}, **payload.model_dump(mode="json"))
+                ctx = {"api_client": api, "job": reloaded, "filesystem_primitives": primitives}
+                result = await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
                 # Duplicate callback replay is also idempotent in the real routes.
-                await execution.execute_approved_batch({"api_client": api, "job": reloaded}, **payload.model_dump(mode="json"))
+                await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
             assert result["status"] == ("completed_with_errors" if first_fails else "completed")
             assert len(moves) == (1 if first_fails else 2)
             # phaze-hbfms: replay never re-asks for a proposal whose file work began (a moved:,
@@ -307,8 +312,8 @@ def test_move_source_hash_refuses_symlinks_and_nonregular_files(tmp_path: Path) 
     link = tmp_path / "link.mp3"
     link.symlink_to(target)
     with pytest.raises(OSError):
-        execution._hash_move_source(link)
+        LocalFilesystemPrimitives().hash_move_source(link)
     fifo = tmp_path / "fifo"
     os.mkfifo(fifo)
     with pytest.raises(ValueError, match="regular file"):
-        execution._hash_move_source(fifo)
+        LocalFilesystemPrimitives().hash_move_source(fifo)

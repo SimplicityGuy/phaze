@@ -21,6 +21,7 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import func, select, text, update
 
+from phaze.enums.execution import ExecutionStatus
 from phaze.models.execution import ExecutionLog
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
@@ -28,6 +29,7 @@ from phaze.services.agent_client import PhazeAgentClient
 from phaze.services.execution_cancel import cancel_batch, reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
 from phaze.tasks import execution, execution_filesystem
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._saq_jobs_seed import create_saq_jobs
 from tests.review.tasks._execution_contract_scenarios import _make_job_mock, _patch_settings
 from tests.review.tasks.test_execution_claim_check import _cleanup, _controller, _seed_three_approved, _start_counters, valkey  # noqa: F401
@@ -53,12 +55,22 @@ async def _claim(session: AsyncSession, agent_id: str) -> tuple[uuid.UUID, list[
     return batch_id, groups[agent_id]
 
 
-async def _run(session: AsyncSession, valkey: redis_async.Redis, token: str, payload: ExecuteApprovedBatchPayload, job: Any) -> dict[str, Any]:
+async def _run(
+    session: AsyncSession,
+    valkey: redis_async.Redis,
+    token: str,
+    payload: ExecuteApprovedBatchPayload,
+    job: Any,
+    primitives: LocalFilesystemPrimitives | None = None,
+) -> dict[str, Any]:
     async with AsyncClient(
         transport=ASGITransport(app=_controller(session, valkey)), base_url="http://test", headers={"Authorization": f"Bearer {token}"}
     ) as http:
         api = PhazeAgentClient(base_url="http://test", token=token, _client=http)
-        return await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+        ctx: dict[str, Any] = {"api_client": api, "job": job}
+        if primitives is not None:
+            ctx["filesystem_primitives"] = primitives
+        return await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
 
 
 async def _rows(session: AsyncSession) -> dict[uuid.UUID, RenameProposal]:
@@ -96,23 +108,24 @@ async def test_cancel_lets_the_file_in_flight_finish_and_refuses_every_later_one
         outcomes.append(await cancel_batch(session=session, redis_client=valkey, task_router=_NO_BROKER, batch_id=batch_id))  # type: ignore[arg-type]
 
     if when == "during_the_first_move":
-        real_compute = execution._compute_proposed
+        real_start_log = PhazeAgentClient.post_execution_log
 
-        async def _compute(item: Any, *args: Any) -> Any:
-            if item.proposal_id == first and not outcomes:
-                await _cancel()  # the claim check already said yes to this file: its move has begun
-            return await real_compute(item, *args)
+        async def _start_log(self: PhazeAgentClient, start_log: Any) -> Any:
+            response = await real_start_log(self, start_log)
+            if start_log.proposal_id == first and not outcomes:
+                await _cancel()  # the claim check said yes and the audit row is written: this file's move has begun
+            return response
 
-        monkeypatch.setattr(execution, "_compute_proposed", _compute)
+        monkeypatch.setattr(PhazeAgentClient, "post_execution_log", _start_log)
     else:
-        real_claim = execution._claim_refusal
+        real_claim = PhazeAgentClient.claim_execution_proposal
 
-        async def _claim_refusal(api: Any, item: Any, *args: Any) -> Any:
-            if item.proposal_id == later[0] and not outcomes:
-                await _cancel()  # the first file is already moved AND reported
-            return await real_claim(api, item, *args)
+        async def _claim_execution_proposal(self: PhazeAgentClient, proposal_id: uuid.UUID, claim: Any) -> None:
+            if proposal_id == later[0] and not outcomes:
+                await _cancel()  # the first file is already moved AND reported; this one is not yet asked about
+            await real_claim(self, proposal_id, claim)
 
-        monkeypatch.setattr(execution, "_claim_refusal", _claim_refusal)
+        monkeypatch.setattr(PhazeAgentClient, "claim_execution_proposal", _claim_execution_proposal)
 
     job = _make_job_mock()
     try:
@@ -142,9 +155,13 @@ async def test_cancel_lets_the_file_in_flight_finish_and_refuses_every_later_one
         await _cleanup(valkey, key, job)
 
 
-async def _kill_the_first_move_at(monkeypatch: pytest.MonkeyPatch, point: str, first: uuid.UUID) -> None:
-    """Kill the job at ``point`` of its first proposal's (forced cross-filesystem) move; every later call is real."""
-    monkeypatch.setattr(execution, "_same_filesystem", lambda _src, _dst: False)
+def _kill_the_first_move_at(monkeypatch: pytest.MonkeyPatch, point: str, first: uuid.UUID, job: Any) -> LocalFilesystemPrimitives:
+    """Kill the job at ``point`` of its first proposal's (forced cross-filesystem) move; every later call is real.
+
+    Returns the primitives both batches run on, so the re-dispatched batch moves cross-filesystem too.
+    """
+    primitives = LocalFilesystemPrimitives()
+    monkeypatch.setattr(primitives, "same_filesystem", lambda _src, _dst: False)
     killed: list[bool] = []
     if point == "after_marker_before_unlink":
         real_marker = execution_filesystem.LocalFilesystemPrimitives.write_commit_marker
@@ -157,7 +174,7 @@ async def _kill_the_first_move_at(monkeypatch: pytest.MonkeyPatch, point: str, f
 
         monkeypatch.setattr(execution_filesystem.LocalFilesystemPrimitives, "write_commit_marker", _marker)
     elif point == "after_publish_before_marker":
-        real_verify = execution._verify_hash_or_raise
+        real_verify = primitives.verify_hash_or_raise
 
         async def _verify(path: Path, expected_hash: str, *, label: str, suffix: str = "") -> None:
             if "post-publish" in suffix and not killed:
@@ -165,18 +182,20 @@ async def _kill_the_first_move_at(monkeypatch: pytest.MonkeyPatch, point: str, f
                 raise _WorkerKilled
             await real_verify(path, expected_hash, label=label, suffix=suffix)
 
-        monkeypatch.setattr(execution, "_verify_hash_or_raise", _verify)
+        monkeypatch.setattr(primitives, "verify_hash_or_raise", _verify)
     else:  # "after_the_move_before_the_report": the file is fully moved, the report never sent
-        real_compute = execution._compute_proposed
+        real_patch_log = PhazeAgentClient.patch_execution_log
 
-        async def _compute(item: Any, *args: Any) -> Any:
-            proposed = await real_compute(item, *args)
-            if item.proposal_id == first and not killed:
+        async def _patch_log(self: PhazeAgentClient, execution_log_id: uuid.UUID, patch: Any) -> Any:
+            # The first report after a committed move is its audit row's COMPLETED patch; a failed move cannot match.
+            first_log_id = uuid.UUID(job.meta[f"log_id:{first}"])
+            if execution_log_id == first_log_id and patch.status == ExecutionStatus.COMPLETED and not killed:
                 killed.append(True)
                 raise _WorkerKilled
-            return proposed
+            return await real_patch_log(self, execution_log_id, patch)
 
-        monkeypatch.setattr(execution, "_compute_proposed", _compute)
+        monkeypatch.setattr(PhazeAgentClient, "patch_execution_log", _patch_log)
+    return primitives
 
 
 async def _die_reconcile_and_redispatch(
@@ -186,12 +205,12 @@ async def _die_reconcile_and_redispatch(
     await create_saq_jobs(session)
     batch_id, items = await _claim(session, agent_id)
     first = items[0].proposal_id
-    await _kill_the_first_move_at(monkeypatch, point, first)
-    key = await _start_counters(valkey, batch_id, agent_id, total=3)
     job = _make_job_mock()
+    primitives = _kill_the_first_move_at(monkeypatch, point, first, job)
+    key = await _start_counters(valkey, batch_id, agent_id, total=3)
     try:
         with pytest.raises(_WorkerKilled):
-            await _run(session, valkey, token, ExecuteApprovedBatchPayload(batch_id=batch_id, agent_id=agent_id, proposals=items), job)
+            await _run(session, valkey, token, ExecuteApprovedBatchPayload(batch_id=batch_id, agent_id=agent_id, proposals=items), job, primitives)
     finally:
         await _cleanup(valkey, key, job)  # the 24 h hash expires; the job is gone (no saq_jobs row is live)
     rows = await _rows(session)
@@ -209,7 +228,9 @@ async def _die_reconcile_and_redispatch(
     key2 = await _start_counters(valkey, second, agent_id, total=3)
     job2 = _make_job_mock()
     try:
-        result = await _run(session, valkey, token, ExecuteApprovedBatchPayload(batch_id=second, agent_id=agent_id, proposals=items2), job2)
+        result = await _run(
+            session, valkey, token, ExecuteApprovedBatchPayload(batch_id=second, agent_id=agent_id, proposals=items2), job2, primitives
+        )
     finally:
         await _cleanup(valkey, key2, job2)
     return first, result
@@ -293,4 +314,4 @@ def test_the_seeded_files_are_hashed_as_the_dispatch_expects(tmp_path: Path) -> 
     """Guard on the fixture the tests above share: the seeded hash is the file's real sha256 (else every move would fail verify)."""
     source = tmp_path / "x.mp3"
     source.write_bytes(b"synthetic audio x")
-    assert hashlib.sha256(source.read_bytes()).hexdigest() == execution._sha256_of_file(source)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == LocalFilesystemPrimitives().sha256_of_file(source)

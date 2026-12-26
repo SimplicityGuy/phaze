@@ -36,6 +36,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchP
 from phaze.services.agent_client import AgentApiAuthError, AgentApiClientError, AgentApiServerError, PhazeAgentClient
 from phaze.services.execution_dispatch import claim_approved_proposals, release_unsent_proposals
 from phaze.tasks import execution
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._execute_capability import mark_execute_capable
 from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings
 
@@ -281,18 +282,20 @@ async def test_a_replayed_job_neither_re_asks_nor_re_moves(tmp_path: Path, monke
     api.claim_execution_proposal = _refusing(items[1].proposal_id)
     job = _make_job_mock()
     moves: list[Path] = []
-    actual_move = execution._atomic_same_fs_move
+    primitives = LocalFilesystemPrimitives()
+    actual_move = primitives.atomic_same_fs_move
 
     def counted_move(source: Path, destination: Path) -> None:
         moves.append(source)
         actual_move(source, destination)
 
-    monkeypatch.setattr(execution, "_atomic_same_fs_move", counted_move)
-    first = await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    monkeypatch.setattr(primitives, "atomic_same_fs_move", counted_move)
+    ctx = {"api_client": api, "job": job, "filesystem_primitives": primitives}
+    first = await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
     # The claim body is exactly what the job carries, under the job's batch.
     sent = [call.args[1] for call in api.claim_execution_proposal.await_args_list]
     assert [(s.batch_id, s.proposed_path, s.proposed_filename) for s in sent] == [(payload.batch_id, "Clean", i.proposed_filename) for i in items]
-    replay = await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    replay = await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
 
     assert first == replay == {"batch_id": str(payload.batch_id), "status": "completed_with_errors", "processed_count": 3, "error_count": 1}
     assert [call.args[0] for call in api.claim_execution_proposal.await_args_list] == [i.proposal_id for i in items]

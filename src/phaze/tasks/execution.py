@@ -22,8 +22,6 @@ closed before the file is touched.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import stat
 from typing import TYPE_CHECKING, Any, Literal, cast
 import uuid
 
@@ -168,6 +166,7 @@ class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
 
 
 _FACADE_FILESYSTEM_PRIMITIVES = _FacadeFilesystemPrimitives()
+_DEFAULT_FILESYSTEM_PRIMITIVES: _filesystem.FilesystemPrimitives = _FACADE_FILESYSTEM_PRIMITIVES
 
 
 def _filesystem_engine() -> _filesystem.ExecutionFilesystemEngine:
@@ -481,6 +480,7 @@ async def _compute_proposed(
     scan_roots: list[str],
     job: Any | None,
     step: _MoveStep,
+    primitives: _filesystem.FilesystemPrimitives,
 ) -> Path:
     """Persist source identity before mutation, then retain committed SAQ corroboration."""
     job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
@@ -492,15 +492,15 @@ async def _compute_proposed(
     if job is not None and intent_hash is None and not moved:
         # Write ahead of the destructive operation: a restart between rename and
         # moved:* persistence must still identify THIS proposal's destination.
-        source, root = _resolve_and_check_containment(item.source_path, scan_roots)
-        destination = _resolve_destination(item, source, root, scan_roots)
+        source, root = primitives.resolve_containment(item.source_path, scan_roots)
+        destination = primitives.resolve_destination(item, source, root, scan_roots)
         # phaze-i2eqh: refuse a name the destination cannot hold before hashing the source,
         # so the failure is attributed to step "copy" and costs no read of a multi-GB set.
-        _check_destination_name_fits(destination)
-        legacy_marker = not source.exists() and _commit_marker_present(destination, item.proposal_id)
+        primitives.check_destination_name_fits(destination)
+        legacy_marker = not source.exists() and primitives.commit_marker_present(destination, item.proposal_id)
         if not legacy_marker:
             step.current = "verify"
-            intent_hash = await _filesystem.offload_io(_hash_move_source, source)
+            intent_hash = await _filesystem.offload_io(primitives.hash_move_source, source)
             if item.sha256_hash is not None and intent_hash != item.sha256_hash:
                 raise ValueError("sha256 mismatch for move source")
             hashed_now = True
@@ -520,7 +520,7 @@ async def _compute_proposed(
         source_verified=hashed_now,
     )
     step.current = "copy"
-    result = await _filesystem_engine().move(request, step)
+    result = await _filesystem.LocalExecutionFilesystemEngine(primitives).move(request, step)
     if result.committed_now and job is not None:
         updated_job_meta = dict(getattr(job, "meta", None) or {})
         updated_job_meta[_moved_flag_key(item.proposal_id)] = "1"
@@ -529,18 +529,6 @@ async def _compute_proposed(
         except Exception as exc:
             raise ExecCommittedReportError("committed move metadata was not acknowledged") from exc
     return result.proposed
-
-
-def _hash_move_source(source: Path) -> str:
-    """Capture authoritative source identity with bounded, no-follow reads."""
-    digest = hashlib.sha256()
-    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("move source is not a regular file")
-        for chunk in iter(lambda: handle.read(_COPY_CHUNK_BYTES), b""):
-            digest.update(chunk)
-            _filesystem.report_io_progress(len(chunk))
-    return digest.hexdigest()
 
 
 async def _execute_one(
@@ -552,6 +540,7 @@ async def _execute_one(
     execution_log_id: uuid.UUID,
     progress_request_id: uuid.UUID,
     job: Any | None,
+    primitives: _filesystem.FilesystemPrimitives,
 ) -> bool:
     """Execute and report one proposal, isolating ordinary failures to that proposal."""
     sha_verified = item.sha256_hash is not None
@@ -595,7 +584,7 @@ async def _execute_one(
 
     step = _MoveStep()
     try:
-        proposed = await _compute_proposed(item, scan_roots, job, step)
+        proposed = await _compute_proposed(item, scan_roots, job, step, primitives)
         await _report_success(report_ctx, proposed, start_logged=start_logged, sha_verified=sha_verified)
         return True
     except (ExecBatchTerminalReportError, ExecCommittedReportError, ExecOutcomePersistenceError):
@@ -692,6 +681,7 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
         msg = "agent has no scan_roots configured; cannot execute batch"
         raise RuntimeError(msg)
 
+    primitives: _filesystem.FilesystemPrimitives = ctx.get("filesystem_primitives", _DEFAULT_FILESYSTEM_PRIMITIVES)
     job = ctx.get("job")
     if job is not None:
         log_ids, request_ids, updated_meta, changed = _load_or_seed_uuids(job, list(payload.proposals))
@@ -720,6 +710,7 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
                 log_ids[item.proposal_id],
                 request_ids[item.proposal_id],
                 job,
+                primitives,
             )
             processed += 1
             if not ok:

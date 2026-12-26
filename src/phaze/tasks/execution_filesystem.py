@@ -42,6 +42,7 @@ import errno
 import hashlib
 import os
 import shutil
+import stat
 import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol
 import uuid
@@ -206,6 +207,8 @@ class FilesystemPrimitives(Protocol):
 
     def resolve_containment(self, candidate: str, roots: list[str]) -> tuple[Path, Path]: ...
 
+    def hash_move_source(self, source: Path) -> str: ...
+
     def resolve_destination(
         self,
         item: ExecuteBatchProposalItem,
@@ -290,6 +293,17 @@ class LocalFilesystemPrimitives:
         dest_dir = (owning_root / item.proposed_path) if item.proposed_path else original.parent
         resolved, _ = self.resolve_containment(str(dest_dir / item.proposed_filename), scan_roots)
         return resolved
+
+    def hash_move_source(self, source: Path) -> str:
+        """Capture authoritative source identity with bounded, no-follow reads."""
+        digest = hashlib.sha256()
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError("move source is not a regular file")
+            for chunk in iter(lambda: handle.read(COPY_CHUNK_BYTES), b""):
+                digest.update(chunk)
+                report_io_progress(len(chunk))
+        return digest.hexdigest()
 
     def sha256_of_file(self, path: Path) -> str:
         """Hash a file without loading it into memory."""

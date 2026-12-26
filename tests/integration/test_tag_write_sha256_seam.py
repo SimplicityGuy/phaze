@@ -65,7 +65,7 @@ from phaze.models.tag_write_log import TagWriteLog
 from phaze.routers.agent_tag_writes import router as agent_tag_writes_router
 from phaze.schemas.agent_tag_writes import TagWriteBeforeSnapshotResponse
 from phaze.services.hashing import compute_sha256
-from phaze.tasks.execution import _verify_hash_or_raise
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from phaze.tasks.tag_write import write_file_tags
 
 
@@ -274,7 +274,7 @@ class TestConsumerOneOrdinaryExecution:
         await _run_real_tag_write(session, token, record, log, {"artist": "New Artist"}, path)
 
         # Exactly what services/execution_dispatch.py ships into ExecuteBatchProposalItem.sha256_hash.
-        await _verify_hash_or_raise(path, await _stored_hash(session, file_id), label=str(path))
+        await LocalFilesystemPrimitives().verify_hash_or_raise(path, await _stored_hash(session, file_id), label=str(path))
 
     @pytest.mark.asyncio
     async def test_the_stale_digest_is_what_the_verify_rejects(self, tmp_path: Path) -> None:
@@ -292,7 +292,7 @@ class TestConsumerOneOrdinaryExecution:
         write_and_verify_sync(str(path), {"artist": "New Artist"})
 
         with pytest.raises(ValueError, match="sha256 mismatch"):
-            await _verify_hash_or_raise(path, stale, label=str(path))
+            await LocalFilesystemPrimitives().verify_hash_or_raise(path, stale, label=str(path))
 
 
 class TestConsumerTwoCloudLaneIntegrityGate:
