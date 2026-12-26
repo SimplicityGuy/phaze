@@ -381,3 +381,52 @@ async def test_paired_preview_refuses_rewritten_timestamp_and_same_timestamp_dig
     for row in rows:
         await session.refresh(row)
     assert [row.status for row in rows] == [ProposalStatus.APPROVED.value, ProposalStatus.PENDING.value, ProposalStatus.PENDING.value]
+
+
+def _html_comments(markup: str) -> list[str]:
+    from bs4 import BeautifulSoup, Comment
+
+    return [str(node).strip()[:80] for node in BeautifulSoup(markup, "html.parser").find_all(string=lambda text: isinstance(text, Comment))]
+
+
+async def test_the_changes_review_page_and_its_fragments_send_no_developer_html_comment(
+    client: AsyncClient, seed_pending_proposal: Callable[..., Awaitable[RenameProposal]]
+) -> None:
+    """phaze-0jm27: developer notes are Jinja comments, so none reaches the browser -- page, row, preview and bulk answers alike."""
+    from bs4 import BeautifulSoup
+
+    proposal = await seed_pending_proposal(0.99, original_filename="comments.mp3")
+    page = await client.get("/s/rename")
+    workspace = BeautifulSoup(page.text, "html.parser").select_one("#stage-workspace")
+    assert workspace is not None
+    assert workspace.select("[data-review-row]"), "the page must render a row, or the row partials were never exercised"
+    assert _html_comments(str(workspace)) == []
+    assert _html_comments((await client.get("/s/rename", headers={"HX-Request": "true"})).text) == []
+    token = html.unescape(re.findall(r'<input(?=[^>]*name="review_tokens")(?=[^>]*value="([^"]+)")[^>]*>', page.text)[0])
+    preview = await client.post("/proposals/bulk/preview", data={"review_tokens": token, "threshold": 99}, headers={"HX-Request": "true"})
+    assert "Approve these 1 previewed proposals" in preview.text
+    assert _html_comments(preview.text) == []
+    bulk = await client.patch(
+        "/proposals/bulk", data={"action": "approve_eligible", "review_tokens": token, "threshold": 99}, headers={"HX-Request": "true"}
+    )
+    assert "1 approved" in bulk.text
+    assert _html_comments(bulk.text) == []
+    row = await client.patch(f"/proposals/{proposal.id}/reject", data={"expected_updated_at": ""}, headers={"HX-Request": "true"})
+    assert _html_comments(row.text) == []
+
+
+async def test_the_bulk_panel_is_collapsed_and_names_its_button(
+    client: AsyncClient, seed_pending_proposal: Callable[..., Awaitable[RenameProposal]]
+) -> None:
+    from bs4 import BeautifulSoup
+
+    await seed_pending_proposal(0.99, original_filename="panel.mp3")
+    soup = BeautifulSoup((await client.get("/s/rename")).text, "html.parser")
+    button = soup.select_one("#changes-bulk-toggle")
+    assert button is not None
+    assert button["aria-expanded"] == "false"
+    assert button["aria-controls"] == "changes-bulk-panel"
+    assert button.get_text(strip=True) == "Bulk approval"
+    form = soup.select_one("form[data-bulk-preview-request]")
+    assert form is not None
+    assert "load" not in form["hx-trigger"].replace("bulk-open", "")

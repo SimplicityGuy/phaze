@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell
+from tests.browser.helpers import open_bulk_panel, open_shell
 
 
 pytestmark = pytest.mark.browser
@@ -64,6 +64,7 @@ async def test_bulk_approval_on_the_moving_or_moved_tab_offers_nothing_to_approv
     await seed.proposal(status=ProposalStatus.EXECUTED, filename="<set-01>.mp3")
     page = await open_page("desktop")
     await open_shell(page, "/s/rename?status=executed")
+    await open_bulk_panel(page)
 
     preview = page.locator("#changes-approval-preview")
     await preview.wait_for()

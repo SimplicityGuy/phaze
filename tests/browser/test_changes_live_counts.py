@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell, swap_settles
+from tests.browser.helpers import open_bulk_panel, open_shell, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -53,6 +53,7 @@ async def _fresh(page: Any) -> dict[str, Any]:
     fresh = await page.context.new_page()
     try:
         await open_shell(fresh, page.url)
+        await open_bulk_panel(fresh)
         await fresh.wait_for_function(
             "() => !document.querySelector('#changes-approval-preview').closest('section').querySelector('[x-show=previewLoading]').checkVisibility()"
         )
@@ -77,6 +78,7 @@ async def test_header_tabs_rail_and_preview_match_a_fresh_load_after_every_decis
     rows = [await seed.proposal(filename=f"<set-0{index}>.mp3") for index in range(4)]
     await seed.proposal(filename="<set-09>.mp3", confidence=0.5)
     await open_shell(page, "/s/rename?status=all")
+    await open_bulk_panel(page)
     start = await _matches_a_fresh_load(page)
     assert start["chips"]["needs_review"] == "5"
     assert len(start["preview"]) == 4
@@ -208,6 +210,7 @@ async def test_a_failed_counts_read_shows_dashes_and_the_next_good_one_restores_
     other = await seed.proposal(filename="<set-41>.mp3")
     await seed.proposal(filename="<set-42>.mp3")
     await open_shell(page, "/s/rename?status=all")
+    await open_bulk_panel(page)
     # Hold the 5 s stats poll, so the rail's dash is the refresh's doing and a poll tick cannot race the read below.
     await page.route("**/pipeline/stats*", lambda route: asyncio.ensure_future(route.abort()))
     await page.route("**/proposals/review-counts*", lambda route: asyncio.ensure_future(route.fulfill(status=500, body="boom")))
@@ -253,6 +256,7 @@ async def test_the_previewed_bulk_approval_is_disabled_at_once_after_a_decision(
     """The preview may list the row just decided, so its Approve stops working at once, not after the debounce and re-read."""
     rows = [await seed.proposal(filename=f"<set-6{index}>.mp3") for index in range(3)]
     await open_shell(page, "/s/rename?status=all")
+    await open_bulk_panel(page)
     approve = page.locator("#changes-approval-preview button[type=submit]")
     await page.wait_for_function(
         "() => { const b = document.querySelector('#changes-approval-preview button[type=submit]'); return b && !b.matches(':disabled'); }"

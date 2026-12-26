@@ -2052,7 +2052,7 @@
       [
         "form",
         "",
-        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"load, input delay:180ms, submit\"}"
+        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"bulk-open, input delay:180ms, submit\"}"
       ],
       [
         "form",
@@ -2351,7 +2351,7 @@
       [
         "form",
         "",
-        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"load, input delay:180ms, submit\"}"
+        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"bulk-open, input delay:180ms, submit\"}"
       ],
       [
         "form",
@@ -2952,7 +2952,7 @@
       [
         "form",
         "",
-        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"load, input delay:180ms, submit\"}"
+        "{\"hx-disabled-elt\": \"find button\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\", \"hx-trigger\": \"bulk-open, input delay:180ms, submit\"}"
       ],
       [
         "form",
