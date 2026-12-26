@@ -1,6 +1,7 @@
 """Duplicate detection service: finds files sharing the same SHA256 hash."""
 
 from collections.abc import Iterable, Sequence
+import json
 from typing import Any
 import uuid as uuid_mod
 
@@ -9,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+import structlog
 
 from phaze.constants import EXTENSION_MAP, FileCategory
 from phaze.models.dedup_resolution import DedupResolution
@@ -17,6 +19,9 @@ from phaze.models.metadata import FileMetadata
 from phaze.services.bitrate import bps_to_kbps
 from phaze.services.bulk_insert import chunk_rows
 from phaze.services.stage_status import dedup_resolved_clause
+
+
+logger = structlog.get_logger(__name__)
 
 
 TAG_FIELDS = ["artist", "title", "album", "year", "genre", "track_number"]
@@ -285,6 +290,9 @@ def _group_member_dict(file_record: FileRecord, metadata: FileMetadata | None) -
     file_dict: dict[str, Any] = {
         "id": str(file_record.id),
         "original_path": file_record.original_path,
+        # phaze-8p487: where the file is NOW. The confirm step names every copy by this full path,
+        # because exact duplicates usually share a file name and an Execute may have moved one.
+        "current_path": file_record.current_path,
         "file_size": file_record.file_size,
         "file_type": file_record.file_type,
         **_metadata_field_values(metadata),
@@ -536,6 +544,17 @@ class StaleDuplicateReviewError(Exception):
     """The unresolved group no longer exactly matches its reviewed snapshot."""
 
 
+class UndoRefusedError(Exception):
+    """An undo was refused because a file in the group changed since it was resolved (phaze-8p487).
+
+    ``reasons`` names each file and what changed. Nothing was deleted: the caller rolls back.
+    """
+
+    def __init__(self, reasons: list[str]) -> None:
+        super().__init__("; ".join(reasons))
+        self.reasons = reasons
+
+
 async def _assert_reviewed_snapshot(
     session: AsyncSession,
     group_hash: str,
@@ -740,6 +759,12 @@ async def undo_resolve(session: AsyncSession, file_states: list[Any]) -> int:
     reaches here. The claim in this paragraph is backed by tests (rule 6), not merely asserted --
     see ``tests/discovery/services/test_dedup.py`` and ``tests/review/routers/test_duplicates.py``.
 
+    REFUSAL (phaze-8p487): before deleting anything, :func:`_undo_refusal_reasons` takes
+    :func:`resolve_group`'s locks and checks the group; if a file in it changed since it was resolved
+    (sha256 no longer equal to its keeper's, a file record gone, or missing on disk), this raises
+    :class:`UndoRefusedError` naming each file and deletes NOTHING. The caller rolls back and shows
+    the reasons. Both the single and the bulk undo route go through here, so neither can skip it.
+
     Note this docstring previously claimed the no-500 guarantee while covering only the id VALUE; a
     non-dict entry reached ``entry.get`` and raised ``AttributeError`` -> 500. That gap is the case
     study rule 6 was written from.
@@ -765,6 +790,12 @@ async def undo_resolve(session: AsyncSession, file_states: list[Any]) -> int:
     if not pairs:
         return 0
 
+    # (2b) phaze-8p487: refuse the whole undo, deleting nothing, when a file in the group changed since
+    #      it was resolved. Checked under resolve_group's own locks, inside this transaction.
+    reasons = await _undo_refusal_reasons(session, pairs)
+    if reasons:
+        raise UndoRefusedError(reasons)
+
     # (3) CAS: DELETE only markers whose CURRENT (file_id, canonical_file_id) matches a pair this
     #     payload's own resolution wrote, RETURNING the file_ids that actually held one
     #     (scan_deletion.py:119 async ORM-DELETE hygiene). This is the sole derived undo authority.
@@ -777,6 +808,77 @@ async def undo_resolve(session: AsyncSession, file_states: list[Any]) -> int:
     returned: set[uuid_mod.UUID] = set(result.scalars().all())
     await session.flush()
     return len(returned)
+
+
+async def _undo_refusal_reasons(session: AsyncSession, pairs: set[tuple[uuid_mod.UUID, uuid_mod.UUID]]) -> list[str]:
+    """Take resolve_group's locks, then name every file in ``pairs`` that changed since it was resolved.
+
+    phaze-8p487. A resolved group is a keeper plus copies that had the SAME sha256 when it was resolved,
+    so a change is visible without any record of the past: if a copy's sha256 no longer equals its
+    keeper's, one of them changed (a rescan refreshes ``sha256_hash`` through the agent upsert, and a
+    tag write refreshes it through ``routers/agent_tag_writes.py``). If every file changed to the same
+    new content they are still duplicates, and undo is right. A refusal is also returned when a copy's
+    or keeper's file record is gone, or phaze knows the file is missing on disk (``missing_at``).
+
+    A changed PATH is not a change: renaming the keeper through Execute after resolving is phaze's
+    normal flow, and the undo stays available for it.
+
+    Locks, in resolve_group's order so the two cannot deadlock: one ``pg_advisory_xact_lock`` per group
+    hash (sorted), then ``LOCK TABLE files IN SHARE MODE``, which blocks scans and tag writes from
+    changing a file between this check and the caller's DELETE. Both are held to COMMIT/ROLLBACK.
+    Pairs whose marker no longer exists (already undone, or re-resolved with another keeper) are not
+    refused here; the CAS DELETE skips them as before and the count says so.
+    """
+    ids = {file_id for file_id, _ in pairs} | {canonical_id for _, canonical_id in pairs}
+    hashes = sorted(set((await session.execute(select(FileRecord.sha256_hash).where(FileRecord.id.in_(ids)))).scalars().all()))
+    for group_hash in hashes:
+        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(group_hash))))
+    await session.execute(text("LOCK TABLE files IN SHARE MODE"))
+
+    records = {record.id: record for record in (await session.execute(select(FileRecord).where(FileRecord.id.in_(ids)))).scalars().all()}
+    held_result = await session.execute(
+        select(DedupResolution.file_id, DedupResolution.canonical_file_id).where(
+            tuple_(DedupResolution.file_id, DedupResolution.canonical_file_id).in_(list(pairs))
+        )
+    )
+    held = {(file_id, canonical_id) for file_id, canonical_id in held_result.all() if canonical_id is not None}
+
+    return _change_reasons(pairs, records, held)
+
+
+def _change_reasons(
+    pairs: set[tuple[uuid_mod.UUID, uuid_mod.UUID]],
+    records: dict[uuid_mod.UUID, FileRecord],
+    held: set[tuple[uuid_mod.UUID, uuid_mod.UUID]],
+) -> list[str]:
+    """The refusal rules of :func:`_undo_refusal_reasons`, over rows already read (phaze-8p487).
+
+    Pure, so the Resolved tab (:func:`get_resolved_groups`) shows the same reasons the undo would give.
+    """
+    reasons: list[str] = []
+    named: set[uuid_mod.UUID] = set()
+
+    def _missing_record(file_id: uuid_mod.UUID, role: str) -> None:
+        if file_id not in records and file_id not in named:
+            named.add(file_id)
+            reasons.append(f"The {role} with file id {file_id} no longer has a file record.")
+
+    def _missing_on_disk(record: FileRecord) -> None:
+        if record.missing_at is not None and record.id not in named:
+            named.add(record.id)
+            reasons.append(f"{record.current_path} is missing on disk (phaze noticed on {record.missing_at:%Y-%m-%d}).")
+
+    for file_id, canonical_id in sorted(pairs):
+        _missing_record(canonical_id, "keeper")
+        _missing_record(file_id, "copy")
+        copy, keeper = records.get(file_id), records.get(canonical_id)
+        if copy is None or keeper is None or (file_id, canonical_id) not in held:
+            continue
+        _missing_on_disk(keeper)
+        _missing_on_disk(copy)
+        if copy.sha256_hash != keeper.sha256_hash:
+            reasons.append(f"{copy.current_path} no longer has the same content as its keeper {keeper.current_path}.")
+    return reasons
 
 
 def _coerce_uuid(raw: Any) -> uuid_mod.UUID | None:
@@ -792,3 +894,94 @@ def _coerce_uuid(raw: Any) -> uuid_mod.UUID | None:
         except ValueError:
             return None
     return None
+
+
+# phaze-8p487: the Resolved tab pages through keepers this many at a time, newest resolution first.
+RESOLVED_PAGE_SIZE = GROUP_PAGE_SIZE
+
+
+async def get_resolved_groups(session: AsyncSession, *, limit: int = RESOLVED_PAGE_SIZE, offset: int = 0) -> dict[str, Any] | None:
+    """One page of resolved duplicate groups for the Resolved tab, or ``None`` when the read failed (phaze-8p487).
+
+    A resolved group is a keeper plus every copy whose ``dedup_resolution`` marker points at it
+    (``canonical_file_id``), read from the markers themselves, so it survives a reload. Markers with no
+    keeper (``canonical_file_id`` NULL, from migration 032's backfill) are not listed: the existing undo
+    is keyed on the ``(copy, keeper)`` pair and cannot reverse them.
+
+    Returns ``{"groups": [...], "total": <keepers with markers>}``. Each group carries ``file_states``,
+    the exact ``[{id, canonical_id}]`` payload the existing ``POST /duplicates/{hash}/undo`` consumes,
+    and ``refusals``, the reasons that undo would refuse it now (:func:`_change_reasons`). Copies per
+    group are capped at ``_MAX_GROUP_MEMBERS``; a larger group is ``truncated`` and offers no undo,
+    because an undo of only the shown copies would leave the rest resolved.
+
+    ``None`` means unknown, never "none resolved": the read runs in a SAVEPOINT and any database error
+    is logged and reported as ``None`` (the phaze-c38fj rule for the open list).
+    """
+    try:
+        async with session.begin_nested():
+            return await _read_resolved_groups(session, limit=limit, offset=offset)
+    except Exception:
+        logger.warning("dedupe_resolved_groups_degraded", exc_info=True)
+        return None
+
+
+async def _read_resolved_groups(session: AsyncSession, *, limit: int, offset: int) -> dict[str, Any]:
+    """The unguarded read behind :func:`get_resolved_groups`."""
+    keeper_col = DedupResolution.canonical_file_id
+    last_resolved = func.max(DedupResolution.resolved_at)
+    page_rows = (
+        await session.execute(
+            select(keeper_col, last_resolved)
+            .where(keeper_col.is_not(None))
+            .group_by(keeper_col)
+            .order_by(last_resolved.desc(), keeper_col)
+            .limit(limit)
+            .offset(offset)
+        )
+    ).all()
+    total = (await session.execute(select(func.count(func.distinct(keeper_col))).where(keeper_col.is_not(None)))).scalar_one()
+    # The WHERE excludes NULL keepers; the filter only narrows the type.
+    pages: list[tuple[uuid_mod.UUID, Any]] = [(row[0], row[1]) for row in page_rows if row[0] is not None]
+    keeper_ids = [keeper_id for keeper_id, _ in pages]
+    if not keeper_ids:
+        return {"groups": [], "total": total}
+
+    ranked = (
+        select(
+            DedupResolution.file_id,
+            keeper_col.label("keeper_id"),
+            func.row_number().over(partition_by=keeper_col, order_by=DedupResolution.file_id).label("rn"),
+        )
+        .where(keeper_col.in_(keeper_ids))
+        .subquery()
+    )
+    marker_rows = (await session.execute(select(ranked.c.file_id, ranked.c.keeper_id).where(ranked.c.rn <= _MAX_GROUP_MEMBERS + 1))).all()
+    ids = set(keeper_ids) | {row.file_id for row in marker_rows}
+    records = {record.id: record for record in (await session.execute(select(FileRecord).where(FileRecord.id.in_(ids)))).scalars().all()}
+
+    copies_by_keeper: dict[uuid_mod.UUID, list[uuid_mod.UUID]] = {}
+    for row in marker_rows:
+        copies_by_keeper.setdefault(row.keeper_id, []).append(row.file_id)
+
+    groups: list[dict[str, Any]] = []
+    for keeper_id, resolved_at in pages:
+        keeper = records[keeper_id]
+        copy_ids = copies_by_keeper.get(keeper_id, [])
+        truncated = len(copy_ids) > _MAX_GROUP_MEMBERS
+        copy_ids = copy_ids[:_MAX_GROUP_MEMBERS]
+        copies = sorted((records[copy_id] for copy_id in copy_ids), key=lambda record: record.current_path)
+        pairs = {(copy.id, keeper_id) for copy in copies}
+        groups.append(
+            {
+                "keeper_id": str(keeper_id),
+                "sha256_hash": keeper.sha256_hash,
+                "keeper_path": keeper.current_path,
+                "resolved_at": resolved_at,
+                "copies": [{"id": str(copy.id), "path": copy.current_path} for copy in copies],
+                "count": len(copies),
+                "truncated": truncated,
+                "file_states": json.dumps([{"id": str(copy.id), "canonical_id": str(keeper_id)} for copy in copies]),
+                "refusals": _change_reasons(pairs, records, pairs),
+            }
+        )
+    return {"groups": groups, "total": total}

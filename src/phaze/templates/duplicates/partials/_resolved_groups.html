@@ -1,0 +1,58 @@
+{% import "ui/primitives.html" as ui %}
+{# phaze-8p487: the Duplicates page's Resolved tab (dedupe_workspace.html, /s/dedupe?view=resolved).
+
+   Context: `dedupe_resolved` from services/dedup.get_resolved_groups -- {"groups": [...], "total": N},
+   or None when the read failed, which is shown as "could not be read", never as "none resolved".
+
+   Each row's Undo is the EXISTING single-group undo (POST /duplicates/{hash}/undo) through
+   durable_undo.html, with the same [{id, canonical_id}] payload the resolve toast carries, so it keeps
+   every guard that undo has. It targets this row (outerHTML): a successful undo swaps the restored
+   keeper-select card in its place, a refused one swaps in the reasons (undo_refused_response.html).
+   A row whose files already changed shows the same reasons up front and offers no Undo; the server
+   still checks again on every undo. #}
+<div id="dedupe-resolved-list" class="space-y-3 p-4 sm:p-6">
+{% if dedupe_resolved is none %}
+    {{ ui.state('error', 'Resolved groups could not be read', 'The count is unknown, not zero. Reload the page to try again; if it keeps failing, the server log has the error.') }}
+{% elif not dedupe_resolved.groups %}
+    {% if dedupe_resolved.total %}
+    {{ ui.state('empty', 'No resolved groups on this page', 'This page is past the last resolved group. Go back to the first page.') }}
+    {% else %}
+    {{ ui.state('empty', 'No resolved groups', 'No duplicate group has been resolved yet, or every resolution was undone.') }}
+    {% endif %}
+{% else %}
+    {% for group in dedupe_resolved.groups %}
+    <section id="resolved-group-{{ group.keeper_id }}" data-resolved-group aria-label="Resolved group kept at {{ group.keeper_path }}"
+             class="rounded-xl border border-gray-200 bg-white p-4 dark:border-phaze-border dark:bg-phaze-panel">
+        <p class="text-xs text-muted ">Resolved {{ group.resolved_at.strftime('%Y-%m-%d %H:%M UTC') if group.resolved_at else 'at an unknown time' }}</p>
+        <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">Kept</p>
+        <p data-dedupe-keeper-path class="mt-0.5 break-all font-mono text-xs text-gray-800 dark:text-gray-200">{{ group.keeper_path }}</p>
+        <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">{{ dedupe_words.past | capitalize }} {{ group.count | thousands }} {{ 'copy' if group.count == 1 else 'copies' }}</p>
+        <ul class="mt-0.5 space-y-0.5">
+            {% for copy in group.copies %}<li data-dedupe-copy-path class="break-all font-mono text-xs text-gray-700 dark:text-gray-300">{{ copy.path }}</li>{% endfor %}
+        </ul>
+        {% if group.truncated %}
+        <p role="alert" class="mt-3 text-sm text-warn ">More than {{ group.count | thousands }} copies point at this keeper; only the first {{ group.count | thousands }} are shown, so Undo is not offered here.</p>
+        {% elif group.refusals %}
+        <div class="mt-3">
+            {% with reasons=group.refusals, refusal_heading="Undo is not available, because a file in this group changed after it was resolved:" %}
+            {% include "duplicates/partials/_undo_refusal.html" %}
+            {% endwith %}
+        </div>
+        {% else %}
+            {% with undo_url="/duplicates/" ~ group.sha256_hash ~ "/undo", undo_file_states=group.file_states, undo_target="resolved-group-" ~ group.keeper_id, undo_swap="outerHTML", is_bulk=False %}
+            {% include "duplicates/partials/durable_undo.html" %}
+            {% endwith %}
+        {% endif %}
+    </section>
+    {% endfor %}
+{% endif %}
+{% if dedupe_resolved is not none and dedupe_resolved.total > (dedupe_resolved_page_size | default(100)) %}
+    {% set _page = dedupe_resolved_page | default(1) %}
+    {% set _last = ((dedupe_resolved.total - 1) // (dedupe_resolved_page_size | default(100))) + 1 %}
+    <nav aria-label="Resolved groups pages" class="flex flex-wrap items-center gap-2 pt-2">
+        {% if _page > 1 %}{% set _url = "/s/dedupe?view=resolved&page=" ~ (_page - 1) %}<a href="{{ _url }}" hx-get="{{ _url }}" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" class="{{ ui.btn('secondary', 'sm') }}">Newer</a>{% endif %}
+        <span class="text-xs text-muted ">Page {{ _page | thousands }} of {{ _last | thousands }}</span>
+        {% if _page < _last %}{% set _url = "/s/dedupe?view=resolved&page=" ~ (_page + 1) %}<a href="{{ _url }}" hx-get="{{ _url }}" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" class="{{ ui.btn('secondary', 'sm') }}">Older</a>{% endif %}
+    </nav>
+{% endif %}
+</div>

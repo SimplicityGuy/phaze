@@ -100,6 +100,10 @@ async def test_dedupe_workspace_preserves_pagination_and_order(
     # so the raw ``==`` keeps its teeth on every other key.
     assert all("strictly_better" in group for group in actual)
     actual = [{k: v for k, v in group.items() if k != "strictly_better"} for group in actual]
+    # phaze-8p487: each file's ``current_path`` is likewise a new, additive key (the confirm step lists every
+    # copy by it). Assert it is present, then strip it too.
+    assert all("current_path" in file for group in actual for file in group["files"])
+    actual = [{**group, "files": [{k: v for k, v in file.items() if k != "current_path"} for file in group["files"]]} for group in actual]
 
     assert actual == expected
     assert len(actual) == 1

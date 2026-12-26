@@ -1,8 +1,16 @@
 {% import "ui/primitives.html" as ui %}
 <section id="dupe-group-{{ group.sha256_hash }}" class="rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40">
     <h2 class="font-jura text-xs font-medium uppercase tracking-[0.15em] text-amber-900 dark:text-amber-200">Confirm reviewed duplicate plan</h2>
-    <p class="mt-2 break-words text-sm text-gray-800 dark:text-gray-200">Keep {{ keeper.name }} · {{ keeper.quality }}</p>
-    <p class="mt-1 text-xs text-gray-600 dark:text-gray-300">Archive {{ (group.count - 1) | thousands }} reviewed copies. The canonical choice and complete membership are locked to this plan; any change rejects the commit.</p>
+    {# phaze-8p487: every copy by its FULL current path. Exact duplicates usually share a file name, so
+       "Keep <name>" alone did not say which copy was kept. The words come from services/dedupe_wording.py. #}
+    <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">Keep · {{ keeper.quality }}</p>
+    <p data-dedupe-keeper-path class="mt-1 break-all font-mono text-xs text-gray-800 dark:text-gray-200">{{ keeper.current_path }}</p>
+    <p class="mt-3 text-sm font-medium text-gray-800 dark:text-gray-200">{{ dedupe_words.verb | capitalize }} {{ copies | length | thousands }} {{ 'copy' if copies | length == 1 else 'copies' }}</p>
+    <ul class="mt-1 space-y-1">
+        {% for copy in copies %}<li data-dedupe-copy-path class="break-all font-mono text-xs text-gray-700 dark:text-gray-300">{{ copy.current_path }}</li>{% endfor %}
+    </ul>
+    <p data-dedupe-effect class="mt-3 text-xs text-gray-700 dark:text-gray-300">{{ dedupe_effect_sentences() }}</p>
+    <p class="mt-1 text-xs text-gray-600 dark:text-gray-300">The keeper and the complete list of copies are locked to this plan; any change rejects the commit.</p>
     <form class="mt-4 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end" hx-post="/duplicates/{{ group.sha256_hash }}/resolve" hx-target="#dupe-group-{{ group.sha256_hash }}" hx-swap="outerHTML">
         <input type="hidden" name="plan_id" value="{{ plan_id }}">
         <button type="button" hx-get="/s/dedupe" hx-target="#stage-workspace" hx-swap="innerHTML" class="{{ ui.btn('secondary', 'md') }}">Cancel</button>

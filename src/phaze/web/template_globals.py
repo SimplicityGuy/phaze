@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from phaze.services.dedupe_wording import DEDUPE_WORDS, dedupe_effect_sentences
 from phaze.services.review_diff import changed_segments
 from phaze.services.set_glyph_colors import CAMELOT_LEGEND, ENERGY_LIGHTNESS_STEP_COUNT, camelot_hue, energy_lightness
 from phaze.utils.humanize import format_count, format_duration
@@ -143,6 +144,9 @@ def register_page_name_globals(env: Environment) -> None:
     """
     env.globals["page_name"] = page_name
     env.globals["palette_pages"] = palette_pages
+    # phaze-8p487: the Duplicates page's words for what resolving does, from one place.
+    env.globals["dedupe_words"] = DEDUPE_WORDS
+    env.globals["dedupe_effect_sentences"] = dedupe_effect_sentences
     register_format_filters(env)
 
 

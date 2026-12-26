@@ -1401,6 +1401,16 @@
       [
         "a",
         "",
+        "{\"hx-get\": \"/s/dedupe\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#stage-workspace\"}"
+      ],
+      [
+        "a",
+        "",
+        "{\"hx-get\": \"/s/dedupe?view=resolved\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#stage-workspace\"}"
+      ],
+      [
+        "a",
+        "",
         "{\"hx-get\": \"/s/discover\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#stage-workspace\"}"
       ],
       [
