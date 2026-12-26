@@ -69,7 +69,7 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
     await seed.proposal(filename="typing.mp3")
     await seed.proposal(filename="sibling.mp3")
     await open_shell(page, "/s/rename?status=all")
-    first = await page.locator("[data-review-row]").first.get_attribute("id")
+    first, second = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
     writes: list[Any] = []
     page.on("request", lambda request: writes.append(request) if request.method == "PATCH" else None)
     await page.locator(f"#{first}").focus()
@@ -83,6 +83,9 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
     assert await field.input_value() == "aes zjk"
     assert not writes
     await page.locator(f"#{first}").get_by_role("button", name="DISCARD").click()
+    # DISCARD hands focus back to the row on Alpine's next tick. Wait for that before focusing anything else, or the
+    # late refocus lands on the row after the injected element below took focus, and the keys meant for it reach the row.
+    await focused(page, first)
     for tag in ["textarea", "select", "contenteditable"]:
         await page.evaluate(
             """tag => {
@@ -103,13 +106,15 @@ async def test_typing_dialogs_and_modifiers_are_inert(page: Any, seed: Any) -> N
         await page.keyboard.press(key)
     assert not writes
     await page.keyboard.press("Escape")
+    await page.wait_for_function("() => !document.getElementById('keyboard-dialog').open")
     await page.locator(f"#{first}").focus()
     await page.keyboard.press("Control+a")
     assert not writes
     # Reject asks nothing first: no native prompt, so the keyboard model is never left waiting on one.
     assert await page.locator(f"#{first} [data-review-action=reject]").get_attribute("hx-confirm") is None
+    await focused(page, first)
     await page.keyboard.press("j")
-    assert await page.evaluate("document.activeElement.id") != first
+    await focused(page, second)
 
 
 async def test_tag_shortcut_preserves_the_tag_review_token_and_post_route(page: Any, seed: Any) -> None:
