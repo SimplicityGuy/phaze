@@ -18,6 +18,10 @@
         if (element.hasAttribute('data-tag-approve')) return;
         if (detail.xhr && detail.xhr.status === 409 && detail.target && detail.target.hasAttribute('data-conflict-swap')) return;
         if (failures.has(element) && failures.get(element).isConnected) return;
+        // phaze-ggrx5: a row that already showed its own specific refusal (Alpine `proposalError`, set by the row's response-error handler
+        // before this body listener runs) does not also get the generic box: two boxes for one failure read as two failures.
+        const reviewRow = element.closest('[data-review-row]');
+        if (reviewRow && window.Alpine && window.Alpine.$data(reviewRow).proposalError) return;
         const panel = document.createElement('div');
         panel.setAttribute('role', 'alert');
         panel.setAttribute('data-action-failure', '');

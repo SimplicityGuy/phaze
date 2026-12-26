@@ -381,7 +381,7 @@ async def _tagwrite_row_context(session: AsyncSession, file_record: FileRecord, 
         "undo_url": f"/tags/{file_record.id}/undo",
         "undo_method": "post",
         "show_edit": False,
-        "show_skip": False,
+        "show_reject": False,
         "show_undo": True,
         "row_state": row_state,
         # phaze-5x8za: the same cached glyph phaze-x1qr3.9 wired into the PAGE render of this same

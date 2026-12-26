@@ -39,7 +39,7 @@ def _render_row(**overrides: object) -> str:
         "after": "new.mp3",
         "diff_label": "Filename",
         "approve_url": "/proposals/synthetic-row/approve",
-        "skip_url": "/proposals/synthetic-row/reject",
+        "reject_url": "/proposals/synthetic-row/reject",
         "edit_url": "/proposals/synthetic-row/edit",
         "edit_facet": "filename",
     }
