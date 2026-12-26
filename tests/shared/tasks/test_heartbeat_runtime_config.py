@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
+import pytest
 import respx
 from structlog.testing import capture_logs
 
@@ -32,6 +33,7 @@ from phaze.schemas.agent_config import AgentConfigResponse, compute_overrides_di
 from phaze.schemas.agent_heartbeat import LAST_RELOAD_ERROR_MAX_LENGTH
 from phaze.schemas.agent_identity import AgentIdentity
 from phaze.services.agent_client import PhazeAgentClient
+from phaze.services.enqueue_router import lane_for_task
 from phaze.tasks import heartbeat
 from phaze.tasks.heartbeat import send_heartbeat
 from tests._async_settle import wait_until
@@ -39,8 +41,6 @@ from tests._async_settle import wait_until
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
     from phaze.schemas.agent_heartbeat import HeartbeatRequest
 
@@ -308,6 +308,25 @@ async def test_a_beat_without_effective_config_omits_the_key_for_an_old_control_
     assert "effective_config" not in accepted[0]
     assert "selected_cue_v1" not in accepted[0]
     assert "cue_write_log_v1" not in accepted[0]
+    assert "execute_claim_v1" not in accepted[0]
+
+
+@pytest.mark.parametrize(("lane", "claims"), [(None, True), ("meta", True), ("analyze", False), ("io", False)])
+async def test_only_the_lane_that_runs_execute_jobs_reports_the_claim_check(lane: str | None, claims: bool) -> None:
+    """phaze-xxmru: the controller sends execute jobs only to an agent whose EXECUTE lane reports the claim check.
+
+    The lane is resolved through ``lane_for_task`` (meta today), and an all-mode worker runs every task, so it
+    reports it too. Another lane reporting it would let a live analyze worker vouch for a dead meta worker.
+    """
+    client = _StubClient()
+    ctx = _ctx(client)
+    if lane is not None:
+        ctx["agent_lane"] = lane
+    await send_heartbeat(ctx)
+
+    assert len(client.heartbeat_calls) == 1
+    assert client.heartbeat_calls[0].execute_claim_v1 is (True if claims else None)
+    assert (lane is None or lane == lane_for_task("execute_approved_batch")) is claims
 
 
 @respx.mock

@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+import pytest_asyncio
 
 from phaze.models.proposal import ProposalStatus
+from tests._execute_capability import mark_execute_capable
 
 
 if TYPE_CHECKING:
@@ -18,6 +20,12 @@ if TYPE_CHECKING:
     from phaze.models.proposal import RenameProposal
 
 _WORKSPACE_STAGES = ["propose", "rename", "tagwrite", "move", "dedupe", "cue", "apply"]
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _test_fileserver_runs_execute(session: AsyncSession) -> None:
+    """``make_file``'s agent reports the pre-move claim check, so Execute would send it work (phaze-xxmru)."""
+    await mark_execute_capable(session, "test-fileserver")
 
 
 @pytest.mark.asyncio

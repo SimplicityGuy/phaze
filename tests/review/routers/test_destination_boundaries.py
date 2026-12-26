@@ -36,6 +36,7 @@ from phaze.services.proposal_parsing import BatchProposalResponse, FileProposalR
 from phaze.services.proposal_persistence import DESTINATION_VIOLATIONS_KEY, store_proposals as store_proposals_with
 from phaze.services.proposal_queries import ProposalReviewToken, bulk_approve_selected_with_tokens, preview_bulk_approval_page, proposal_review_digest
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
 @pytest_asyncio.fixture(autouse=True)
 async def _agent(session: AsyncSession) -> None:
     """The live agent every seeded file belongs to (``files.agent_id`` is a foreign key)."""
-    session.add(Agent(id="agent-a", name="agent-a", scan_roots=["/music"]))
+    session.add(Agent(id="agent-a", name="agent-a", scan_roots=["/music"], last_status=execute_capable_status()))
     await session.commit()
 
 

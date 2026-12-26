@@ -2,7 +2,7 @@
 {# phaze-rdxfu: the burst-lane detail, as an EXPANDED ROW beneath its trigger row.
 
    Mirrors _agent_detail_row.html's shape byte-for-byte (same D-09 dismiss/focus-return-by-stable-id
-   contract, same hx-preserve survival across the section's own 5s outerHTML self-poll, same colspan-7
+   contract, same hx-preserve survival across the section's own 5s outerHTML self-poll, same colspan-8
    full-width body host, same bounded own-tick on the fetched body) so a lane's drill-in reads
    identically to an agent's — the whole point of this bead. Replaces the deleted
    admin/partials/_compute_lane_pane.html side panel (phaze-2u8v.5): every drill-in on
@@ -53,7 +53,7 @@
     x-cloak
     @keydown.escape.window="if (open && ![...document.querySelectorAll('[role=&quot;dialog&quot;]')].some(d => d.getClientRects().length > 0)) hide()"
     class="bg-gray-50 dark:bg-phaze-panel/60">
-    <td colspan="7" class="px-4 py-4">
+    <td colspan="8" class="px-4 py-4">
         <div class="flex items-center justify-between gap-2">
             <h3 id="compute-lane-detail-heading-{{ row.id }}" tabindex="-1"
                 class="text-xs font-semibold uppercase tracking-wide text-muted ">Detail</h3>

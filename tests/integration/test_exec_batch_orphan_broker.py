@@ -26,6 +26,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services import execution_cancel
 from phaze.services.execution_cancel import reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
+from tests._execute_capability import execute_capable_status
 from tests.review.routers.test_execution_claim import _proposal
 
 
@@ -54,7 +55,7 @@ class _NoBatchHash:
 async def _world(maker: async_sessionmaker[AsyncSession], *, last_seen_ago_s: int | None, revoked: bool = False) -> tuple[uuid.UUID, list[uuid.UUID]]:
     """An agent, two proposals claimed by one batch while it was alive, the second one's move begun; then the agent's state."""
     async with maker() as session:
-        session.add(Agent(id=_AGENT, name=_AGENT, scan_roots=["/music"]))
+        session.add(Agent(id=_AGENT, name=_AGENT, scan_roots=["/music"], last_status=execute_capable_status()))
         await session.commit()
         await session.execute(update(Agent).where(Agent.id == _AGENT).values(last_seen_at=func.now()))
         proposals = [await _proposal(session, agent_id=_AGENT), await _proposal(session, agent_id=_AGENT)]

@@ -40,6 +40,7 @@ from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
     get_approved_proposals_grouped_by_agent,
 )
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ async def _seed_agent(
         token_hash=None,
         scan_roots=[],
         revoked_at=datetime.now(UTC) if revoked else None,
+        last_status=execute_capable_status(),
     )
     session.add(agent)
     await session.commit()

@@ -40,6 +40,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import execution
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -125,6 +126,7 @@ async def _seed_agent(session: AsyncSession, *, agent_id: str, name: str | None 
         token_hash=None,
         scan_roots=[],
         revoked_at=datetime.now(UTC) if revoked else None,
+        last_status=execute_capable_status(),
     )
     session.add(agent)
     await session.commit()

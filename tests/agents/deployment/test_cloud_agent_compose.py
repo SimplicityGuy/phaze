@@ -39,6 +39,8 @@ from typing import Any
 
 import yaml
 
+from tests.agents.deployment.test_agent_compose import _assert_tag_is_required
+
 
 COMPOSE_PATH = Path(__file__).resolve().parents[3] / "docker-compose.cloud-agent.yml"
 
@@ -147,7 +149,7 @@ def test_worker_image_is_arm64_ghcr_pinned() -> None:
     dedicated ``-arm64``-suffixed tag); an x86-tagged image would not run on the
     Ampere A1. The single compose file now also serves an x86 spill compute agent
     via the ``${PHAZE_CLOUD_AGENT_IMAGE:-…}`` override (D-05), so the raw image is
-    wrapped as ``${PHAZE_CLOUD_AGENT_IMAGE:-ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}-arm64}``.
+    wrapped as ``${PHAZE_CLOUD_AGENT_IMAGE:-ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?message}-arm64}``.
     yaml.safe_load does not interpolate, so the raw token is visible: assert the
     arm64 DEFAULT is preserved (prefix + PHAZE_IMAGE_TAG pin + arm64 suffix), while
     tolerating the override wrapper.
@@ -163,6 +165,8 @@ def test_worker_image_is_arm64_ghcr_pinned() -> None:
     # Relaxed from endswith("-arm64"): the raw string is now ${VAR:-…-arm64}-terminated
     # by the wrapper's closing brace. Assert the DEFAULT still renders the arm64 tag.
     assert "-arm64}" in image, f"worker image DEFAULT MUST render -arm64 (D-08; no multi-arch manifest exists); got {image!r}"
+    # phaze-xxmru: no `latest-arm64` fallback -- compose refuses to start until the tag is pinned.
+    _assert_tag_is_required("worker", image)
 
 
 def test_worker_command_invokes_system_python_not_uv() -> None:

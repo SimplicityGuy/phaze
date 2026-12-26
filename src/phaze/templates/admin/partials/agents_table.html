@@ -122,7 +122,7 @@
                    headers omit the attribute entirely rather than claiming aria-sort="none", which
                    would announce a sorting affordance that is not there. #}
                 <tr>
-                    {% for col in ["Agent", "Kind", "Status", "Queue", "Last seen", "Scan roots", "Actions"] %}
+                    {% for col in ["Agent", "Kind", "Status", "Package version", "Queue", "Last seen", "Scan roots", "Actions"] %}
                     {% if sort.is_sortable(col) %}
                     <th scope="col" class="table-th px-4 py-3" aria-sort="{{ sort.aria_sort(col) }}">
                         <button type="button"
@@ -169,6 +169,17 @@
                     </td>
                     <td class="px-4 py-3">{% include "admin/partials/_kind_badge.html" %}</td>
                     <td class="px-4 py-3">{% include "admin/partials/_status_pill.html" %}</td>
+                    {# phaze-xxmru: the phaze PACKAGE version each agent's lanes last reported (importlib.metadata), labelled
+                       so it is not read as the image tag -- released images do not yet report their tag. Two values mean a rollout is
+                       half done; an agent whose execute lane lacks the pre-move claim check gets no Execute work
+                       (services/agent_capabilities.py), and the Execute page names it. #}
+                    <td class="px-4 py-3 font-mono text-xs">
+                        {% if row.versions %}
+                            {% for version in row.versions %}<span class="block">{{ version }}</span>{% endfor %}
+                        {% else %}
+                            <span class="text-muted ">—</span>
+                        {% endif %}
+                    </td>
                     <td class="px-4 py-3">
                         {% if row.queue is not none %}
                             {{ row.queue }}

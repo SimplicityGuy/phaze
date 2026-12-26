@@ -17,6 +17,7 @@ manifest field                               dispatch-path source
 ``operations`` / ``agents`` / ``total``      :func:`get_approved_proposals_grouped_by_agent`
 ``conflicts``                                :func:`detect_collisions`
 ``skipped_revoked``                          :func:`count_revoked_skipped_proposals`
+``awaiting_upgrade``                         :func:`get_approved_dispatch_selection`
 ===========================================  ==========================================
 
 That is the whole point, and it is not incidental convenience. A manifest assembled from
@@ -56,7 +57,9 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
+from phaze.constants import AGENT_LIVENESS_ALIVE_SECONDS
 from phaze.models.agent import Agent
+from phaze.services.agent_capabilities import agent_versions, execute_lane
 from phaze.services.collision import detect_collisions
 from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import describe_violations
@@ -134,6 +137,26 @@ class PreflightAgent:
 
 
 @dataclass(frozen=True, slots=True)
+class PreflightUpgradeAgent:
+    """An agent whose approved rows the dispatch leaves Approved until it reports the claim check (phaze-xxmru).
+
+    ``versions`` is every version its lanes last reported, empty when none did.
+    """
+
+    agent_id: str
+    name: str
+    count: int
+    versions: tuple[str, ...]
+
+    @property
+    def described(self) -> str:
+        """The agent's name with what it last reported running, for the exception's sentence."""
+        if not self.versions:
+            return f"{self.name} (no version reported)"
+        return f"{self.name} (running {' and '.join(self.versions)})"
+
+
+@dataclass(frozen=True, slots=True)
 class PreflightExclusion:
     """A work row with its reason and next action, used for batch exceptions and adjacent guidance.
 
@@ -180,6 +203,8 @@ class ExecutionPreflight:
     files_more: int = 0
     skipped_files: list[PreflightFile] = field(default_factory=list)
     skipped_invalid: int = 0
+    # phaze-xxmru: agents the dispatch sends nothing to until they report the pre-move claim check.
+    awaiting_upgrade: list[PreflightUpgradeAgent] = field(default_factory=list)
 
     @property
     def excluded_total(self) -> int:
@@ -224,8 +249,9 @@ async def get_execution_preflight(
     """
     # Ordered to match start_execution: collisions gate everything, so they are read first.
     conflicts = await detect_collisions(session)
-    groups, invalid_rows = await get_approved_dispatch_selection(session)
+    groups, invalid_rows, upgrade_counts = await get_approved_dispatch_selection(session)
     skipped_revoked = await count_revoked_skipped_proposals(session)
+    awaiting_upgrade = await _resolve_upgrade_agents(session, upgrade_counts)
 
     agent_names = await _resolve_agent_names(session, list(groups))
     agent_roots = await _resolve_agent_scan_roots(session, list(groups))
@@ -279,6 +305,7 @@ async def get_execution_preflight(
         conflicts=conflicts,
         skipped_revoked=skipped_revoked,
         skipped_invalid=len(invalid_rows),
+        awaiting_upgrade=awaiting_upgrade,
         pending=pending,
         rejected=rejected,
         tagwrite_pending=tagwrite_pending,
@@ -298,12 +325,18 @@ async def get_execution_preflight(
             "Execution is blocked for the whole batch, not just the conflicting rows."
         )
         blocked_next_action = "Resolve the conflicting destinations in Changes Review, then return here."
-    elif total == 0 and invalid_rows and not skipped_revoked:
+    elif total == 0 and invalid_rows and not skipped_revoked and not awaiting_upgrade:
         blocked_reason = "Every approved operation has a destination that breaks the name or folder rules."
         blocked_next_action = "Edit those destinations in Changes Review, then return here."
-    elif total == 0 and skipped_revoked:
+    elif total == 0 and skipped_revoked and not awaiting_upgrade:
         blocked_reason = "All approved operations belong to revoked agents."
         blocked_next_action = "Re-register the owning agents in Operations before executing these approved changes."
+    elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows:
+        blocked_reason = f"Every approved operation belongs to an agent that must be upgraded first: {_names(awaiting_upgrade)}."
+        blocked_next_action = _upgrade_next_action(awaiting_upgrade)
+    elif total == 0 and awaiting_upgrade:
+        blocked_reason = "No approved operation can be sent yet. Each one is listed under the exceptions below with its reason."
+        blocked_next_action = "Work through those exceptions, then return here."
     elif total == 0:
         blocked_reason = "No approved proposals are ready to execute."
         blocked_next_action = "Approve filename and destination changes in Changes Review first."
@@ -313,8 +346,8 @@ async def get_execution_preflight(
         operations=operations,
         agents=agents,
         conflicts=conflicts,
-        exclusions=[row for row in work_rows if row.key in {"conflict", "revoked", "invalid"}],
-        related_work=[row for row in work_rows if row.key not in {"conflict", "revoked", "invalid"}],
+        exclusions=[row for row in work_rows if row.key in _BATCH_EXCEPTION_KEYS],
+        related_work=[row for row in work_rows if row.key not in _BATCH_EXCEPTION_KEYS],
         can_execute=total > 0 and not conflicts,
         blocked_reason=blocked_reason,
         blocked_next_action=blocked_next_action,
@@ -322,6 +355,32 @@ async def get_execution_preflight(
         files_more=max(len(listed) - LISTING_CAP, 0),
         skipped_files=skipped_files,
         skipped_invalid=len(invalid_rows),
+        awaiting_upgrade=awaiting_upgrade,
+    )
+
+
+_BATCH_EXCEPTION_KEYS = frozenset({"conflict", "revoked", "invalid", "upgrade"})
+"""Rows that are this batch's own exceptions; every other work row is adjacent guidance."""
+
+
+def _names(agents: Sequence[PreflightUpgradeAgent]) -> str:
+    return ", ".join(agent.name for agent in agents)
+
+
+def _upgrade_reason(agents: Sequence[PreflightUpgradeAgent]) -> str:
+    return (
+        f"{', '.join(agent.described for agent in agents)} "
+        f"{'has' if len(agents) == 1 else 'have'} not reported, within the last {AGENT_LIVENESS_ALIVE_SECONDS} seconds, "
+        f"that the {execute_lane()} worker re-checks "
+        "each proposal before moving its file. Images older than that check never report it; a stopped worker stops reporting it. "
+        "These operations stay Approved and are not sent."
+    )
+
+
+def _upgrade_next_action(agents: Sequence[PreflightUpgradeAgent]) -> str:
+    return (
+        f"Upgrade {_names(agents)}: set PHAZE_IMAGE_TAG in that host's .env to the image tag this server runs, then run just up-agent. "
+        "Once its execute lane reports in, this exception clears and those operations are sent with the next batch."
     )
 
 
@@ -336,6 +395,7 @@ def _build_work_rows(
     cue_pending: int,
     tagwrite_pending_at_least: bool = False,
     skipped_invalid: int = 0,
+    awaiting_upgrade: Sequence[PreflightUpgradeAgent] = (),
 ) -> list[PreflightExclusion]:
     """Batch exceptions and adjacent guidance, blocking first, then zero-count rows dropped.
 
@@ -365,6 +425,14 @@ def _build_work_rows(
             count=skipped_invalid,
             reason="These approved rows are left unclaimed at dispatch, so they will not move.",
             next_action="Edit the destination in Changes Review, then execute again.",
+            blocking=False,
+        ),
+        PreflightExclusion(
+            key="upgrade",
+            label="Agent must be upgraded",
+            count=sum(agent.count for agent in awaiting_upgrade),
+            reason=_upgrade_reason(awaiting_upgrade) if awaiting_upgrade else "",
+            next_action=_upgrade_next_action(awaiting_upgrade) if awaiting_upgrade else "",
             blocking=False,
         ),
         PreflightExclusion(
@@ -422,6 +490,16 @@ async def _resolve_agent_names(session: AsyncSession, agent_ids: list[str]) -> d
 
     result = await session.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
     return {row.id: row.name for row in result.all()}
+
+
+async def _resolve_upgrade_agents(session: AsyncSession, counts: dict[str, int]) -> list[PreflightUpgradeAgent]:
+    """The agents behind ``counts`` with their names and reported versions, most rows first."""
+    if not counts:
+        return []
+
+    result = await session.execute(select(Agent.id, Agent.name, Agent.last_status).where(Agent.id.in_(list(counts))))
+    agents = [PreflightUpgradeAgent(row.id, row.name, counts[row.id], tuple(agent_versions(row.last_status))) for row in result.all()]
+    return sorted(agents, key=lambda agent: (-agent.count, agent.name))
 
 
 async def _resolve_agent_scan_roots(session: AsyncSession, agent_ids: list[str]) -> dict[str, list[str]]:

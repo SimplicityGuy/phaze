@@ -234,6 +234,26 @@ def test_all_agent_services_pull_from_ghcr() -> None:
         assert image, f"agent service {svc_name} must declare an image: pulling from GHCR (no bare build:); got {svc!r}"
         assert image.startswith(f"{expected_path}:"), f"agent service {svc_name} image must be {expected_path}:<tag>; got {image!r}"
         assert "PHAZE_IMAGE_TAG" in image, f"agent service {svc_name} image must pin the tag via ${{PHAZE_IMAGE_TAG...}}; got {image!r}"
+        _assert_tag_is_required(svc_name, image)
+
+
+_REQUIRED_TAG = re.compile(r"\$\{PHAZE_IMAGE_TAG:\?([^}]+)\}")
+
+
+def _assert_tag_is_required(svc_name: str, image: str) -> None:
+    """phaze-xxmru: an agent image has NO tag default; compose must refuse to start and say what to set.
+
+    ``${PHAZE_IMAGE_TAG:-latest}`` made the code that moves archive files whatever ``latest`` was when the host
+    last pulled. ``:?`` fails ``docker compose`` at parse time with the message, which must name the variable and
+    show a pinned tag. The message may not contain ``": "`` -- in an unquoted YAML scalar that is a mapping
+    separator and the whole file stops parsing (measured with docker compose 5.8.1).
+    """
+    match = _REQUIRED_TAG.search(image)
+    assert match, f"{svc_name}: image must use the fail-fast ${{PHAZE_IMAGE_TAG:?message}} form, never a default; got {image!r}"
+    message = match.group(1)
+    assert "PHAZE_IMAGE_TAG" in message, f"{svc_name}: the failure message must name the variable; got {message!r}"
+    assert re.search(r"\b\d{4}\.\d{1,2}\.\d+\b", message), f"{svc_name}: the failure message must show a pinned release tag; got {message!r}"
+    assert "PHAZE_IMAGE_TAG:-" not in image, f"{svc_name}: no tag default may remain; got {image!r}"
 
 
 def _extract_api_metadata_action_step(workflow_data: dict[str, Any]) -> dict[str, Any] | None:
@@ -802,3 +822,24 @@ def test_deployment_doc_body_size_figures_match_the_schema() -> None:
     doc = _deployment_doc()
     assert f"{EMBEDDING_VECTOR_CHARS:,} base64 characters" in doc
     assert f"caps `embeddings` at {MAX_EMBEDDING_WINDOWS:,} windows" in doc
+
+
+_ENV_TEMPLATE = Path(__file__).resolve().parents[3] / ".env.example.agent"
+
+
+def test_the_agent_env_template_never_ships_latest_as_the_image_tag() -> None:
+    """phaze-xxmru: a copied template must not satisfy the ``:?`` guard with the moving ``latest`` tag.
+
+    The compose files refuse an unset OR empty ``PHAZE_IMAGE_TAG`` (``:?``, not ``?``), so the template may
+    leave it empty -- the operator then has to choose a release -- or pin one. It may never assign ``latest``
+    (or ``latest-arm64``), which would put back exactly the default the guard removed.
+    """
+    assignments = [
+        line.split("=", 1)[1].strip().strip("\"'")
+        for line in _ENV_TEMPLATE.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("PHAZE_IMAGE_TAG=")
+    ]
+    assert len(assignments) == 1, f"expected exactly one PHAZE_IMAGE_TAG assignment in {_ENV_TEMPLATE.name}; got {assignments!r}"
+    value = assignments[0]
+    assert not value.startswith("latest"), f"{_ENV_TEMPLATE.name} must not ship PHAZE_IMAGE_TAG={value!r}"
+    assert value == "" or re.fullmatch(r"\d{4}\.\d{1,2}\.\d+", value), f"PHAZE_IMAGE_TAG must be empty or a release tag; got {value!r}"

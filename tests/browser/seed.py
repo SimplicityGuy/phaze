@@ -102,6 +102,7 @@ from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
 from phaze.services.analysis_windows import iter_subwindows
 from phaze.services.beat_grid import stored_beat_grid
 from phaze.services.set_projection import MOOD_ORDER, build_profile
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -302,6 +303,8 @@ class Seeder:
             scan_roots=list(scan_roots) if scan_roots is not None else [f"{ARCHIVE_MOUNT}/incoming"],
             last_seen_at=datetime.now(UTC),
             revoked_at=datetime.now(UTC) if revoked else None,
+            # phaze-xxmru: a seeded agent reports the pre-move claim check, so Execute sends it work.
+            last_status=execute_capable_status(),
         )
         self.session.add(record)
         await self.session.commit()

@@ -34,9 +34,12 @@
 #     CA mount is ro (operator cert).
 #   - network_mode: host is present on the worker (D-05 host tailscaled).
 #
-# Image tag pinning (D-08/D-16): default `latest-arm64` is convenient for first
-# bring-up. Production should pin a specific version via `PHAZE_IMAGE_TAG=2026.7.0`
-# in .env; the docker-publish.yml build-arm64 job tags both `:latest-arm64` and
+# Image tag pinning (D-08/D-16, phaze-xxmru): there is NO default. Unless
+# PHAZE_CLOUD_AGENT_IMAGE names a full image, `docker compose` refuses to start
+# until `.env` sets `PHAZE_IMAGE_TAG` to a published release, e.g.
+# `PHAZE_IMAGE_TAG=2026.12.3` (pulls `2026.12.3-arm64`), so the agent runs a
+# pinned release rather than whatever `latest-arm64` pointed at.
+# The docker-publish.yml build-arm64 job tags both `:latest-arm64` and
 # `:<version>-arm64` (verified by test_docker_publish_arm64_job_tags_latest_and_version).
 #
 # Secrets (D-06): no plaintext secrets are inlined here. The worker reads the
@@ -58,7 +61,7 @@
 
 services:
   worker:
-    image: ${PHAZE_CLOUD_AGENT_IMAGE:-ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}-arm64}
+    image: ${PHAZE_CLOUD_AGENT_IMAGE:-ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}-arm64}
     # Invoke the system interpreter directly — NEVER `uv run` on arm64. This arm64 image is
     # built on Python 3.13 with --system installs (no .venv); `uv run` re-validates
     # requires-python >=3.14 and would fail to boot. The DEFAULT below mirrors the
