@@ -141,6 +141,7 @@ PARAM_CLASSIFICATIONS: dict[tuple[str, str], str] = {
     # column. A length bound would police a value FastAPI hands to ``datetime.fromisoformat``, not
     # a value Postgres stores.
     ("/proposals/{proposal_id}/approve", "expected_updated_at"): _NOT_STORED,
+    ("/proposals/{proposal_id}/approve", "content_digest"): _NOT_STORED,
     # Skip and Undo use the same parsed, predicate-only optimistic-concurrency token.
     ("/proposals/{proposal_id}/reject", "expected_updated_at"): _NOT_STORED,
     ("/proposals/{proposal_id}/undo", "expected_updated_at"): _NOT_STORED,
