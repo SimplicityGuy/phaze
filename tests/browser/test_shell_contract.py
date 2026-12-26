@@ -224,18 +224,41 @@ async def test_rail_queue_counts_follow_known_state_without_overflow(page_at: An
         await page.evaluate("htmx.remove(document.getElementById('pipeline-stats'))")
         await page.evaluate("""() => Object.assign(Alpine.store('pipeline'), {
             seedKnown: 1, reviewCountsKnown: 1, reviewPending: 12345, reviewDedupe: 12345,
-            reviewJunk: 12345, reviewCue: 12345, executedDone: 1234, executedTotal: 12000, agentOnline: 99,
+            reviewJunk: 12345, executeReady: 12345, agentOnline: 99,
+            metadataStatusKnown: 1, metadataStatusDone: 123456, metadataStatusTotal: 234567, analyzeDone: 123456, analyzeTotal: 234567,
+            proposalsDone: 123456, proposalsTotal: 234567,
             visibleAgentCount: 1234, visibleAgentCountKnown: 1, clusterCount: 5678, clusterCountKnown: 1
         })""")
-        for route in ("rename", "dedupe", "junk", "cue", "apply"):
+        assert await rail.locator('a[data-rail-stage="cue"] span[x-text]').count() == 0
+        for route in ("metadata", "analyze", "propose"):
+            progress = rail.locator(f'a[data-rail-stage="{route}"] [data-rail-progress]')
+            await page.wait_for_function(
+                "selector => document.querySelector(selector).textContent === '123,456 of 234,567 done'",
+                arg=f'a[data-rail-stage="{route}"] [data-rail-progress]',
+            )
+            assert await progress.get_attribute("aria-label") == "123,456 of 234,567 done" == await progress.inner_text()
+            assert await progress.evaluate("node => node.getBoundingClientRect().right <= node.closest('a').getBoundingClientRect().right")
+        for route in ("rename", "dedupe", "junk", "apply"):
             count = rail.locator(f'a[data-rail-stage="{route}"] span[x-text]')
-            expected = "1,234 / 12,000" if route == "apply" else "12,345"
+            expected = "12,345 ready" if route == "apply" else "12,345"
             await page.wait_for_function(
                 "([selector, text]) => document.querySelector(selector).textContent === text",
                 arg=[f'a[data-rail-stage="{route}"] span[x-text]', expected],
             )
             assert await count.get_attribute("title") == await count.get_attribute("aria-label")
+            assert expected in await count.get_attribute("aria-label")
             assert await count.evaluate("node => node.getBoundingClientRect().right <= node.closest('a').getBoundingClientRect().right")
+        # 0, 1 and unknown: the words and the accessible name follow the store together, and unknown is a dash, never 0.
+        apply_count = rail.locator('a[data-rail-stage="apply"] span[x-text]')
+        for ready, words in ((0, "0 ready"), (1, "1 ready")):
+            await page.evaluate("n => Alpine.store('pipeline').executeReady = n", ready)
+            await page.wait_for_function("t => document.querySelector('a[data-rail-stage=apply] span[x-text]').textContent === t", arg=words)
+            assert await apply_count.get_attribute("aria-label") == words
+        await page.evaluate("Alpine.store('pipeline').reviewCountsKnown = 0")
+        await page.wait_for_function("document.querySelector('a[data-rail-stage=apply] span[x-text]').textContent === '—'")
+        assert await apply_count.get_attribute("aria-label") == "Ready count unavailable"
+        await page.evaluate("Alpine.store('pipeline').reviewCountsKnown = 1")
+        await page.evaluate("Alpine.store('pipeline').executeReady = 12345")
         inventory = rail.locator("[data-worker-inventory]")
         agents_link = rail.locator('a[data-rail-stage="agents"]')
         await page.wait_for_function("document.querySelector('[data-worker-inventory]').textContent === '1,234 agents · 5,678 clusters'")

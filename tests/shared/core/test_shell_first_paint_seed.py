@@ -96,7 +96,7 @@ async def test_initial_html_carries_the_real_counts_not_zero(client: AsyncClient
     )
     assert (
         _text_of(body, r"""x-text="\$store\.pipeline\.seedKnown \? `\$\{formatCount\(\$store\.pipeline\.analyzeDone\)\}[^>]*>([^<]*)</span>""")
-        == f"0 / {_FILES}"
+        == f"0 of {_FILES} done"
     )
 
 
@@ -118,7 +118,7 @@ async def test_unmeasurable_seed_renders_em_dash_placeholders(client: AsyncClien
     assert _text_of(body, r'x-text="\$store\.pipeline\.seedKnown \? formatCount\(\$store\.pipeline\.discovered\) : [^>]*>([^<]*)</span>') == "—"
     assert (
         _text_of(body, r"""x-text="\$store\.pipeline\.seedKnown \? `\$\{formatCount\(\$store\.pipeline\.analyzeDone\)\}[^>]*>([^<]*)</span>""")
-        == "— / —"
+        == "— of —"
     )
 
 

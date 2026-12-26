@@ -41,7 +41,7 @@ _NEW_STORE_KEYS = (
     "reviewPending",
     "reviewDedupe",
     "reviewJunk",
-    "reviewCue",
+    "executeReady",
     "reviewCountsKnown",
     "attentionCount",
     "attentionKnown",

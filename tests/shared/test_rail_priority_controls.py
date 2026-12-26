@@ -15,7 +15,7 @@ from phaze.web.template_globals import register_page_name_globals
 _TEMPLATES = Path(__file__).resolve().parents[2] / "src" / "phaze" / "templates"
 _RAIL = _TEMPLATES / "shell" / "partials" / "rail.html"
 _ENRICH_STAGES = ("metadata", "analyze")
-_REVIEW_COUNTS = {"rename": "reviewPending", "dedupe": "reviewDedupe", "junk": "reviewJunk", "cue": "reviewCue"}
+_REVIEW_COUNTS = {"rename": "reviewPending", "dedupe": "reviewDedupe", "junk": "reviewJunk"}
 
 
 def _render_rail(seed: dict[str, int] | None) -> BeautifulSoup:
@@ -25,14 +25,18 @@ def _render_rail(seed: dict[str, int] | None) -> BeautifulSoup:
 
 
 def _seed(**values: int) -> dict[str, int]:
-    return dict.fromkeys(
-        ("discovered", "metadataStatusKnown", "analyzeDone", "analyzeTotal", "tracklistDone", "proposalsDone", "proposalsTotal"), 0
-    ) | {
+    return dict.fromkeys(("discovered", "analyzeDone", "analyzeTotal", "tracklistDone", "proposalsDone", "proposalsTotal"), 0) | {
         "seedKnown": 1,
         "reviewCountsKnown": 1,
+        "metadataStatusKnown": 1,
         **dict.fromkeys(_REVIEW_COUNTS.values(), 12345),
-        "executedDone": 1234,
-        "executedTotal": 12000,
+        "executeReady": 12345,
+        "metadataStatusDone": 123456,
+        "metadataStatusTotal": 234567,
+        "analyzeDone": 123456,
+        "analyzeTotal": 234567,
+        "proposalsDone": 123456,
+        "proposalsTotal": 234567,
         "agentOnline": 99,
         "visibleAgentCount": 1234,
         "visibleAgentCountKnown": 1,
@@ -50,7 +54,7 @@ def test_review_and_operations_counts_have_identical_formatted_accessible_labels
     assert "seedKnown" in count["x-text"]
     assert count[":title"] == count[":aria-label"]
     assert "formatCount(" in count[":title"]
-    assert count.get_text(strip=True) == ("1,234 / 12,000" if route == "apply" else "12,345")
+    assert count.get_text(strip=True) == ("12,345 ready" if route == "apply" else "12,345")
 
 
 @pytest.mark.parametrize("seed", [None, _seed(seedKnown=0), _seed(reviewCountsKnown=0)])
@@ -79,13 +83,48 @@ def test_amber_is_only_a_known_nonempty_review_queue(amount: int) -> None:
         assert count.get_text(strip=True) == ("12,345" if amount else "0")
 
 
-@pytest.mark.parametrize("seed", [None, _seed(seedKnown=0)])
-def test_execution_unknown_has_no_fabricated_zero(seed: dict[str, int] | None) -> None:
-    soup = _render_rail(seed)
-    for route, expected in (("apply", "— / —"),):
-        count = soup.select_one(f'a[data-rail-stage="{route}"] span[x-text]')
-        assert count is not None
-        assert count.get_text(strip=True) == expected
+@pytest.mark.parametrize("seed", [None, _seed(seedKnown=0), _seed(reviewCountsKnown=0)])
+def test_execute_ready_unknown_is_a_dash_never_zero(seed: dict[str, int] | None) -> None:
+    count = _render_rail(seed).select_one('a[data-rail-stage="apply"] span[x-text]')
+    assert count is not None
+    assert count.get_text(strip=True) == "—"
+    assert "text-warn" not in count["class"]
+    assert "reviewCountsKnown" in count["x-text"]
+
+
+@pytest.mark.parametrize(("ready", "words"), [(0, "0 ready"), (1, "1 ready"), (2, "2 ready"), (123456, "123,456 ready")])
+def test_execute_says_how_many_are_ready_in_words(ready: int, words: str) -> None:
+    count = _render_rail(_seed(executeReady=ready)).select_one('a[data-rail-stage="apply"] span[x-text]')
+    assert count is not None
+    assert count.get_text(strip=True) == words
+    assert count[":aria-label"].startswith(
+        "$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? `${formatCount($store.pipeline.executeReady)} ready`"
+    )
+    assert ("text-warn" in count["class"]) is (ready > 0)
+
+
+@pytest.mark.parametrize("route", ["metadata", "analyze", "propose"])
+@pytest.mark.parametrize(
+    ("seed", "visible"),
+    [(_seed(), "123,456 of 234,567 done"), (None, "— of —"), (_seed(metadataStatusKnown=0), None)],
+)
+def test_progress_badges_use_words_and_the_accessible_name_is_the_visible_text(route: str, seed: dict[str, int] | None, visible: str | None) -> None:
+    link = _render_rail(seed).select_one(f'a[data-rail-stage="{route}"]')
+    assert link is not None
+    count = link.select_one("[data-rail-progress]")
+    assert count is not None
+    known_text = count["x-text"].split(" ? ", 1)[1].split(" : ")[0]
+    known_name = count[":aria-label"].split(" ? ", 1)[1].split(" : ")[0]
+    assert known_text == known_name, "when known, the accessible name is exactly the visible text"
+    if visible is not None:
+        assert count.get_text(strip=True) == visible
+    assert link.select_one("[data-rail-label]").find_next_sibling() == count  # on its own line, so six digits fit the 280px rail
+
+
+def test_cue_sheets_has_no_badge_because_nothing_in_it_waits_for_the_operator() -> None:
+    link = _render_rail(_seed()).select_one('a[data-rail-stage="cue"]')
+    assert link is not None
+    assert link.select_one("span[x-text]") is None
 
 
 @pytest.mark.parametrize(

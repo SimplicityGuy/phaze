@@ -24,7 +24,7 @@ from phaze.main import create_app
 from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus
 from phaze.services.agent_capabilities import agent_versions, capability_is_current, execute_lane, has_execute_claim, lane_status
-from phaze.services.execution_dispatch import get_approved_dispatch_selection
+from phaze.services.execution_dispatch import ReadyCandidates, count_ready, get_approved_dispatch_selection, read_ready_candidates
 from phaze.services.execution_preflight import get_execution_preflight
 from tests._execute_capability import execute_capable_status
 from tests._same_origin import SAME_ORIGIN_HEADERS
@@ -221,6 +221,43 @@ async def test_a_revoked_agent_is_never_sent_work_even_with_the_capability(
     assert enqueue.await_count == 0
     assert (await _row(session, proposal.id)).status == ProposalStatus.APPROVED
     assert (await get_approved_dispatch_selection(session)).awaiting_upgrade == {}
+
+
+async def test_the_rail_ready_count_is_exactly_what_the_execute_page_will_run(session: AsyncSession) -> None:
+    """phaze-ejxke: the rail's "N ready" and the Execute page's ``preflight.total`` are one number, however the rows fall out.
+
+    Runnable: two rows on a capable agent. Not runnable, so not counted by either: a row whose destination breaks a rule, a
+    revoked agent's row, an agent that has not reported the claim check, and rows that are not approved.
+    """
+    await _agent_with(session, "nas-ok", execute_capable_status())
+    await _agent_with(session, "nas-old", {"agent_version": "2026.11.0"})
+    session.add(Agent(id="gone", name="gone", scan_roots=["/music"], revoked_at=datetime.now(UTC), last_status=execute_capable_status()))
+    await session.commit()
+    assert await count_ready(await read_ready_candidates(session)) == 0
+    await _proposal(session, agent_id="nas-ok")
+    await _proposal(session, agent_id="nas-ok", proposed_path=None)
+    await _proposal(session, agent_id="nas-ok", proposed_filename="../escape.mp3")
+    await _proposal(session, agent_id="nas-old")
+    await _proposal(session, agent_id="gone")
+    await _proposal(session, agent_id="nas-ok", status=ProposalStatus.PENDING)
+    await _proposal(session, agent_id="nas-ok", status=ProposalStatus.EXECUTING)
+
+    preflight = await get_execution_preflight(session, pending=0, rejected=0)
+
+    assert preflight.total == 2
+    assert await count_ready(await read_ready_candidates(session)) == preflight.total
+
+
+async def test_counting_a_long_queue_hands_the_event_loop_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """phaze-ejxke: the destination rules are pure Python, so a long queue yields every few hundred rows instead of stalling the loop."""
+    from unittest.mock import AsyncMock as _AsyncMock
+
+    sleep = _AsyncMock()
+    monkeypatch.setattr("phaze.services.execution_dispatch.asyncio.sleep", sleep)
+    rows = [("nas-ok", f"Renamed {n}.mp3", "performances/Example", f"/music/in/{n}.mp3") for n in range(1200)]
+
+    assert await count_ready(ReadyCandidates(rows, frozenset({"nas-ok"}))) == 1200
+    assert sleep.await_count == 2
 
 
 # --- the stored beat: what the heartbeat route keeps, and how it is read ------------------------------------------
