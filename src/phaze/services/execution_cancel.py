@@ -499,7 +499,10 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
     Returns ``{"batches": released batches, "released": rows released, "started": of which had begun moving}``.
     A batch whose state cannot be read (Redis or ``saq_jobs`` unreadable) is left alone.
     """
-    cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
+    # phaze-rijfy: ``updated_at`` is written by the DATABASE clock (``now()`` in the claim), so the cutoff is read from that same clock. The host
+    # clock can differ by tens of milliseconds, which with a zero grace made a just-claimed row look too new. ``clock_timestamp()``, not ``now()``:
+    # ``now()`` is the transaction start, which a row written in this same transaction would equal and fail the strict ``<``.
+    cutoff = func.clock_timestamp() - timedelta(seconds=grace_seconds)
     candidates = (
         (
             await session.execute(
