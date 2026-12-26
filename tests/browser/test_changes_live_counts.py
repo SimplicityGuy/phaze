@@ -154,19 +154,50 @@ async def test_triage_keeps_focus_and_row_positions_through_the_count_and_previe
     )
 
 
+async def _step_until(page: Any, predicate: str, *, step_ms: int = 10, limit_ms: int = 200) -> None:
+    """Advance the paused page clock in small steps until ``predicate`` holds, never more than ``limit_ms`` in all."""
+    for _ in range(limit_ms // step_ms):
+        if await page.evaluate(predicate):
+            return
+        await page.clock.run_for(step_ms)
+    raise AssertionError(f"not reached within {limit_ms} ms of page time: {predicate}")
+
+
 async def test_fast_triage_makes_one_counts_read(page: Any, seed: Seeder) -> None:
+    """Three approvals inside one debounce window make one counts read.
+
+    The window is the PAGE's 300 ms, so the test holds the page clock (phaze-p0iy7). On a busy machine one approve can
+    take more than 300 ms of wall time to answer, and then the debounce correctly fires between presses; that measured
+    the machine, not the page. With the clock paused, page time moves only when the test steps it, so the three events
+    land inside one window by construction, however long the server takes, and the test checks that they did.
+    """
     for index in range(4):
         await seed.proposal(filename=f"<set-2{index}>.mp3")
+    await page.clock.install()
     await open_shell(page, "/s/rename?status=all")
     reads: list[Any] = []
     page.on("request", lambda request: reads.append(request) if "/proposals/review-counts" in request.url else None)
-    first = (await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)"))[0]
-    await page.locator(f"#{first}").focus()
-    for _ in range(3):
-        async with swap_settles(page):
+    rows = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
+    await page.locator(f"#{rows[0]}").focus()
+    await page.clock.pause_at(await page.evaluate("Date.now()") + 1000)
+    await page.evaluate(
+        "() => { window.__events = []; document.body.addEventListener('changes-review-changed', () => window.__events.push(Date.now())); }"
+    )
+    for index, row in enumerate(rows[:3]):
+        async with page.expect_response(
+            lambda response, row=row: response.request.method == "PATCH" and row.removeprefix("rename-row-") in response.url
+        ):
             await page.keyboard.press("a")
-    await page.wait_for_function("() => document.querySelector('#changes-tab-count-approved').textContent.trim() === '3'")
-    await page.wait_for_timeout(600)
+        await _step_until(page, f"() => window.__events.length === {index + 1}")
+        # The decision has landed and focus has moved on before the next press, as at operator speed.
+        await _step_until(page, f"() => document.activeElement && document.activeElement.id === {rows[index + 1]!r}")
+    events = await page.evaluate("window.__events")
+    assert len(events) == 3 and events[-1] - events[0] < 300, f"the three events are not inside one 300 ms window of page time: {events}"
+    assert reads == [], "no counts read may start while the debounce window is still open"
+    async with page.expect_response(lambda response: "/proposals/review-counts" in response.url):
+        await page.clock.run_for(300)
+    await _step_until(page, "() => document.querySelector('#changes-tab-count-approved').textContent.trim() === '3'")
+    await page.clock.run_for(1000)
     assert len(reads) == 1, f"{len(reads)} counts reads for three quick approvals"
     assert parse_qs(reads[0].url.split("?", 1)[1])["status"] == ["all"]
 

@@ -37,7 +37,7 @@ from phaze.routers.admin_runtime_config import build_runtime_config_pane_context
 from phaze.routers.execution import build_audit_log_context, load_active_batch_context
 from phaze.routers.pipeline import FILES_SORT, build_dashboard_context
 from phaze.routers.pipeline_scans import RECENT_SCANS_SORT, build_recent_scans
-from phaze.routers.proposal_sort import PROPOSE_SORT
+from phaze.routers.proposal_sort import CHANGES_SORT, PROPOSE_SORT
 from phaze.routers.shell.stage_maps import _EMPTY_STATE_PARTIAL, CHANGES_LIST_CONTAINER_ID, PROPOSE_LIST_CONTAINER_ID, _stage_partial
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.routers.view_state import PAGE_SIZE_CHOICES, ListViewState
@@ -59,7 +59,7 @@ from phaze.services.pipeline import (
     get_stage_progress,
 )
 from phaze.services.pipeline.review_counts import note_review_pending
-from phaze.services.proposal_queries import get_proposal_stats
+from phaze.services.proposal_queries import CHANGES_SEARCH_MAX_LENGTH, changes_search_matches, get_proposal_stats, normalize_changes_search
 from phaze.services.review import (
     ChangesReviewStats,
     count_cue_review_candidates,
@@ -219,6 +219,8 @@ def _parse_selected_ids(raw_value: str, limit: int = 100) -> list[str]:
 
 
 _CHANGES_STATUSES = CHANGES_TAB_KEYS
+CHANGES_SORT_CHOICES: tuple[tuple[str, str], ...] = (("confidence", "Confidence"), ("name", "Old name"), ("folder", "Folder"))
+"""The Sort control's choices, ``(CHANGES_SORT key, label)`` (phaze-p0iy7); every key is one of the contract's columns."""
 _TAG_ROW_STATUSES = frozenset({"all", "needs_review", "blocked"})
 """The Changes Review tabs that list tag rows; Approved and Rejected hold filename and destination decisions only."""
 
@@ -235,54 +237,99 @@ class ChangesReviewCounts(NamedTuple):
     review_pending: int | None
     """Pending proposals alone: the rail's Changes Review count (``reviewPending``)."""
     tag_decisions: int | None
-    """Tag rows the active tab lists."""
+    """Tag rows the active tab lists, unsearched: the header's number."""
     tag_partial: bool
+    corpus: ChangesReviewStats | None = None
+    """phaze-p0iy7: the unsearched counts (proposals plus tag rows) the header names while ``stats`` counts matches."""
+    searched: bool = False
+    """phaze-p0iy7: a search is active, so ``stats`` (the tab chips) counts the matching rows only."""
+
+    @property
+    def header(self) -> ChangesReviewStats | None:
+        """The counts the header line names: corpus-wide, like the rail, whatever the search."""
+        return self.corpus if self.searched else self.stats
 
 
-def _tag_rows_for(tag_page: TagwriteReviewPage | None, status: str) -> list[dict[str, Any]]:
+def _tag_rows_for(tag_page: TagwriteReviewPage | None, status: str, search: str = "") -> list[dict[str, Any]]:
+    """The tag rows a tab lists. phaze-p0iy7: with a search, only those whose file name matches it, by the same rule."""
     if tag_page is None or status not in _TAG_ROW_STATUSES:
         return []
-    return [row for row in tag_page.rows if status == "all" or row["status"] == status]
+    return [row for row in tag_page.rows if (status == "all" or row["status"] == status) and changes_search_matches(search, row.get("filename"))]
 
 
-def combine_changes_counts(proposal_stats: ChangesReviewStats | None, tag_page: TagwriteReviewPage | None, status: str) -> ChangesReviewCounts:
-    """Combine the proposal counts and the tag rows into what the tabs and header show."""
-    if proposal_stats is None or tag_page is None:
-        return ChangesReviewCounts(
-            stats=None,
-            review_pending=None if proposal_stats is None else proposal_stats.needs_review,
-            tag_decisions=None,
-            tag_partial=False,
-        )
-    tag_needs_review = sum(row["status"] == "needs_review" for row in tag_page.rows)
-    tag_blocked = sum(row["status"] == "blocked" for row in tag_page.rows)
-    stats = ChangesReviewStats(
-        all=proposal_stats.all + len(tag_page.rows),
-        needs_review=proposal_stats.needs_review + tag_needs_review,
+def _with_tag_rows(proposal_stats: ChangesReviewStats, tag_rows: list[dict[str, Any]]) -> ChangesReviewStats:
+    return ChangesReviewStats(
+        all=proposal_stats.all + len(tag_rows),
+        needs_review=proposal_stats.needs_review + sum(row["status"] == "needs_review" for row in tag_rows),
         approved=proposal_stats.approved,
         executed=proposal_stats.executed,
-        blocked=proposal_stats.blocked + tag_blocked,
+        blocked=proposal_stats.blocked + sum(row["status"] == "blocked" for row in tag_rows),
         rejected=proposal_stats.rejected,
     )
+
+
+def combine_changes_counts(
+    proposal_stats: ChangesReviewStats | None,
+    tag_page: TagwriteReviewPage | None,
+    status: str,
+    *,
+    search: str = "",
+    corpus_stats: ChangesReviewStats | None = None,
+) -> ChangesReviewCounts:
+    """Combine the proposal counts and the tag rows into what the tabs and header show.
+
+    phaze-p0iy7: with a ``search``, ``proposal_stats`` holds the MATCHING proposal counts and ``corpus_stats`` the
+    unsearched ones. The tab chips then count matching proposals plus matching tag rows; the header and the rail stay
+    corpus-wide, whatever the search, so they agree with each other and with the Execute page.
+    """
+    searched = bool(search)
+    corpus_proposals = corpus_stats if searched else proposal_stats
+    review_pending = None if corpus_proposals is None else corpus_proposals.needs_review
+    if proposal_stats is None or tag_page is None:
+        return ChangesReviewCounts(stats=None, review_pending=review_pending, tag_decisions=None, tag_partial=False, searched=searched)
+    corpus = None if corpus_proposals is None else _with_tag_rows(corpus_proposals, list(tag_page.rows))
     return ChangesReviewCounts(
-        stats=stats,
-        review_pending=proposal_stats.needs_review,
+        stats=_with_tag_rows(proposal_stats, [row for row in tag_page.rows if changes_search_matches(search, row.get("filename"))]),
+        review_pending=review_pending,
         tag_decisions=len(_tag_rows_for(tag_page, status)),
         tag_partial=tag_page.partial,
+        corpus=corpus,
+        searched=searched,
     )
 
 
 def changes_subcount_text(counts: ChangesReviewCounts) -> str:
-    """The Changes Review header line. A dash and "could not be read" when the counts are unknown, never 0."""
-    if counts.stats is None or counts.tag_decisions is None:
+    """The Changes Review header line. A dash and "could not be read" when the counts are unknown, never 0.
+
+    Corpus-wide with a search too (phaze-p0iy7): the header is the queue's size, like the rail, not the search's.
+    """
+    header = counts.header
+    if header is None or counts.tag_decisions is None:
         return f"{NO_DATA} awaiting approval · filename + destination · {NO_DATA} tag decisions · the counts could not be read from the database"
     tags = f"{format_count(counts.tag_decisions)}{'+' if counts.tag_partial else ''}"
-    return f"{format_count(counts.stats.needs_review)} awaiting approval · filename + destination · {tags} tag decisions"
+    return f"{format_count(header.needs_review)} awaiting approval · filename + destination · {tags} tag decisions"
 
 
-def _changes_view(request: Request) -> ListViewState:
+def changes_view(request: Request) -> ListViewState:
+    """The Changes Review view as the URL states it, every value checked: the one parse every Changes route uses.
+
+    An unknown tab is Needs Review; the search is trimmed and cut at 200 characters (phaze-p0iy7); sort and order are
+    resolved against ``CHANGES_SORT``, so an unknown value is the default, never an error. Page and page size are
+    already bounded by :class:`ListViewState` (the page is clamped to the last one by the reader).
+    """
     view = ListViewState.from_request(request, status="needs_review", sort="confidence")
-    return view if view.status in _CHANGES_STATUSES else view.with_(status="needs_review")
+    if view.status not in _CHANGES_STATUSES:
+        view = view.with_(status="needs_review")
+    sort = CHANGES_SORT.resolve(sort=view.sort, order=view.order)
+    return view.with_(q=normalize_changes_search(view.q), sort=sort.key, order=sort.order)
+
+
+async def _changes_stats_pair(session: AsyncSession, search: str) -> tuple[ChangesReviewStats | None, ChangesReviewStats | None]:
+    """The tab counts of ``search`` and the corpus counts. One read when there is no search: they are the same numbers."""
+    if not search:
+        stats = await get_changes_review_stats(session)
+        return stats, stats
+    return await get_changes_review_stats(session, search=search), await get_changes_review_stats(session)
 
 
 async def build_changes_counts_context(request: Request, session: AsyncSession) -> dict[str, Any]:
@@ -302,10 +349,10 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
     The rail's cached ``reviewPending`` takes the pending count read here, so the next 5 s poll
     agrees with what the page now shows.
     """
-    view = _changes_view(request)
-    proposal_stats = await get_changes_review_stats(session)
+    view = changes_view(request)
+    proposal_stats, corpus_stats = await _changes_stats_pair(session, view.q)
     tag_page = await get_tagwrite_review_page(session)
-    counts = combine_changes_counts(proposal_stats, tag_page, view.status)
+    counts = combine_changes_counts(proposal_stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
     if counts.review_pending is not None:
         note_review_pending(counts.review_pending)
     return {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
@@ -313,7 +360,7 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
 
 async def build_changes_review_context(request: Request, session: AsyncSession, *, threshold: int | None = None) -> dict[str, Any]:
     """Build the canonical review list from URL-borne filter, page, and selection state."""
-    view = _changes_view(request)
+    view = changes_view(request)
     selected = _parse_selected_ids(request.query_params.get("selected", ""), limit=500)
     try:
         threshold = int(request.query_params.get("threshold", "90")) if threshold is None else threshold
@@ -322,26 +369,47 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
     if not 90 <= threshold <= 99:
         raise HTTPException(status_code=422, detail="Threshold must be from 90 to 99")
 
+    sort = CHANGES_SORT.resolve(sort=view.sort, order=view.order)
     proposals = await get_changes_review_page(
         session,
         status=view.status,
         page=view.page,
         page_size=view.page_size,
         threshold=threshold,
+        search=view.q,
+        sort=sort,
     )
+    # phaze-p0iy7: the reader clamps an out-of-range page; every link is built from the page it actually showed.
+    view = view.with_(page=proposals.pagination.page)
+    corpus_stats = (await get_changes_review_stats(session)) if view.q else proposals.stats
     tag_page = await get_tagwrite_review_page(session)
-    tag_rows = _tag_rows_for(tag_page, view.status)
-    counts = combine_changes_counts(proposals.stats, tag_page, view.status)
+    tag_rows = _tag_rows_for(tag_page, view.status, view.q)
+    counts = combine_changes_counts(proposals.stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
+    extra = {"threshold": str(threshold)} if threshold != 90 else {}
+    if selected:
+        extra["selected"] = ",".join(selected)
 
-    def url_for(*, status: str | None = None, page: int | None = None, selected_ids: list[str] | None = None) -> str:
-        params = view.params(status=status or view.status, page=page or view.page)
+    def url_for(*, status: str | None = None, page: int | None = None, selected_ids: list[str] | None = None, q: str | None = None) -> str:
+        params = view.params(status=status or view.status, page=page or view.page, q=view.q if q is None else q)
         params["selected"] = ",".join(selected if selected_ids is None else selected_ids)
         if threshold != 90:
             params["threshold"] = str(threshold)
         return f"/s/rename?{urlencode(params)}"
 
+    stats = counts.stats
+    other_matches = (
+        [(key, label, getattr(stats, key)) for key, label in CHANGES_TABS if key not in {"all", view.status} and getattr(stats, key)]
+        if view.q and stats is not None and not proposals.rows and not tag_rows
+        else []
+    )
     return {
         "changes_view": view,
+        "changes_sort": sort,
+        "changes_sort_choices": CHANGES_SORT_CHOICES,
+        "changes_search": view.q,
+        "changes_search_max": CHANGES_SEARCH_MAX_LENGTH,
+        "changes_clear_search_url": url_for(q="", page=1),
+        "changes_other_matches": other_matches,
         "changes_threshold": threshold,
         "changes_bulk_query": urlencode(view.params() | {"selected": ",".join(selected), "threshold": str(threshold)}),
         "changes_proposals": proposals.rows,
@@ -358,8 +426,9 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         "changes_tag_partial": counts.tag_partial,
         "tagwrite_history_links": await get_recent_completed_tagwrite_links(session),
         "changes_urls": {one: url_for(status=one, page=1) for one in _CHANGES_STATUSES},
-        "changes_prev_url": url_for(page=proposals.pagination.page - 1) if proposals.pagination.has_prev else None,
-        "changes_next_url": url_for(page=proposals.pagination.page + 1) if proposals.pagination.has_next else None,
+        # phaze-p0iy7: the shared pager (_list_pager.html), in its Changes Review shape.
+        "page_size_choices": PAGE_SIZE_CHOICES,
+        "changes_pager_extra": urlencode(extra),
         "changes_list_id": CHANGES_LIST_CONTAINER_ID,
     }
 

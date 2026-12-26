@@ -140,14 +140,27 @@ async def get_changes_review_page(
     page: int,
     page_size: int,
     threshold: int = 90,
+    search: str = "",
+    sort: SortState | None = None,
 ) -> ChangesReviewPage:
-    """Return atomic filename/destination decisions under the canonical review vocabulary."""
-    return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold)
+    """Return atomic filename/destination decisions under the canonical review vocabulary.
+
+    ``search`` and ``sort`` (phaze-p0iy7) are passed on only when set, so a reader written before them still fits.
+    """
+    extra: dict[str, Any] = {}
+    if search:
+        extra["search"] = search
+    if sort is not None:
+        extra["sort"] = sort
+    return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold, **extra)
 
 
-async def get_changes_review_stats(session: AsyncSession) -> ChangesReviewStats | None:
-    """Return the Changes Review status counts, or ``None`` when the read failed (unknown, not zero)."""
-    return await _changes_reader().get_changes_review_stats(session)
+async def get_changes_review_stats(session: AsyncSession, *, search: str = "") -> ChangesReviewStats | None:
+    """Return the Changes Review status counts, or ``None`` when the read failed (unknown, not zero).
+
+    With ``search`` (phaze-p0iy7), the counts of the rows matching it.
+    """
+    return await _changes_reader().get_changes_review_stats(session, search=search)
 
 
 async def get_pending_proposal_rows(session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:

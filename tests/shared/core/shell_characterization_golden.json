@@ -2037,7 +2037,7 @@
       [
         "div",
         "changes-counts-refresh",
-        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\", q: new URLSearchParams(location.search).get(\\\"q\\\") || \\\"\\\"}\"}"
       ],
       [
         "div",
@@ -2058,6 +2058,11 @@
         "form",
         "changes-bulk-form",
         "{\"hx-patch\": \"/proposals/bulk?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "form",
+        "changes-search-bar",
+        "{\"hx-get\": \"/s/rename\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\", \"hx-trigger\": \"submit, change from:#changes-sort, change from:#changes-order\"}"
       ],
       [
         "input",
@@ -2336,7 +2341,7 @@
       [
         "div",
         "changes-counts-refresh",
-        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\", q: new URLSearchParams(location.search).get(\\\"q\\\") || \\\"\\\"}\"}"
       ],
       [
         "div",
@@ -2357,6 +2362,11 @@
         "form",
         "changes-bulk-form",
         "{\"hx-patch\": \"/proposals/bulk?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "form",
+        "changes-search-bar",
+        "{\"hx-get\": \"/s/rename\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\", \"hx-trigger\": \"submit, change from:#changes-sort, change from:#changes-order\"}"
       ],
       [
         "input",
@@ -2937,7 +2947,7 @@
       [
         "div",
         "changes-counts-refresh",
-        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\"}\"}"
+        "{\"hx-get\": \"/proposals/review-counts\", \"hx-swap\": \"none\", \"hx-trigger\": \"changes-review-changed from:body delay:300ms\", \"hx-vals\": \"js:{status: new URLSearchParams(location.search).get(\\\"status\\\") || \\\"\\\", q: new URLSearchParams(location.search).get(\\\"q\\\") || \\\"\\\"}\"}"
       ],
       [
         "div",
@@ -2958,6 +2968,11 @@
         "form",
         "changes-bulk-form",
         "{\"hx-patch\": \"/proposals/bulk?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "form",
+        "changes-search-bar",
+        "{\"hx-get\": \"/s/rename\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\", \"hx-trigger\": \"submit, change from:#changes-sort, change from:#changes-order\"}"
       ],
       [
         "input",

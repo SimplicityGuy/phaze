@@ -68,6 +68,7 @@ from phaze.routers.shell.stage_context import (
     build_changes_counts_context,
     build_changes_review_context,
     build_propose_list_context,
+    changes_view,
 )
 from phaze.routers.shell.stage_maps import (
     _EMPTY_STATE_PARTIAL,
@@ -114,6 +115,7 @@ __all__ = [
     "build_changes_counts_context",
     "build_changes_review_context",
     "build_propose_list_context",
+    "changes_view",
     "router",
     "templates",
 ]
