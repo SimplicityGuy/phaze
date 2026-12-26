@@ -1,0 +1,15 @@
+{# phaze-sms59: the ONE audit-status label. ``pending`` is Queued and ``in_progress`` is Running; a value outside the
+   known set (a row written by a newer or older build) reads "Unknown (<value>)" -- escaped by Jinja's autoescape, and
+   never folded into "running", which would tell the operator work is in flight that nobody can vouch for. #}
+{% macro audit_status_label(status) -%}
+{%- if status == "completed" %}Completed{% elif status == "failed" %}Failed{% elif status == "in_progress" %}Running{% elif status == "pending" %}Queued{% else %}Unknown ({{ status }}){% endif -%}
+{%- endmacro %}
+{% macro audit_status_badge(status) -%}
+{%- import "ui/primitives.html" as ui -%}
+{%- set label = audit_status_label(status) -%}
+{%- if status == "completed" %}{{ ui.status_badge('Status', label, 'success', '✓') }}
+{%- elif status == "failed" %}{{ ui.status_badge('Status', label, 'danger', '✕') }}
+{%- elif status == "in_progress" %}{{ ui.status_badge('Status', label, 'accent', '●', true) }}
+{%- elif status == "pending" %}{{ ui.status_badge('Status', label, 'neutral', '○') }}
+{%- else %}{{ ui.status_badge('Status', label, 'attention', '?') }}{% endif -%}
+{%- endmacro %}

@@ -122,8 +122,7 @@ AUDIT_SORT = SortContract(
     target="#audit-content",
     columns=(
         SortableColumn(key="operation", label="Operation", expression=ExecutionLog.operation),
-        SortableColumn(key="source_path", label="Source Path", expression=ExecutionLog.source_path),
-        SortableColumn(key="destination_path", label="Destination Path", expression=ExecutionLog.destination_path),
+        SortableColumn(key="source_path", label="Old / New Path", expression=ExecutionLog.source_path),
         SortableColumn(key="sha256_verified", label="SHA256 Verified", expression=ExecutionLog.sha256_verified),
         SortableColumn(key="status", label="Status", expression=ExecutionLog.status),
         SortableColumn(key="executed_at", label="Timestamp", expression=ExecutionLog.executed_at),

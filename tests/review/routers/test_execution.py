@@ -341,8 +341,8 @@ async def test_audit_log_empty_state_tab_counts_stay_truthful(client: AsyncClien
     assert "All (1)" in _tabs(response.text)
     assert "Completed (1)" in _tabs(response.text)
     assert "Failed (0)" in _tabs(response.text)
-    assert "In flight · running (0)" in _tabs(response.text)
-    assert "In flight · queued (0)" in _tabs(response.text)
+    assert "Running (0)" in _tabs(response.text)
+    assert "Queued (0)" in _tabs(response.text)
 
 
 @pytest.mark.asyncio
@@ -350,15 +350,12 @@ async def test_audit_pending_filter_is_complete_and_invalid_status_normalizes_to
     await create_test_execution_log(session, status=ExecutionStatus.PENDING, source_path="/music/pending.mp3")
 
     pending = await client.get("/audit/?status=pending", headers={"HX-Request": "true"})
-    assert "In flight · queued (1)" in _tabs(pending.text)
-    assert (
-        'aria-pressed="true"'
-        in _tabs(pending.text)[_tabs(pending.text).index("In flight · queued (1)") - 500 : _tabs(pending.text).index("In flight · queued (1)") + 100]
-    )
+    assert "Queued (1)" in _tabs(pending.text)
+    assert 'aria-pressed="true"' in _tabs(pending.text)[_tabs(pending.text).index("Queued (1)") - 500 : _tabs(pending.text).index("Queued (1)") + 100]
 
     invalid = await client.get("/audit/?status=not-a-status", headers={"HX-Request": "true"})
     assert invalid.status_code == 200
-    assert "In flight · queued (1)" in _tabs(invalid.text)
+    assert "Queued (1)" in _tabs(invalid.text)
     assert "No entries match this filter" not in invalid.text
 
 
@@ -390,7 +387,7 @@ async def test_audit_degraded_stats_do_not_render_fabricated_zero_tab_totals(cli
 
     assert response.status_code == 200
     assert "Audit history unavailable" in response.text
-    for label in ("All", "In flight · queued", "Completed", "Failed", "In flight · running"):
+    for label in ("All", "Queued", "Completed", "Failed", "Running"):
         assert label in response.text
         assert f"{label} (0)" not in _tabs(response.text)
 
@@ -1090,3 +1087,63 @@ async def test_audit_detail_confidence_and_reasoning_shown(client: AsyncClient, 
     body = response.text
     assert "90%" in body  # confidence=0.9 from create_test_execution_log
     assert "Test" in body  # reason="Test" from create_test_execution_log
+
+
+# --- phaze-sms59: ordered tabs, honest status labels, full paths and zone-labelled times -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_audit_tabs_run_queued_running_completed_failed(client: AsyncClient, session: AsyncSession) -> None:
+    """Acceptance 3: the strip reads All, then the lifecycle in order, with failed last."""
+    await create_test_execution_log(session)
+    html = _tabs((await client.get("/audit/", headers={"HX-Request": "true"})).text)
+    order = [html.index(f"{label} (") for label in ("All", "Queued", "Running", "Completed", "Failed")]
+    assert order == sorted(order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [("pending", "Queued"), ("in_progress", "Running"), ("completed", "Completed"), ("failed", "Failed")],
+)
+async def test_audit_row_names_each_known_status(client: AsyncClient, session: AsyncSession, status: str, label: str) -> None:
+    await create_test_execution_log(session, status=status)
+    html = (await client.get("/audit/", headers={"HX-Request": "true"})).text
+    assert f'aria-label="Status: {label}"' in html
+    assert "in flight" not in html.lower()
+    assert "Unknown (" not in html
+
+
+@pytest.mark.asyncio
+async def test_audit_unknown_status_is_labelled_unknown_and_escaped(client: AsyncClient, session: AsyncSession) -> None:
+    """Acceptance 4: a status outside the set is never shown as running; its value is escaped, not interpreted."""
+    await create_test_execution_log(session, status="<b>x</b>")
+    html = (await client.get("/audit/", headers={"HX-Request": "true"})).text
+    assert "Unknown (&lt;b&gt;x&lt;/b&gt;)" in html
+    assert "<b>x</b>" not in html
+    assert 'aria-label="Status: Running"' not in html
+
+
+@pytest.mark.asyncio
+async def test_audit_row_shows_both_paths_in_full_and_a_labelled_utc_time(client: AsyncClient, session: AsyncSession) -> None:
+    """Acceptance 1 and 2 (server half): no truncation, and a no-script reader gets UTC, labelled, in a <time>."""
+    long_name = "a" * 180 + ".mp3"
+    await create_test_execution_log(session, source_path=f"/music/old/{long_name}", destination_path=f"/music/new/{long_name}")
+    html = (await client.get("/audit/", headers={"HX-Request": "true"})).text
+    assert f"/music/old/{long_name}" in html and f"/music/new/{long_name}" in html
+    assert "truncate" not in html
+    assert re.search(
+        r'<time datetime="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" data-local-time data-utc-line>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC</time>', html
+    )
+
+
+def test_utc_filters_convert_aware_naive_and_missing_values() -> None:
+    from datetime import timedelta, timezone
+
+    from phaze.web.template_globals import utc_iso, utc_text
+
+    aware = datetime(2026, 12, 26, 23, 30, 5, tzinfo=timezone(timedelta(hours=-5)))
+    assert utc_text(aware) == "2026-12-27 04:30:05 UTC"
+    assert utc_iso(aware) == "2026-12-27T04:30:05Z"
+    assert utc_text(datetime(2026, 1, 2, 3, 4, 5)) == "2026-01-02 03:04:05 UTC"
+    assert utc_text(None) == "—" and utc_iso(None) == ""
