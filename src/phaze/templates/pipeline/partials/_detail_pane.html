@@ -115,7 +115,7 @@
              },
              hide() {
                  this.wipe();
-                 try { history.replaceState({}, '', this.basePath); } catch (e) { /* degrade */ }
+                 try { history.replaceState({}, '', this.basePath); } catch (e) { {# degrade #} }
                  const id = this.selectedId;
                  this.$nextTick(() => { if (id) document.getElementById(id)?.focus(); });
              }

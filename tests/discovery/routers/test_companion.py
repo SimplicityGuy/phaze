@@ -62,7 +62,7 @@ async def test_associate_creates_links(client: AsyncClient, session: AsyncSessio
     assert response.status_code == 200
     data = response.json()
     assert (data["new_associations"], data["removed_associations"], data["awaiting_features"]) == (1, 0, 0)
-    assert data["message"] == "Associated 1 companion link(s) with media files"
+    assert data["message"] == "Associated 1 companion link with media files"
 
 
 @pytest.mark.asyncio
@@ -106,8 +106,8 @@ async def test_associate_reports_removed_links_and_companions_awaiting_features(
     data = response.json()
     assert (data["new_associations"], data["removed_associations"], data["kept_associations"], data["awaiting_features"]) == (0, 1, 0, 1)
     assert data["message"] == (
-        "Associated 0 companion link(s) with media files; removed 1 link(s) the linking chain no longer derives; "
-        "1 companion(s) await content features (phaze backfill companion-features)"
+        "Associated 0 companion links with media files; removed 1 link the linking chain no longer derives; "
+        "1 companion awaits content features (phaze backfill companion-features)"
     )
 
 

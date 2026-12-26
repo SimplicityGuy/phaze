@@ -124,3 +124,23 @@ def format_count(value: object) -> str:
             return str(number)
         number = int(number)
     return f"{number:,}"
+
+
+def count_noun(value: object, singular: str, plural: str | None = None, *, verbs: tuple[str, str] | None = None) -> str:
+    """A count with its noun in the right number: ``1 file``, ``2 files``, ``1,000 files`` (phaze-j4u70).
+
+    The ONE plural helper for templates (the ``count_noun`` filter) and Python. It replaces the ``file(s)`` marker, which reads
+    as a note to self. The number goes through :func:`format_count`, so thousands separators and the no-data dash behave as they
+    do everywhere else.
+
+    * Exactly one (``1``, ``1.0``, ``"1"``) takes ``singular``; every other value, ``0`` and no-data included, takes ``plural``
+      (default: ``singular`` plus ``s`` -- pass ``plural`` for an irregular noun).
+    * ``verbs=("needs", "need")`` appends the verb that agrees: ``count_noun(1, "file", verbs=("needs", "need"))`` is
+      ``"1 file needs"``.
+    """
+    is_one = not isinstance(value, bool) and (value == 1 or (isinstance(value, str) and value.strip() == "1"))
+    word = singular if is_one else (plural if plural is not None else f"{singular}s")
+    text = f"{format_count(value)} {word}"
+    if verbs is not None:
+        text = f"{text} {verbs[0] if is_one else verbs[1]}"
+    return text

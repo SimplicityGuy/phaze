@@ -99,7 +99,7 @@ async def test_one_enqueue_failure_does_not_abandon_the_rest_of_the_group(
     response = await client.post("/pipeline/analysis-failed/retry")
     assert response.status_code == 200
     # The ack reflects the routed count, taken before any enqueue outcome is known.
-    assert "re-queued 3 failed file(s) for analysis" in response.text.lower()
+    assert "re-queued 3 failed files for analysis" in response.text.lower()
 
     await drain_router_background_tasks()
 

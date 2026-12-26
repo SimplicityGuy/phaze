@@ -115,8 +115,8 @@ async def test_per_file_retry_enqueue_success_leaves_no_trace_of_the_restore_pat
 
     response = await client.post(f"/pipeline/files/{file.id}/analysis-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 1 failed file(s) for analysis" in response.text.lower()
-    assert_auto_dismissing_success_toast(response.text, "Re-queued 1 failed file(s) for analysis.")  # phaze-wzfzo.19
+    assert "re-queued 1 failed file for analysis" in response.text.lower()
+    assert_auto_dismissing_success_toast(response.text, "Re-queued 1 failed file for analysis.")  # phaze-wzfzo.19
 
     row = (await verify.execute(select(AnalysisResult).where(AnalysisResult.file_id == file.id))).scalar_one()
     assert row.failed_at is None
@@ -202,7 +202,7 @@ async def test_per_file_retry_collision_lookup_broker_error_degrades_to_success_
         response = await client.post(f"/pipeline/files/{file.id}/analysis-failed/retry")
 
     assert response.status_code == 200
-    assert "re-queued 1 failed file(s) for analysis" in response.text.lower()
+    assert "re-queued 1 failed file for analysis" in response.text.lower()
     assert "collision lookup failed" in caplog.text
 
     # Degraded to "in_flight" -- the marker stays cleared, exactly like the plain success path.

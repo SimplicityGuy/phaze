@@ -257,8 +257,8 @@
     {% endif %}
 </td>
 <script>
-    // Legacy proposal rows start hidden until their lazily fetched <td> arrives. Record pages
-    // include this partial directly and are already visible.
+    {# Legacy proposal rows start hidden until their lazily fetched <td> arrives. Record pages
+       include this partial directly and are already visible. #}
     (function() {
         document.querySelectorAll('tr[id^="timeline-"]').forEach(function(row) {
             if (row.children.length > 0 && row.children[0].tagName === 'TD') row.classList.remove('hidden');

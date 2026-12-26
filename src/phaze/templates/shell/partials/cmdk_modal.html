@@ -134,10 +134,10 @@
 </div>
 
 <script>
-    // Roving-index command palette. State: q (via the input's own value), activeIndex, the flat
-    // ordered list of currently-rendered option rows (headers are role="presentation" and skipped),
-    // and activeId (the active row's id for aria-activedescendant). Rows are static server markup,
-    // so after each hx swap we simply re-collect the option elements — no Alpine.initTree() needed.
+    {# Roving-index command palette. State: q (via the input's own value), activeIndex, the flat
+       ordered list of currently-rendered option rows (headers are role="presentation" and skipped),
+       and activeId (the active row's id for aria-activedescendant). Rows are static server markup,
+       so after each hx swap we simply re-collect the option elements — no Alpine.initTree() needed. #}
     function cmdkPalette() {
         return {
             open: false,
@@ -145,13 +145,13 @@
             items: [],
             activeId: null,
             seeded: false,
-            // dirty: the box holds text whose answer has not been swapped in yet (debounce or in flight).
-            // enterQueued: Enter was pressed while dirty; it fires ONCE on the settled result, and is
-            // dropped when the text changes, the palette closes or the request fails.
+            {# dirty: the box holds text whose answer has not been swapped in yet (debounce or in flight).
+               enterQueued: Enter was pressed while dirty; it fires ONCE on the settled result, and is
+               dropped when the text changes, the palette closes or the request fails. #}
             dirty: false,
-            // answered: the text the listed rows were searched for. htmx's `input changed` sends nothing when
-            // the text equals the last request's, so "pending" must mean "differs from answered", not "an input
-            // event happened" -- otherwise Enter after pasting identical text would wait for an answer never sent.
+            {# answered: the text the listed rows were searched for. htmx's `input changed` sends nothing when
+               the text equals the last request's, so "pending" must mean "differs from answered", not "an input
+               event happened" -- otherwise Enter after pasting identical text would wait for an answer never sent. #}
             answered: '',
             enterQueued: false,
             show() {
@@ -159,8 +159,8 @@
                 this.$nextTick(() => {
                     const input = this.$refs.input;
                     if (input) {
-                        // A search link (/search/?q=X) arrives as ?palette=1&q=X. The text goes in through
-                        // .value only: it is never parsed as markup or script.
+                        {# A search link (/search/?q=X) arrives as ?palette=1&q=X. The text goes in through
+                           .value only: it is never parsed as markup or script. #}
                         const q = new URLSearchParams(window.location.search).get('q');
                         if (q !== null && !this.seeded) {
                             this.seeded = true;
@@ -169,24 +169,24 @@
                             window.htmx.trigger(input, 'input');
                         }
                         input.focus();
-                        // Old text stays on reopen, selected, so typing replaces it.
+                        {# Old text stays on reopen, selected, so typing replaces it. #}
                         input.select();
                     }
                     this.onResults();
                 });
             },
-            // returnFocus=false when another layer is taking focus on this same tick — see the
-            // @record:open.window handler on the root. Every other caller wants the default.
+            {# returnFocus=false when another layer is taking focus on this same tick — see the
+               @record:open.window handler on the root. Every other caller wants the default. #}
             hide(returnFocus = true) {
                 this.open = false;
                 this.cancelEnter();
                 if (!returnFocus) return;
-                // Defer focus-return to after Alpine tears the panel down: focusing the
-                // trigger synchronously here is undone when the browser resets focus to
-                // <body> as the just-focused in-panel element is hidden on the same tick.
+                {# Defer focus-return to after Alpine tears the panel down: focusing the
+                   trigger synchronously here is undone when the browser resets focus to
+                   <body> as the just-focused in-panel element is hidden on the same tick. #}
                 this.$nextTick(() => {
                     const trigger = document.getElementById('cmdk-trigger');
-                    // Let x-trap finish releasing inert state before focus leaves the panel.
+                    {# Let x-trap finish releasing inert state before focus leaves the panel. #}
                     if (trigger) window.setTimeout(() => trigger.focus(), 0);
                 });
             },
@@ -197,7 +197,7 @@
             cancelEnter() {
                 this.enterQueued = false;
             },
-            // An answer for text that is no longer in the box must not replace a newer one.
+            {# An answer for text that is no longer in the box must not replace a newer one. #}
             guardStale(e) {
                 const cfg = e.detail && e.detail.requestConfig;
                 const input = this.$refs.input;
@@ -225,8 +225,8 @@
                 this.activeIndex = -1;
                 this.syncActive();
             },
-            // The default row is the first SAFE one. A row that changes something (data-unsafe) is never
-            // selected automatically, even when it is the only match: the operator arrows to it (phaze-45uu).
+            {# The default row is the first SAFE one. A row that changes something (data-unsafe) is never
+               selected automatically, even when it is the only match: the operator arrows to it (phaze-45uu). #}
             onResults() {
                 if (!this.$refs.results) return;
                 this.items = Array.from(this.$refs.results.querySelectorAll('[role="option"]'));

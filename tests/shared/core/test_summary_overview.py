@@ -123,7 +123,7 @@ def test_degraded_state_prioritizes_failures_then_orphans_and_capacity() -> None
     ]
     assert summary["recommended"]["href"] == "#needs-attention-title"  # type: ignore[index]
     orphan_item = next(item for item in summary["attention"] if item["title"] == "Orphaned work")  # type: ignore[attr-defined,index]
-    assert orphan_item["detail"] == "3 scheduled file(s) have no live job or domain result."
+    assert orphan_item["detail"] == "3 scheduled files have no live job or domain result."
     assert orphan_item["action"] == "Open recovery"
     assert orphan_item["href"] == "/s/analyze#analyze-recovery"
 

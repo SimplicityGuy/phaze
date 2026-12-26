@@ -300,7 +300,7 @@ async def test_analyze_workspace_hosts_the_real_analysis_health_card(client: Asy
     card = body.split('id="analysis-health-card"')[1].split("</section>")[0]
     assert "Analysis Health" in body
     assert body.count('data-incident-id="analysis-failed"') == 1
-    assert "1 file(s) reached terminal failure" in card
+    assert "1 file reached terminal failure" in card
     assert "stopped by the progress watchdog" not in card
     # The bulk retry control is gated on analysis_failed_count > 0 -- it must render for real here.
     assert 'hx-post="/pipeline/analysis-failed/retry"' in card
@@ -450,8 +450,8 @@ async def test_metadata_trigger_all_wired(client: AsyncClient) -> None:
         assert state in md_body
     assert "Files updated · 24h" in md_body
     assert "Latest successful write" in md_body
-    assert "exact set Extract All would select" in md_body
-    assert "does not prove user code is currently executing" in md_body
+    assert "Eligible files are the ones Extract All would pick up now" in md_body
+    assert "it may not have started reading the file yet" in md_body
 
 
 @pytest.mark.asyncio
@@ -466,7 +466,7 @@ async def test_metadata_idle_context_keeps_recent_throughput_visible(client: Asy
     assert response.status_code == 200
     assert "Unique files with a successful metadata write" in response.text
     assert "retries count" not in response.text
-    assert "Controller receipt time, not a batch run" in response.text
+    assert "When phaze last read and stored a file&#39;s tags" in response.text
     assert 'id="metadata-24h-value">1</span>' in response.text
 
 

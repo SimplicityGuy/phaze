@@ -750,7 +750,7 @@ async def test_stage_scope_and_failure_next_action_match_native_files_and_record
     assert await scoped.get_attribute("data-status-variant") == "glyph"
     assert (
         await page.locator(f"#{prefix}-current-status-{sidecar.id}").inner_text()
-        == "Outside ordinary media processing; workflow awaits prerequisites"
+        == "Not a music or video file, so phaze reads no tags from it and doesn't analyse it"
     )
     assert await page.locator(f"#{prefix}-current-status-{media.id}").inner_text() == "Awaiting Metadata processing"
     assert await page.locator(f"#{prefix}-current-status-{failed.id}").inner_text() == "Analyze failed: Synthetic decode failure"
@@ -804,9 +804,9 @@ async def test_historical_nonmedia_retry_is_scoped_native_and_updates_matching_o
     response = await submitted.value
     assert response.status == 200
     body = await response.text()
-    assert "re-queued 1 failed file(s)" in body.lower(), body
+    assert "re-queued 1 failed file" in body.lower(), body
     # phaze-itjat: the per-row ack is an OOB toast, not text in the row (an inline ack overlapped the neighbouring cells).
-    toast = page.locator("#toast-container [role=status]", has_text="Re-queued 1 failed file(s)")
+    toast = page.locator("#toast-container [role=status]", has_text="Re-queued 1 failed file")
     await toast.wait_for(state="visible")
     assert (await page.locator(f"#retry-result-{prefix}-{failed.id}-metadata").inner_text()).strip() == ""
     # A success is transient: main 7719069a's toast hides itself after 5 s. This is also the control for the failure

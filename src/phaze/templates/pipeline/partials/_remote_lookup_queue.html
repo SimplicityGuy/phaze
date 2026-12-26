@@ -6,7 +6,7 @@
 <section id="remote-lookup-queue" aria-labelledby="remote-queue-heading" class="space-y-3">
 <h2 id="remote-queue-heading" class="text-base font-semibold text-gray-900 dark:text-gray-100">Discover candidate tracklists</h2>
 <p class="text-sm text-muted">Queue the complete active, searchable recording inventory without a reviewed tracklist selection, across all enabled remote providers. Missing recordings, unsupported media, recordings with no usable artist/event/date hint and reviewed selections are excluded. Display pagination does not limit the queue. Discovery holds candidates for review; it never selects a source. Linking stored tracks to Discogs is a separate action.</p>
-<p class="text-sm">{{ providers | selectattr('enabled') | list | length }} enabled provider(s). <a href="/s/runtime-config" class="text-link underline">Manage providers in Settings</a></p>
+<p class="text-sm">{{ providers | selectattr('enabled') | list | length | count_noun('enabled provider') }}. <a href="/s/runtime-config" class="text-link underline">Manage providers in Settings</a></p>
 <form hx-post="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML"><button type="submit" disabled data-hx-guard class="{{ ui.btn('primary', 'md') }}">Queue tracklist lookup</button></form>
 <button type="button" hx-get="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML" class="{{ ui.btn('secondary', 'md') }}">Refresh batch status</button>
 {% if message %}<p role="status">{{ message }}</p>{% endif %}

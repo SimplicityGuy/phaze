@@ -27,5 +27,5 @@
 {% elif count == 0 %}
 {{ retry_ack.success('No failed files to retry.', toast) }}
 {% else %}
-{{ retry_ack.success('Re-queued ' ~ (count | thousands) ~ ' failed file(s) for analysis.', toast) }}
+{{ retry_ack.success('Re-queued ' ~ (count | count_noun('failed file')) ~ ' for analysis.', toast) }}
 {% endif %}
