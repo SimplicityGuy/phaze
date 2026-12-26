@@ -117,7 +117,7 @@ async def test_pending_approval_exposes_the_complete_proposal(client: AsyncClien
 
     assert response.status_code == 200
     assert page.select_one(f"#record-row-{proposal.id}") is None
-    assert page.select_one('a[hx-get="/s/rename?status=needs_review"]') is not None
+    assert page.select_one('a[hx-get^="/s/rename?status=needs_review"]') is not None
     assert f"/proposals/{proposal.id}/approve" not in response.text
 
 

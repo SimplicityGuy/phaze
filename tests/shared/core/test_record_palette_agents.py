@@ -124,8 +124,8 @@ async def test_record_pending_approvals_defer_to_changes_review(  # type: ignore
     assert "1 decision needing review." in body
 
     # (2) The canonical queue link, with htmx wiring onto a container the shell really renders.
-    assert 'hx-get="/s/rename?status=needs_review"' in body
-    assert 'href="/s/rename?status=needs_review"' in body, "degrades to a plain link without htmx"
+    assert 'hx-get="/s/rename?status=needs_review&amp;q=' in body
+    assert 'href="/s/rename?status=needs_review&amp;q=' in body, "degrades to a plain link without htmx"
     assert 'hx-target="#stage-workspace"' in body, "shell.html:#stage-workspace is the stage container the rail swaps"
 
     # (3) No inline approval path. The proposal id is the load-bearing check: _diff_row builds every
@@ -145,7 +145,7 @@ async def test_record_pending_approvals_defer_to_changes_review(  # type: ignore
     assert r2.status_code == 200
     assert "needing review." not in r2.text, "no proposal needing review → no count"
     assert "No proposed changes awaiting review" in r2.text
-    assert "/s/rename?status=needs_review" not in r2.text, "nothing to review → no queue link"
+    assert "status=needs_review" not in r2.text, "nothing to review → no needs-review queue link"
 
 
 def test_history_sort_key_tolerates_mixed_tz_awareness() -> None:
