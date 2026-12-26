@@ -188,7 +188,12 @@ _REMOVED_SINCE_PRE_REFACTOR = {"current_path"}
 # accidental drop of the field still fails loudly. Add to this set ONLY for a field that is new,
 # additive, and recorded on a bead -- never to paper over a real divergence.
 # phaze-vssr1 separates generated confidence warnings from other reasons for live slider copy.
-_ADDED_SINCE_PRE_REFACTOR = {"set_profile", "other_warnings", "violations"}  # violations: phaze-vecbf
+_ADDED_SINCE_PRE_REFACTOR = {
+    "set_profile",
+    "other_warnings",
+    "violations",
+    "llm_model",
+}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only)
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -267,7 +272,9 @@ async def test_proposal_workspace_page_parity(
 
     assert old_page.stats == new_page.stats
     assert old_page.pagination == new_page.pagination
-    assert _strip_removed(_rekey(old_page.rows)) == new_page.rows
+    # phaze-qe6dp: the new side carries `llm_model` -- neither seeded row recorded one, so None, never dropped.
+    assert all(row["llm_model"] is None for row in new_page.rows)
+    assert _strip_removed(_rekey(old_page.rows)) == _strip_added(new_page.rows)
 
 
 def test_proposal_row_parity_still_rejects_changed_values() -> None:

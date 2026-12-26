@@ -52,7 +52,7 @@ async def _populate(seed: Seeder) -> None:
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-@pytest.mark.parametrize("stage", ["summary", "rename", "apply", "dedupe", "junk", "discover"])
+@pytest.mark.parametrize("stage", ["summary", "propose", "rename", "apply", "dedupe", "junk", "discover"])
 async def test_a_populated_workspace_has_no_automated_accessibility_violations(open_page: Any, seed: Seeder, stage: str, theme: str) -> None:
     """The gate: each populated workspace, in both themes, at desktop width.
 

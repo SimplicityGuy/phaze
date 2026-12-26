@@ -11,6 +11,7 @@ import structlog
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
+from phaze.services.proposal_persistence import LLM_MODEL_CONTEXT_KEY
 from phaze.services.proposal_queries import Pagination, ProposalStats
 
 
@@ -197,6 +198,18 @@ def _proposal_row_base(proposal: RenameProposal) -> dict[str, Any]:
     }
 
 
+def _propose_workspace_row(proposal: RenameProposal) -> dict[str, Any]:
+    """The shared row plus ``llm_model``: the model that wrote this proposal, or ``None`` when unrecorded (phaze-qe6dp).
+
+    Read from ``context_used``, which the proposal task fills at write time. A row written before that
+    has no key, and ``None`` is shown as "not recorded" rather than guessed from today's setting.
+    """
+    row = _proposal_row_base(proposal)
+    recorded = (proposal.context_used or {}).get(LLM_MODEL_CONTEXT_KEY)
+    row["llm_model"] = recorded if isinstance(recorded, str) and recorded else None
+    return row
+
+
 def _pending_proposal_row(proposal: RenameProposal) -> dict[str, Any]:
     row = _proposal_row_base(proposal)
     row["updated_at"] = proposal.updated_at
@@ -299,7 +312,7 @@ class SqlChangesReviewReader:
                     sort=sort,
                 )
                 stats = await self._get_proposal_stats(session)
-                rows = [_proposal_row_base(proposal) for proposal in proposals]
+                rows = [_propose_workspace_row(proposal) for proposal in proposals]
                 return ProposalWorkspacePage(rows=rows, pagination=pagination, stats=stats)
         except Exception:
             logger.warning("proposal_workspace_page_degraded", exc_info=True)

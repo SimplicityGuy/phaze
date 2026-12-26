@@ -33,6 +33,9 @@ The row itself keeps the model's values unaltered; approval re-runs the validato
 values, so this list is the record of what the model proposed, not the gate.
 """
 
+LLM_MODEL_CONTEXT_KEY = "llm_model"
+"""``context_used`` key holding the model that produced this proposal (phaze-qe6dp). Rows written before it lack the key."""
+
 
 def _sanitize_json(value: Any) -> Any:
     """Recursively strip PostgreSQL-unstorable characters from JSON-compatible values."""
@@ -51,6 +54,7 @@ async def store_proposals(
     batch_response: BatchProposalResponse,
     files_context: list[dict[str, Any]],
     *,
+    model: str | None = None,
     insert_factory: Callable[[type[RenameProposal]], Any],
     clamp_confidence: Callable[[float], float],
 ) -> int:
@@ -87,6 +91,8 @@ async def store_proposals(
         date_provenance = files_context[idx].get(DATE_CONVENTION_CONTEXT_KEY)
         if date_provenance is not None:
             context_used[DATE_CONVENTION_CONTEXT_KEY] = date_provenance
+        if model is not None:
+            context_used[LLM_MODEL_CONTEXT_KEY] = model
         context_used = _sanitize_json(context_used)
 
         path_raw = proposal.proposed_path

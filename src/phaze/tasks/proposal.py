@@ -208,7 +208,7 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
     async with ctx["async_session"]() as session:
         if not await validate_selected_proposal_context(session, valid_file_ids, files_context):
             return {"batch": batch_index, "count": 0, "status": "stale_source"}
-        stored = await store_proposals(session, valid_file_ids, batch_response, files_context)
+        stored = await store_proposals(session, valid_file_ids, batch_response, files_context, model=settings.llm_model)
         await session.commit()
 
     return {"batch": batch_index, "count": stored, "status": "ok"}
