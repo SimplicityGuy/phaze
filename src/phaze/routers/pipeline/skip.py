@@ -300,6 +300,38 @@ def _eligibility_blocker(
     return ""
 
 
+# phaze-1cbyn: the trace names the stage's own state in the SAME words the Files table's pill uses
+# (_stage_pill.html), read from the SAME derivation (get_file_stage_buckets -> display_status_case).
+# Before this the trace never said what state the stage was in, so a failed metadata stage -- which IS
+# in the pending set, by design (ELIGIBLE_AFTER_FAILURE) -- read "eligible ... no terminal failure"
+# beside the table's red cross, as if the two disagreed.
+_TRACE_STATE_WORDS: dict[str, str] = {
+    "done": "done",
+    "in_flight": "in flight",
+    "queued": "queued",
+    "failed": "failed",
+    "missing": "file missing on disk",
+    "skipped": "skipped (force-completed)",
+    "not_started": "not started",
+}
+
+
+def _eligibility_failure_verdict(stage: Stage, display_state: str, is_terminal_fail: bool) -> str:
+    """The ``terminal fail?`` phrase, which says what a failure means for retry.
+
+    A failed analyze is terminal: only the operator's Retry re-runs it. A failed metadata stage stays in
+    the pending set, but nothing re-runs it on its own either -- it is picked up when the operator next
+    runs metadata extraction (or Retry, or Recover), so the phrase says exactly that and never "automatic".
+    """
+    if is_terminal_fail:
+        return "terminal failure — retry is manual"
+    if display_state in ("failed", "missing") and stage is Stage.METADATA:
+        return "failed, not terminal — the next metadata run (or Retry) picks it up"
+    if display_state in ("failed", "missing"):
+        return "failed — retry is manual"
+    return "no failure"
+
+
 def _eligibility_done_verdict(is_done: bool, is_skipped: bool) -> tuple[bool, str]:
     """Named ``done?`` conjunct: distinguishes genuine completion from a force-skip (⊘, not done)."""
     if is_done:
@@ -323,6 +355,7 @@ async def _eligibility_trace_context(session: AsyncSession, file_id: uuid.UUID, 
     so this function reads as composition of the four conjuncts rather than one flat branch tree.
     """
     label = _STAGE_TRACE_LABELS.get(stage, stage.value)
+    display_state = (await get_file_stage_buckets(session, file_id)).get(stage.value, Status.NOT_STARTED.value)
     upstreams = ELIGIBILITY_DAG[stage]
     statuses: dict[Stage, Status] = {stage: resolve_status(stage, await _one_stage_scalars(session, stage, file_id))}
     for u in upstreams:
@@ -363,12 +396,21 @@ async def _eligibility_trace_context(session: AsyncSession, file_id: uuid.UUID, 
         {
             "question": "terminal fail?",
             "ok": is_terminal_fail,
-            "phrase": "terminal failure — retry is manual" if is_terminal_fail else "no terminal failure",
+            "phrase": _eligibility_failure_verdict(stage, display_state, is_terminal_fail),
             "blocker": blocker == "terminal",
         },
     ]
-    verdict = f"{label} — eligible (in the pending set)" if is_eligible else f"{label} — NOT eligible"
-    return {"stage_label": label, "eligible": is_eligible, "verdict": verdict, "conjuncts": conjuncts, "unavailable": False}
+    state_word = _TRACE_STATE_WORDS.get(display_state, display_state)
+    verdict = f"{label}: {state_word} — eligible (in the pending set)" if is_eligible else f"{label}: {state_word} — NOT eligible"
+    return {
+        "stage_label": label,
+        "state": display_state,
+        "state_word": state_word,
+        "eligible": is_eligible,
+        "verdict": verdict,
+        "conjuncts": conjuncts,
+        "unavailable": False,
+    }
 
 
 @router.get(
