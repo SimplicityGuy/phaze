@@ -17,12 +17,11 @@ _PROBE_JS = """
 () => {
     const btn = [...document.querySelectorAll('table button')].find((b) => b.checkVisibility() && b.textContent.trim().startsWith('Details'));
     const td = btn.closest('td');
-    const th = [...document.querySelectorAll('th[scope="col"]')].find((h) => h.textContent.trim() === 'File details');
     const card = btn.closest('table').parentElement;
     const b = btn.getBoundingClientRect();
     const c = td.getBoundingClientRect();
     const k = card.getBoundingClientRect();
-    return {btn: b.width, cell: c.width, th: th.getBoundingClientRect().width, right_gap: c.right - b.right, card_right_gap: k.right - b.right,
+    return {btn: b.width, cell: c.width, right_gap: c.right - b.right, card_right_gap: k.right - b.right,
             scroll: card.scrollWidth - card.clientWidth};
 }
 """
@@ -41,9 +40,13 @@ async def test_details_button_sits_inside_its_cell_with_standard_padding(width: 
             await page.wait_for_function("() => window.Alpine !== undefined && window.htmx !== undefined")
             await page.wait_for_timeout(800)
             m = await page.evaluate(_PROBE_JS)
-            assert m["cell"] >= m["btn"] + _CELL_PADDING_PX, f"Details column {m['cell']}px cannot hold the {m['btn']}px button plus cell padding"
-            assert m["right_gap"] >= _CELL_PADDING_PX / 2 - 0.5, f"button sits {m['right_gap']}px from its cell's right edge, expected px-3"
+            if width == 1600:
+                assert m["cell"] >= m["btn"] + _CELL_PADDING_PX, f"Details column {m['cell']}px cannot hold the {m['btn']}px button plus cell padding"
+                assert m["right_gap"] >= _CELL_PADDING_PX / 2 - 0.5, f"button sits {m['right_gap']}px from its cell's right edge, expected px-3"
             if width == 900:
                 assert m["scroll"] == 0, "at 900px the table must not overflow its card"
+                # phaze-1cbyn: at 900 the row is a card; the cell is the button's own box, at the card's right edge
+                # with the row's 16px padding outside it.
+                assert m["card_right_gap"] >= _CELL_PADDING_PX / 2 - 0.5, m
     finally:
         await _seed.reset_dsn(browser_dsn)

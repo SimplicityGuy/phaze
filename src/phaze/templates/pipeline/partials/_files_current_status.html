@@ -1,27 +1,34 @@
-{% import "ui/primitives.html" as ui %}
-{% set stages = [
+{%- import "ui/primitives.html" as ui -%}
+{%- set stages = [
     ('Metadata', 'metadata'),
     ('Analyze', 'analyze'),
     ('Propose', 'propose'),
     ('Review', 'review'),
     ('Execute', 'apply'),
-] %}
-{% set applicability = stage_applicability|default({}) %}
-{% set current = namespace(label='', key='', bucket='') %}
-{% for priority in ['failed', 'missing', 'in_flight', 'queued', 'not_started'] %}
-    {% for stage_label, key in stages %}
-        {% if not current.key and buckets[key] == priority and applicability.get(key, true) %}
-            {% set current.label = stage_label %}
-            {% set current.key = key %}
-            {% set current.bucket = priority %}
-        {% endif %}
-    {% endfor %}
-{% endfor %}
-{# Presentation-only summary: stage cells keep exact buckets and recovery controls. Review done
-   means a proposal exists, not approval. Never infer dispatch readiness from these buckets. #}
+] -%}
+{%- set applicability = stage_applicability|default({}) -%}
+{%- set current = namespace(label='', key='', bucket='') -%}
+{%- for priority in ['failed', 'missing', 'in_flight', 'queued', 'not_started'] -%}
+    {%- for stage_label, key in stages -%}
+        {%- if not current.key and buckets[key] == priority and applicability.get(key, true) -%}
+            {%- set current.label = stage_label -%}
+            {%- set current.key = key -%}
+            {%- set current.bucket = priority -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endfor -%}
+{#- Presentation-only summary: stage cells keep exact buckets and recovery controls. Review done
+   means a proposal exists, not approval. Never infer dispatch readiness from these buckets. -#}
 {% if missing %}
 {{ ui.status_badge('File', 'missing', 'danger', '✕', aria_label='File missing on disk since ' ~ missing.strftime('%Y-%m-%d')) }}
-{% elif current.bucket in ('failed', 'missing') %}
+{% elif current.bucket == 'failed' %}
+{#- phaze-1cbyn: every failed stage says why, in the row: the first line of its stored error (loaded by
+    get_files_page / get_file_failure_reasons), autoescaped like every other DB string here. -#}
+{%- set reasons = failure_reasons|default({}) -%}
+{%- for stage_label, key in stages if buckets[key] == 'failed' %}
+<span class="block break-words text-xs text-danger" data-failure-reason="{{ key }}"><span class="font-semibold">{{ stage_label }} failed:</span> {{ reasons.get(key) or 'no error detail recorded' }}</span>
+{%- endfor %}
+{% elif current.bucket == 'missing' %}
 <span class="text-xs text-danger">Inspect {{ current.label }} error and recovery options</span>
 {% elif current.bucket == 'in_flight' %}
 <span class="text-xs text-info">{{ current.label }} work in progress</span>

@@ -225,7 +225,7 @@ async def test_drawer_swap_initializes_once_and_escape_still_closes_from_timelin
     await open_shell(page, "/s/files")
     await settled(page)
 
-    opener = page.locator(f'#files-table-view .md\\:block button[hx-get="/record/{file.id}"]')
+    opener = page.locator(f'#files-table-view table.files-matrix button[hx-get="/record/{file.id}"]')
     await opener.click()
     timeline = page.locator("#record-body [data-analysis-timeline]")
     await timeline.wait_for(state="visible")
@@ -278,7 +278,7 @@ async def test_a_swap_inside_the_record_body_does_not_take_focus_from_the_timeli
     await open_shell(page, "/s/files")
     await settled(page)
 
-    opener = page.locator(f'#files-table-view .md\\:block button[hx-get="/record/{file.id}"]')
+    opener = page.locator(f'#files-table-view table.files-matrix button[hx-get="/record/{file.id}"]')
     await opener.click()
     timeline = page.locator("#record-body [data-analysis-timeline]")
     await timeline.wait_for(state="visible")
@@ -328,7 +328,7 @@ async def test_a_swap_inside_the_record_body_does_not_re_run_the_body_handler(pa
     await open_shell(page, "/s/files")
     await settled(page)
 
-    await page.locator(f'#files-table-view .md\\:block button[hx-get="/record/{file.id}"]').click()
+    await page.locator(f'#files-table-view table.files-matrix button[hx-get="/record/{file.id}"]').click()
     await page.locator("#record-body [data-analysis-timeline]").wait_for(state="visible")
     await page.wait_for_function("() => document.activeElement && document.activeElement.tagName === 'H2'")
     await page.evaluate(

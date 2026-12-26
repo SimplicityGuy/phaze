@@ -95,8 +95,14 @@ async def test_files_headers_are_sortable_and_announce_state(client: AsyncClient
     # Every whitelisted header is a real server-side sort control aimed at this table's own endpoint.
     assert 'hx-get="/s/files?' in head
     assert 'hx-push-url="true"' in head
-    for key in ("file", "type", "metadata", "analyze", "propose", "review", "apply"):
+    for key in ("file", "metadata", "analyze", "tracklist", "propose", "review", "apply"):
         assert f"sort={key}" in head, f"header for sort={key} is not a sort control"
+    # phaze-1cbyn: Type has no column of its own (it rides in the File cell to free the width the
+    # 320 px name floor needs), so it is sorted from the "Sort by" control, which shows at every width.
+    assert "sort=type" not in head
+    form = body[body.index('aria-label="Sort files"') : body.index("</form>", body.index('aria-label="Sort files"'))]
+    assert '<option value="type"' in form
+    assert "xl:hidden" not in form
     # Rule 5: the ACTIVE column (default_key="file") announces its direction; the caret is decorative.
     assert 'aria-sort="ascending"' in head
     assert 'aria-hidden="true"' in head
@@ -123,8 +129,14 @@ async def test_every_rendered_header_label_is_whitelisted_and_vice_versa(client:
     head = body[body.index("<thead") : body.index("<tbody")]
 
     labels = _header_labels(head)
-    assert {column.label for column in FILES_SORT.columns}.issubset(labels)
+    # phaze-1cbyn: every contract column except Type is a header; Type is sorted from the "Sort by"
+    # control (asserted with the full option list below), so no contract column is unreachable.
+    assert {column.label for column in FILES_SORT.columns} - {"Type"} <= labels
     assert labels - {column.label for column in FILES_SORT.columns} == {"Current state", "File details"}
+    assert "Type" not in labels
+    form = body[body.index('aria-label="Sort files"') : body.index("</form>", body.index('aria-label="Sort files"'))]
+    for column in FILES_SORT.columns:
+        assert f'<option value="{column.key}"' in form
 
 
 @pytest.mark.asyncio

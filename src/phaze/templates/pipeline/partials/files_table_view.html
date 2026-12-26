@@ -44,17 +44,14 @@
     ('Review', 'review'),
     ('Execute', 'apply'),
 ] %}
+{# phaze-1cbyn: each column's default width and drag floor (kept equal to the colResize store in shell.html;
+   a test pins the pair). Measured in Chromium with the vendored Jura and Inter: a stage column holds its
+   `table-th` label, the sort caret and px-1, Metadata/Analyze also a failed glyph plus the icon Retry. #}
+{% set _default_widths = {'Metadata': 96, 'Analyze': 86, 'Tracklist': 100, 'Propose': 84, 'Review': 76, 'Execute': 86, 'Current state': 140, 'Details': 113} %}
 {% set _sort_keys = {'File': 'file', 'Type': 'type', 'Metadata': 'metadata', 'Analyze': 'analyze', 'Tracklist': 'tracklist', 'Propose': 'propose', 'Review': 'review', 'Execute': 'apply'} %}
-{% macro details_button(row, full_width=false) %}
-<button type="button"
-        hx-get="/record/{{ row.file.id }}" hx-target="#record-body" hx-swap="innerHTML"
-        @click="$dispatch('record:open', { el: $el })"
-        aria-label="Open details for {{ row.file.original_filename }}"
-        class="{{ ui.btn('secondary', 'sm') }}">
-    Details
-    <svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/></svg>
-</button>
-{% endmacro %}
+{% macro details_button(row) -%}
+<button type="button" hx-get="/record/{{ row.file.id }}" hx-target="#record-body" hx-swap="innerHTML" @click="$dispatch('record:open', { el: $el })" aria-label="Open details for {{ row.file.original_filename }}" class="{{ ui.btn('secondary', 'sm') }}">Details<svg class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/></svg></button>
+{%- endmacro %}
 {# phaze-a6hm.3: pagers must carry the sort forward (column_sort contract rule 4, inverse direction)
    -- a Prev/Next click that dropped the operator's chosen order would silently reset it mid-scan. #}
 {% set _qs = '&page_size=' ~ files_page.page_size ~ (('&stage=' ~ active_stage) if active_stage else '') ~ (('&bucket=' ~ active_bucket) if active_bucket else '') ~ (('&scope=' ~ active_scope) if active_scope else '') ~ (sort.query_state() if sort else '') %}
@@ -105,11 +102,11 @@
         <span id="bulk-retry-result" class="text-sm" aria-live="polite"></span>
     </div>
     {% endif %}
-    {# On compact layouts the expert matrix is visually reduced, so sorting remains available through
-       a labeled control rather than through headers that are not displayed at that breakpoint. #}
+    {# A labeled sort control at every width: it is the only way to sort on the card layout (whose header
+       row is visually hidden) and the only way to sort by Type, which has no header of its own (phaze-1cbyn). #}
     <form action="/s/files" method="get" aria-label="Sort files"
           hx-get="/s/files" hx-target="#files-table-view" hx-swap="innerHTML" hx-push-url="true" hx-trigger="change"
-          class="flex flex-wrap items-end gap-2 border-y border-gray-200 px-6 py-3 xl:hidden dark:border-phaze-border">
+          class="flex flex-wrap items-end gap-2 border-y border-gray-200 px-6 py-3 dark:border-phaze-border">
         <input type="hidden" name="page_size" value="{{ files_page.page_size }}">
         {% if active_stage %}<input type="hidden" name="stage" value="{{ active_stage }}">{% endif %}
         {% if active_bucket %}<input type="hidden" name="bucket" value="{{ active_bucket }}">{% endif %}
@@ -153,192 +150,85 @@
     {% else %}
     {# phaze-cvn6.3: user-resizable columns, dependency-free (no JS build step -- Alpine only).
        A `<colgroup>` is the single point of truth for every column's rendered width: EACH header's
-       resize handle drags `$store.colResize` (registered in base.html/shell.html next to the theme
-       store, same localStorage-persistence shape) and every `<col>` here reads that same store, so a
-       header <th class="table-th"> and its column's cells always share one width with no per-cell duplication.
+       resize handle drags `$store.colResize` (registered in shell.html next to the theme store, same
+       localStorage-persistence shape) and every `<col>` here reads that same store, so a header and
+       its column's cells always share one width with no per-cell duplication. The store, not
+       component-local state, because the sort/filter/pager swaps replace this whole subtree.
 
-       Why a store and not component-local state: this whole `<div>` (colgroup + thead + tbody) is
-       exactly what the sort/filter/pager hx-get swaps replace via innerHTML (see the docstring
-       above) -- a fresh Alpine component is created on every swap, so anything held only in that
-       component's local state would reset on the next sort click. The store is a page-level
-       singleton untouched by the swap; the swapped-in `:style` bindings just re-read it, so a chosen
-       width survives sorting, filtering, paging AND (via localStorage) a reload/bookmark.
+       phaze-1cbyn: ONE row per file, at every width. This used to render each file twice -- a `<tr>`
+       here plus an `<article>` card for phones, one hidden by CSS -- which doubled the page (998 KB
+       for 50 rows in the 2026-12-14 review) and gave every control two ids. Now the same `<tr>` is a
+       table row when the workspace is wide enough for every column (the `files` container query in
+       assets/src/app.css) and a card below that, restyled by CSS alone. Because a CSS display change
+       can strip table semantics in some browsers, every element carries its table role explicitly,
+       and the header row stays in the accessibility tree (visually hidden) on the card layout. Each
+       card value has a visible label (`fm-label`, aria-hidden: its column header already names it).
 
-       phaze-6ezaw: the table is `table-fixed`, NOT auto. Under auto layout the FILE cell's
-       `nowrap` makes its min-content the full path, so `truncate` never engages and the column
-       renders at the path's width whatever its `<col>` says (measured: a 440px col rendering at
-       1397px, 2392px table in a 1320px pane, every stage column behind a horizontal scroll). Fixed
-       layout takes widths from the `<col>`s, so FILE really truncates. FILE is the FLEXIBLE column: its
-       `<col>` carries no width until the operator drags it, so it absorbs whatever the fixed stage
-       columns leave (and grows on wide viewports); `xl:min-w-[1583px]` on the table is every other
-       column plus a 140px FILE floor. The stage cells stay `whitespace-nowrap`; each stage column's
-       default AND drag floor (colResize store) hold its widest content, so nothing clips. #}
-    <div x-data="colResizer()">
-        {# x-data gives the click-bound rows an Alpine scope so $dispatch('record:open') wires (CR-01);
-           the shell root has no x-data (x-data on <html> is inert). colResizer() (registered globally
-           in base.html/shell.html) additionally exposes startResize() for the header drag handles. #}
-        <div class="hidden md:block" :style="{ '--files-table-min-width': ($store.colResize.width('File') + ['Type', 'Metadata', 'Analyze', 'Tracklist', 'Propose', 'Review', 'Execute'].reduce((sum, col) => sum + $store.colResize.width(col), 0) + 216 + 113) + 'px' }">
-        {% call ui.data_table('Files and pipeline stage status', layout_class='table-fixed xl:min-w-[var(--files-table-min-width,1501px)]') %}
+       phaze-6ezaw: the table is still `table-fixed`. Under auto layout an unbreakable FILE cell's
+       min-content is the whole name, so the column grows to the name's width whatever its `<col>`
+       says and pushes every stage column behind a horizontal scroll (measured then: a 2392 px table
+       in a 1320 px pane). Fixed layout takes widths from the `<col>`s. What changed is the FILE cell
+       itself: it WRAPS (`break-words`) instead of truncating, so a 100-character set name is readable
+       in the row, and its floor is 320 px. FILE is the flexible column; every other column's default
+       and drag floor hold its widest content, so nothing clips. The table's minimum width is the sum
+       of those plus the FILE floor, and the container query switches to cards before the pane gets
+       narrower than that, so the table never needs a sideways scroll at its default widths. A column the
+       operator drags wider scrolls inside this `relative overflow-x-auto` box, never the page (phaze-mrg1c). #}
+    <div x-data="colResizer()" data-files-matrix-host class="relative overflow-x-auto" :style="{ '--files-table-min-width': ($store.colResize.width('File') + ['Metadata', 'Analyze', 'Tracklist', 'Propose', 'Review', 'Execute', 'Current state', 'Details'].reduce((sum, col) => sum + $store.colResize.width(col), 0)) + 'px' }">
+        {# x-data gives the click-bound rows an Alpine scope so $dispatch('record:open') wires (CR-01). #}
+        <table role="table" aria-label="Files and pipeline stage status" class="files-matrix w-full table-fixed text-left text-sm">
             <colgroup>
                 <col data-col="File" data-default-width="flex" :style="$store.colResize.widths.File ? { width: $store.colResize.width('File') + 'px' } : {}">
-                <col data-col="Type" data-default-width="72" style="width: 72px" :style="{ width: $store.colResize.width('Type') + 'px' }">
-                {% set _default_widths = {'Metadata': 164, 'Analyze': 164, 'Tracklist': 200, 'Propose': 144, 'Review': 144, 'Execute': 144} %}
-                {% for col in _stage_cols | map(attribute=0) | list %}
-                <col data-col="{{ col }}" data-default-width="{{ _default_widths[col] }}" class="hidden xl:table-column" style="width: {{ _default_widths[col] }}px" :style="{ width: $store.colResize.width('{{ col }}') + 'px' }">
+                {% for col in _stage_cols | map(attribute=0) | list + ['Current state', 'Details'] %}
+                <col data-col="{{ col }}" data-default-width="{{ _default_widths[col] }}" style="width: {{ _default_widths[col] }}px" :style="{ width: $store.colResize.width('{{ col }}') + 'px' }">
                 {% endfor %}
-                <col data-col="Current state" data-default-width="216" style="width: 216px">
-                <col data-col="Details" data-default-width="113" style="width: 113px">
             </colgroup>
-            <thead class="table-head">
-                <tr>
-                    {# phaze-cvn6.1: ONE loop over ALL EIGHT header labels -- the two real FileRecord
-                       columns and the six stage-matrix columns alike. Before this there were two
-                       loops, and the second emitted plain <th class="table-th">s unconditionally, so the six stage
-                       headers could not be sorted no matter what the contract whitelisted (see the
-                       FILES_SORT comment in routers/pipeline.py for the gap-vs-regression verdict).
-                       Collapsing them means a header's sortability is decided in exactly ONE place --
-                       sort.is_sortable(label) -- so the contract is now the single authority and a
-                       future column cannot be silently un-sortable by landing in the wrong loop.
-
-                       The stage labels come from _stage_cols so the header row and the cell loop
-                       below stay one source; FILES_SORT's labels must match them (a mismatch degrades
-                       the header to plain text rather than erroring, which is why a test asserts the
-                       two agree in both directions).
-
-                       Mirrors _file_table.html's sortable-header markup by hand (see the module
-                       docstring above for why this partial cannot include that one) -- same
-                       is_sortable() gate, same aria_sort()/url_for()/indicator() calls, same existing
-                       #files-table-view hx-target, so this introduces no new swap target and no OOB
-                       fragment. Sorting stays SERVER-SIDE: the click re-requests /pipeline/files
-                       under a new ORDER BY rather than reordering the loaded page.
-
-                       phaze-cvn6.3: the resize handle is added ONCE, after both branches (identical
-                       markup either way -- same "one place" reasoning cvn6.1 used for sortability: a
-                       column's resizability is never decided per-branch, so a future column cannot
-                       land in one arm and silently lose its handle). The handle sits INSIDE the <th class="table-th">,
-                       AFTER the sort button, so it never lands between `{{ col }}` and the caret
-                       span -- test_stage_header_labels_match_the_stage_matrix_cells anchors on that
-                       exact adjacency. #}
-                    {% for col in ['File', 'Type'] + _stage_cols | map(attribute=0) | list %}
-                    {% if sort and sort.is_sortable(col) %}
-                    <th scope="col" class="table-th relative px-3 py-2{% if col not in ['File', 'Type'] %} hidden xl:table-cell{% endif %}" aria-sort="{{ sort.aria_sort(col) }}">
-                        <button type="button"
-                                hx-get="{{ sort.url_for(col) }}"
-                                hx-target="{{ sort.contract.target }}"
-                                hx-swap="innerHTML"
-                                hx-push-url="true"
-                                class="table-th-sort">
-                            {{ col }}<span aria-hidden="true">{{ sort.indicator(col) }}</span>
-                        </button>
-                        <span class="absolute inset-y-0 right-0 z-10 w-2 shrink-0 cursor-col-resize touch-none border-r-2 border-transparent hover:border-blue-400 dark:hover:border-blue-300"
-                              role="separator" aria-orientation="vertical" aria-label="Resize {{ col }} column"
-                              data-col-resize-handle="{{ col }}" title="Drag to resize"
-                              @pointerdown="startResize($event, '{{ col }}')"></span>
+            <thead role="rowgroup" class="table-head">
+                <tr role="row">
+                    {# phaze-cvn6.1: ONE loop over every sortable header label, so a header's sortability is
+                       decided in exactly one place -- sort.is_sortable(label). Type is sorted from the
+                       "Sort by" control above: its value rides in the File cell (phaze-1cbyn), which is what
+                       frees the width the 320 px FILE floor needs. The resize handle is added once, after
+                       both branches, AFTER the sort button, so it never lands between the label and its caret. #}
+                    {% for col in ['File'] + _stage_cols | map(attribute=0) | list %}
+                    <th role="columnheader" scope="col" class="table-th relative{% if col != 'File' %} fm-stage-th{% endif %}"{% if sort and sort.is_sortable(col) %} aria-sort="{{ sort.aria_sort(col) }}"{% endif %}>
+                        {%- if sort and sort.is_sortable(col) -%}
+                        <button type="button" hx-get="{{ sort.url_for(col) }}" hx-target="{{ sort.contract.target }}" hx-swap="innerHTML" hx-push-url="true" class="table-th-sort">{{ col }}<span aria-hidden="true">{{ sort.indicator(col) }}</span></button>
+                        {%- else %}{{ col }}{% endif -%}
+                        <span class="absolute inset-y-0 right-0 z-10 w-2 cursor-col-resize touch-none border-r-2 border-transparent hover:border-blue-400 dark:hover:border-blue-300" role="separator" aria-orientation="vertical" aria-label="Resize {{ col }} column" data-col-resize-handle="{{ col }}" title="Drag to resize" @pointerdown="startResize($event, '{{ col }}')"></span>
                     </th>
-                    {% else %}
-                    <th scope="col" class="table-th relative px-3 py-2{% if col not in ['File', 'Type'] %} hidden xl:table-cell{% endif %}">
-                        {{ col }}
-                        <span class="absolute inset-y-0 right-0 z-10 w-2 shrink-0 cursor-col-resize touch-none border-r-2 border-transparent hover:border-blue-400 dark:hover:border-blue-300"
-                              role="separator" aria-orientation="vertical" aria-label="Resize {{ col }} column"
-                              data-col-resize-handle="{{ col }}" title="Drag to resize"
-                              @pointerdown="startResize($event, '{{ col }}')"></span>
-                    </th>
-                    {% endif %}
                     {% endfor %}
-                    <th scope="col" class="table-th whitespace-nowrap px-3 py-2">Current state</th>
-                    <th scope="col" class="table-th px-3 py-2"><span class="sr-only">File details</span></th>
+                    <th role="columnheader" scope="col" class="table-th">Current state</th>
+                    <th role="columnheader" scope="col" class="table-th"><span class="sr-only">File details</span></th>
                 </tr>
             </thead>
             {% set row_number = namespace(value=0) %}
             {% for agent_id, scan_root, group_rows in files_page.groups %}
-            <tbody class="divide-y divide-gray-100 dark:divide-phaze-border">
-                <tr><th scope="rowgroup" colspan="10" class="bg-gray-50 px-3 py-3 text-left text-xs font-medium text-muted dark:bg-phaze-panel">
-                    <span class="font-mono">{{ scan_root }}</span> <span class="ml-2">· {{ agent_id }}</span>
-                </th></tr>
+            <tbody role="rowgroup" class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-phaze-border dark:border-phaze-border">
+                <tr role="row"><th role="rowheader" scope="rowgroup" colspan="9" class="bg-gray-50 text-left text-xs font-medium text-muted dark:bg-phaze-panel"><span class="break-all font-mono">{{ scan_root }}</span> <span class="ml-2">· {{ agent_id }}</span></th></tr>
                 {% for row in group_rows %}
                 {% set row_number.value = row_number.value + 1 %}
-                <tr id="files-row-{{ row_number.value }}"
-                    class="cursor-pointer hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 aria-[current=true]:bg-blue-50 dark:hover:bg-white/5 dark:aria-[current=true]:bg-white/10"
-                    {{ record_row.attrs(row.file.id, row.file.original_filename) }}>
-                    {# phaze-cvn6.3: `max-w-md` retired -- the FILE column's width now comes from the
-                       `<colgroup>` above (the resizable one), so a fixed Tailwind cap would fight the
-                       operator's drag instead of enabling it. `truncate` stays: it is what turns
-                       "narrower than the path" into an ellipsis rather than a wrapped/overflowing
-                       cell, and (per the colgroup comment, `table-fixed`) the dragged width is honoured. #}
-                    {# phaze-x1qr3.9: the set glyph rides in THIS cell, not a new column -- a file
-                       WITHOUT a `set_profile` row renders this `<td>` byte-identical to before (the
-                       `{% if %}` below emits nothing), so row height and column count are unchanged
-                       for that case, matching the acceptance criterion. A file WITH one gets a 10px
-                       (`h-2.5`) strip inline after the path, in a fixed-width wrapper so the
-                       macro's `w-full` sizes to the wrapper, not the cell. #}
-                    <td data-files-density-cell style="padding-block: var(--files-cell-padding, 0.5rem)" class="truncate px-3 py-2 font-mono text-xs text-gray-900 dark:text-gray-200" title="{{ row.file.current_path }}">{{ row.filename }}{% if row.file.set_profile %} <span class="inline-block h-2.5 w-10 align-middle">{{ ui.set_glyph(row.file.set_profile, height_class='h-2.5') }}</span>{% endif %}</td>
-                    <td data-files-density-cell style="padding-block: var(--files-cell-padding, 0.5rem)" class="px-3 py-2 text-muted ">{{ row.file.file_type }}</td>
-                    {% for stage_label, key in _stage_cols %}
-                    <td data-files-density-cell style="padding-block: var(--files-cell-padding, 0.5rem)" class="hidden whitespace-nowrap px-3 py-2 text-center xl:table-cell">
-                        {# phaze-cvn6.2: pill + Retry share ONE flex row (items-center, no wrap) so a
-                           failed cell renders on the same single line as a done/in-flight/not-started
-                           cell -- previously the Retry affordance sat in its own block-level `div`
-                           BELOW the pill, forcing a second line and a taller row than its neighbours.
-                           whitespace-nowrap on the `td` (mirrored on the row's container below) plus
-                           the surrounding table's `overflow-x-auto` (see the wrapping `<div>` above)
-                           is what absorbs a genuinely narrow viewport -- the row scrolls horizontally
-                           rather than wrapping, matching the FILE column's own no-wrap contract. #}
-                        {% if key == 'tracklist' %}
-                        {# phaze-o71bf: the lookup outcome, not the bare bucket -- "not found" and "not
-                           eligible" share the skipped bucket but mean different things to the operator. #}
+                <tr role="row" id="files-row-{{ row_number.value }}" class="cursor-pointer hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 aria-[current=true]:bg-blue-50 dark:hover:bg-white/5 dark:aria-[current=true]:bg-white/10" {{ record_row.attrs(row.file.id, row.file.original_filename) }}>
+                    {#- The file path crosses the DB->render trust boundary: always autoescaped. The set glyph
+                        (phaze-x1qr3.9) rides in this cell, never a column of its own. -#}
+                    <td role="cell" class="fm-name" title="{{ row.file.current_path }}"><span class="block break-words font-mono text-xs text-gray-900 dark:text-gray-200">{{ row.filename }}</span><span class="mt-0.5 flex items-center gap-2 text-[11px] uppercase tracking-wide text-muted"><span class="sr-only">Type </span>{{ row.file.file_type }}{% if row.file.set_profile %} <span class="inline-block h-2.5 w-10">{{ ui.set_glyph(row.file.set_profile, height_class='h-2.5') }}</span>{% endif %}</span></td>
+                    {% for stage_label, key in _stage_cols -%}
+                    <td role="cell" class="fm-stage"><span class="fm-label" aria-hidden="true">{{ stage_label }}</span>
+                        {%- if key == 'tracklist' -%}
+                        {#- phaze-o71bf: the lookup outcome, not the bare bucket. -#}
                         {% with bucket=row.buckets[key], stage_applicable=row.stage_applicability[key], pill_variant='glyph' %}{% include "pipeline/partials/_tracklist_pill.html" %}{% endwith %}
-                        {% else %}
-                        {% with file_id=row.file.id, bucket=row.buckets[key], stage_applicable=row.stage_applicability[key], surface='table', oob=false %}{% include "pipeline/partials/_files_stage_control.html" %}{% endwith %}
-                        {% endif %}
+                        {%- else -%}
+                        {% with file_id=row.file.id, bucket=row.buckets[key], stage_applicable=row.stage_applicability[key], oob=false %}{% include "pipeline/partials/_files_stage_control.html" %}{% endwith %}
+                        {%- endif -%}
                     </td>
-                    {% endfor %}
-                    <td data-files-density-cell style="padding-block: var(--files-cell-padding, 0.5rem)" class="px-3 py-2 whitespace-nowrap"><span id="files-current-status-{{ row.file.id }}" class="block whitespace-normal">{% with buckets=row.buckets, missing=row.file.missing_at, stage_applicability=row.stage_applicability %}{% include "pipeline/partials/_files_current_status.html" %}{% endwith %}</span></td>
-                    <td data-files-density-cell style="padding-block: var(--files-cell-padding, 0.5rem)" class="px-3 py-2 text-right">{{ details_button(row) }}</td>
+                    {% endfor -%}
+                    <td role="cell" class="fm-state"><span class="fm-label" aria-hidden="true">Current state</span><span id="files-current-status-{{ row.file.id }}" class="block">{% with buckets=row.buckets, missing=row.file.missing_at, stage_applicability=row.stage_applicability, failure_reasons=row.failure_reasons %}{% include "pipeline/partials/_files_current_status.html" %}{% endwith %}</span></td>
+                    <td role="cell" class="fm-details">{{ details_button(row) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
             {% endfor %}
-        {% endcall %}
-        </div>
-        <div class="grid gap-3 px-4 py-3 md:hidden" role="list" aria-label="Files and pipeline stage status">
-            {% for agent_id, scan_root, group_rows in files_page.groups %}
-            <h2 class="break-all py-2 text-xs text-muted"><span class="font-mono">{{ scan_root }}</span> · {{ agent_id }}</h2>
-            {% for row in group_rows %}
-            <article data-files-density-card style="padding-block: var(--files-card-padding, 0.75rem)" class="min-w-0 cursor-pointer rounded-lg border border-gray-200 bg-white p-3 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-phaze-border dark:bg-phaze-panel dark:hover:bg-white/5"
-                     role="listitem" {{ record_row.attrs(row.file.id, row.file.original_filename) }}>
-                <div class="flex items-start justify-between gap-3">
-                    <div class="min-w-0">
-                        {# phaze-5x8za: same glyph, same reuse, as the desktop cell above (line ~254)
-                           -- a file WITHOUT a `set_profile` row renders this `<h2>` byte-identical to
-                           before (implementer decision, recorded on the bead: the mobile card view
-                           should carry the glyph for parity with the desktop table, Changes Review
-                           and the palette Files group -- every other Files surface shows it, and the
-                           card already has `row.file.set_profile` eager-loaded by `get_files_page`,
-                           so this is free). #}
-                        <h2 class="truncate font-mono text-xs font-semibold text-gray-900 dark:text-gray-100" title="{{ row.file.current_path }}">{{ row.filename }}{% if row.file.set_profile %} <span class="inline-block h-2.5 w-10 align-middle">{{ ui.set_glyph(row.file.set_profile, height_class='h-2.5') }}</span>{% endif %}</h2>
-                        <p class="mt-1 text-xs uppercase tracking-wide text-muted ">{{ row.file.file_type }}</p>
-                    </div>
-                </div>
-                <div style="padding-block: var(--files-card-padding, 0.75rem)" class="mt-3 border-y border-gray-100 py-3 dark:border-phaze-border">
-                    <p class="mb-1.5 font-jura text-[10px] uppercase tracking-[0.18em] text-muted ">Current state</p>
-                    <span id="files-mobile-current-status-{{ row.file.id }}" class="block whitespace-normal">{% with buckets=row.buckets, missing=row.file.missing_at, stage_applicability=row.stage_applicability %}{% include "pipeline/partials/_files_current_status.html" %}{% endwith %}</span>
-                </div>
-                <details style="padding-block: var(--files-cell-padding, 0.5rem)" class="group border-b border-gray-100 py-2 dark:border-phaze-border">
-                    <summary class="cursor-pointer rounded text-xs font-semibold text-info focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ">Stage details</summary>
-                    <dl class="mt-3 grid gap-2">
-                        {% for stage_label, key in _stage_cols %}
-                        <div class="flex items-center justify-between gap-3">
-                            <dt class="text-xs text-gray-600 dark:text-gray-300">{{ stage_label }}</dt>
-                            <dd>{% if key == 'tracklist' %}{% with bucket=row.buckets[key], stage_applicable=row.stage_applicability[key] %}{% include "pipeline/partials/_tracklist_pill.html" %}{% endwith %}{% else %}{% with file_id=row.file.id, bucket=row.buckets[key], stage_applicable=row.stage_applicability[key], surface='mobile', oob=false %}{% include "pipeline/partials/_files_stage_control.html" %}{% endwith %}{% endif %}</dd>
-                        </div>
-                        {% endfor %}
-                    </dl>
-                </details>
-                <div class="mt-3">{{ details_button(row, true) }}</div>
-            </article>
-            {% endfor %}
-            {% endfor %}
-        </div>
+        </table>
     </div>
     {% endif %}
     {# phaze-3db8: the pager lives OUTSIDE the rows-present/empty-state guard above, matching

@@ -41,7 +41,7 @@ async def test_rows_and_details_controls_share_one_guarded_record_activation_con
     await session.commit()
 
     body = (await client.get("/pipeline/files", headers={"HX-Request": "true"})).text
-    row_start = body[body.index('<tr id="files-row-1"') : body.index(">", body.index('<tr id="files-row-1"'))]
+    row_start = body[body.index('<tr role="row" id="files-row-1"') : body.index(">", body.index('<tr role="row" id="files-row-1"'))]
 
     assert f'hx-get="/record/{file.id}"' in row_start
     assert 'hx-target="#record-body"' in row_start
@@ -50,26 +50,28 @@ async def test_rows_and_details_controls_share_one_guarded_record_activation_con
     assert "cursor-pointer" in row_start
     assert "event.target.closest" in row_start
     assert "event.target===this" in row_start
-    # Desktop row + its Details button + compact card + its Details button all use the same URL.
-    assert body.count(f'hx-get="/record/{file.id}"') == 4
-    assert body.count('aria-label="Open details for example.mp3"') == 4
+    # phaze-1cbyn: one rendering per file -- the row and its Details button both use the same URL.
+    assert body.count(f'hx-get="/record/{file.id}"') == 2
+    assert body.count('aria-label="Open details for example.mp3"') == 2
     assert "$dispatch(&#39;record:open&#39;, { el: $el })" in body or "$dispatch('record:open', { el: $el })" in body
 
 
 @pytest.mark.asyncio
-async def test_compact_layout_uses_cards_and_progressive_stage_disclosure(client: AsyncClient, session: AsyncSession) -> None:
+async def test_compact_layout_restyles_the_one_row_with_labeled_values(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-1cbyn: no second card copy. The one row is a card on a narrow pane (app.css container query),
+    every value on it labeled, and every stage shown -- nothing hidden behind a disclosure."""
     session.add(_make_file())
     await session.commit()
 
     body = (await client.get("/pipeline/files", headers={"HX-Request": "true"})).text
 
-    assert 'class="hidden md:block"' in body
-    assert 'class="grid gap-3 px-4 py-3 md:hidden"' in body
-    assert 'class="min-w-0 cursor-pointer rounded-lg border' in body
-    assert "Stage details</summary>" in body
-    assert "hidden whitespace-nowrap px-3 py-2 text-center xl:table-cell" in body
-    for label in ("Metadata", "Analyze", "Propose", "Review", "Execute"):
-        assert f">{label}<" in body
+    assert "data-files-matrix-host" in body
+    assert 'class="files-matrix ' in body
+    assert "<article" not in body
+    assert "Stage details</summary>" not in body
+    assert body.count('class="fm-stage"') == 6
+    for label in ("Metadata", "Analyze", "Tracklist", "Propose", "Review", "Execute", "Current state"):
+        assert f'<span class="fm-label" aria-hidden="true">{label}</span>' in body
     for abbreviation in (">Meta<", ">Prop<", ">Appr<", ">Exec<"):
         assert abbreviation not in body
 
@@ -81,8 +83,9 @@ async def test_current_actionable_state_is_visible_in_table_and_card(client: Asy
 
     body = (await client.get("/pipeline/files", headers={"HX-Request": "true"})).text
 
-    assert body.count("Current state") >= 3
-    assert body.count('aria-label="Metadata: not started"') >= 2
+    # The header, plus the card label of the one row (phaze-1cbyn: one rendering per file).
+    assert body.count(">Current state<") == 2
+    assert body.count('aria-label="Metadata: not started"') == 1
 
 
 @pytest.mark.asyncio
@@ -181,10 +184,10 @@ async def test_untouched_stage_scope_matches_files_and_record_without_hiding_ski
     record = BeautifulSoup((await client.get(f"/record/{file.id}")).text, "html.parser")
     for stage, label in [("metadata", "Metadata"), ("analyze", "Analyze"), ("propose", "Propose"), ("review", "Review"), ("apply", "Execute")]:
         suffix = "not applicable" if scoped and stage in ("metadata", "analyze") else "not started"
-        for prefix, glyph in [("files", True), ("files-mobile", False)]:
-            pill = files.select_one(f"#{prefix}-stage-pill-{stage}-{file.id} [aria-label]")
-            assert pill["aria-label"] == f"{label}: {suffix}"
-            assert (pill.get("data-status-variant") == "glyph") is glyph
+        pill = files.select_one(f"#files-stage-pill-{stage}-{file.id} [aria-label]")
+        assert pill["aria-label"] == f"{label}: {suffix}"
+        assert pill.get("data-status-variant") == "glyph"
+        assert files.select_one(f"#files-mobile-stage-pill-{stage}-{file.id}") is None
         assert record.select_one(f"#stage-pill-{stage}-{file.id} [aria-label]")["aria-label"] == f"{label}: {suffix}"
     assert (
         record.select_one(f"#stage-pill-tracklist-{file.id} [aria-label]")["aria-label"]
@@ -297,7 +300,8 @@ async def test_nonmedia_retry_oob_preserves_history_missing_and_fresh_summary(
     assert response.status_code == 200
     fresh = BeautifulSoup((await client.get("/pipeline/files", headers={"HX-Request": "true"})).text, "html.parser")
     pushed = BeautifulSoup(response.text, "html.parser")
-    for prefix in ("files", "files-mobile"):
+    assert "files-mobile-" not in response.text
+    for prefix in ("files",):
         token_id = f"{prefix}-stage-pill-{stage}-{file.id}"
         assert str(fresh.select_one(f"#{token_id} [aria-label]")) == str(pushed.select_one(f"#{token_id} [aria-label]"))
         assert "not applicable" not in pushed.select_one(f"#{token_id} [aria-label]")["aria-label"]
@@ -340,7 +344,7 @@ async def test_nonmedia_workflow_history_never_means_type_denial_or_inferred_app
     buckets = await get_file_stage_buckets(session, file.id)
     assert buckets["propose"] == buckets["review"] == "done"
     body = BeautifulSoup((await client.get("/pipeline/files", headers={"HX-Request": "true"})).text, "html.parser")
-    for prefix in ("files", "files-mobile"):
+    for prefix in ("files",):
         assert body.select_one(f"#{prefix}-stage-pill-review-{file.id} [aria-label]")["aria-label"] == "Review: done"
         summary = body.select_one(f"#{prefix}-current-status-{file.id}").get_text(" ", strip=True)
         assert "approved" not in summary.lower()
@@ -348,7 +352,8 @@ async def test_nonmedia_workflow_history_never_means_type_denial_or_inferred_app
             assert body.select_one(f"#{prefix}-stage-pill-apply-{file.id} [aria-label]")["aria-label"] == "Execute: not started"
             assert summary == "Check Changes Review and execution readiness"
         elif proposal_status == "failed":
-            assert summary == "Inspect Execute error and recovery options"
+            # phaze-1cbyn: the row says why, from the stored reason (none was stored here).
+            assert summary == "Execute failed: no error detail recorded"
             assert body.select_one(f"#{prefix}-stage-pill-apply-{file.id} [aria-label]")["aria-label"] == "Execute: failed"
         else:
             assert body.select_one(f"#{prefix}-stage-pill-apply-{file.id} [aria-label]")["aria-label"] == "Execute: done"

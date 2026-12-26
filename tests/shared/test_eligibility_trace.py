@@ -73,7 +73,7 @@ async def test_downstream_trace_names_unfinished_upstream_blocker(client: AsyncC
 
     assert response.status_code == 200
     body = response.text
-    assert "Propose — NOT eligible" in body
+    assert "Propose: not started — NOT eligible" in body
     assert "metadata not done" in body
     assert "← blocker" in body
 
@@ -114,7 +114,7 @@ async def test_enrich_stage_upstream_is_vacuously_met(client: AsyncClient, sessi
 
     assert response.status_code == 200
     body = response.text
-    assert "Metadata — eligible (in the pending set)" in body
+    assert "Metadata: not started — eligible (in the pending set)" in body
     assert "no upstream (enrich stage)" in body
 
 
@@ -135,7 +135,7 @@ async def test_skipped_upstream_unblocks_downstream_and_is_named(client: AsyncCl
 
     assert response.status_code == 200
     body = response.text
-    assert "Propose — eligible (in the pending set)" in body
+    assert "Propose: not started — eligible (in the pending set)" in body
     assert "all upstream done or skipped (metadata skipped)" in body
     assert "downstream stays gated" not in body
     assert "← blocker" not in body

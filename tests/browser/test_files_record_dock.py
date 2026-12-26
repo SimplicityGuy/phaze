@@ -173,7 +173,7 @@ async def test_the_dock_fits_beside_the_table_without_page_overflow_and_keeps_sa
     geometry = await page.evaluate(
         """() => {
             const rect = (sel) => document.querySelector(sel).getBoundingClientRect();
-            const wrapper = document.querySelector('#files-table-view .md\\\\:block .overflow-x-auto');
+            const wrapper = document.querySelector('#files-table-view [data-files-matrix-host]');
             const main = rect('main');
             const dock = rect('#record-dock');
             return {
@@ -181,6 +181,7 @@ async def test_the_dock_fits_beside_the_table_without_page_overflow_and_keeps_sa
                 bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
                 mainRight: main.right, dockLeft: dock.left, dockRight: dock.right, vw: window.innerWidth,
                 tableScrolls: wrapper.scrollWidth > wrapper.clientWidth,
+                cards: getComputedStyle(document.querySelector('#files-table-view tr[data-record-row]')).display === 'flex',
                 mainScrolls: document.querySelector('main').scrollWidth > document.querySelector('main').clientWidth + 1,
                 fileCol: window.Alpine.store('colResize').width('File'),
             };
@@ -188,9 +189,11 @@ async def test_the_dock_fits_beside_the_table_without_page_overflow_and_keeps_sa
     )
     assert geometry["docOverflow"] == 0 and geometry["bodyOverflow"] == 0, geometry
     assert geometry["mainRight"] <= geometry["dockLeft"] + 1 and geometry["dockRight"] <= geometry["vw"] + 1, geometry
-    assert geometry["tableScrolls"], f"the table should scroll by itself beside the dock: {geometry}"
+    # phaze-1cbyn: beside the dock the pane is narrower than every column's floor, so the rows read as cards
+    # (nothing to scroll); a pane wide enough for the table but not for saved wider columns scrolls the table alone.
+    assert geometry["cards"] or geometry["tableScrolls"], f"the rows neither fit as cards nor scroll by themselves: {geometry}"
     assert not geometry["mainScrolls"], f"the workspace scrolled sideways instead of only the table: {geometry}"
-    assert geometry["fileCol"] == 300
+    assert geometry["fileCol"] == 320, "a saved File width under the 320 px floor (phaze-1cbyn) reads as the floor"
     assert await page.evaluate("JSON.stringify(window.Alpine.store('colResize').widths)") == before
     assert await page.evaluate("localStorage.getItem('phaze-pipeline-col-widths')") == '{"File":300,"Metadata":200}'
 
@@ -200,7 +203,7 @@ async def test_below_xl_the_modal_owns_the_record_and_the_dock_stays_empty(page:
     first, _second = await _two_files(seed)
     await _open_files(page, width)
 
-    await page.click(f'#files-table-view .md\\:block button[hx-get="/record/{first.id}"]' if width >= 768 else _row(first.id))
+    await page.click(f'#files-table-view table.files-matrix button[hx-get="/record/{first.id}"]' if width >= 768 else _row(first.id))
     await page.wait_for_selector(f'#record-body [data-file-id="{first.id}"]')
     assert await _record_trees(page) == {"dock": 0, "modal": 1, "total": 1}
     assert await page.evaluate("!document.getElementById('record-dock').checkVisibility()")
@@ -210,7 +213,7 @@ async def test_below_xl_the_modal_owns_the_record_and_the_dock_stays_empty(page:
 async def test_crossing_xl_with_the_modal_open_leaves_no_inert_or_trap(page: Any, seed: Seeder) -> None:
     first, _second = await _two_files(seed)
     await _open_files(page, 1024)
-    await page.click(f'#files-table-view .md\\:block button[hx-get="/record/{first.id}"]')
+    await page.click(f'#files-table-view table.files-matrix button[hx-get="/record/{first.id}"]')
     await page.wait_for_selector(f'#record-body [data-file-id="{first.id}"]')
     await page.wait_for_function("() => document.querySelectorAll('[data-record-inert]').length > 0")
 
@@ -243,7 +246,7 @@ async def test_crossing_xl_with_the_dock_open_closes_it_and_leaves_no_residue(pa
     assert await page.locator(_row(first.id)).get_attribute("aria-current") is None
 
     # The next open below xl is the modal, with its trap and inert background.
-    await page.click(f'#files-table-view .md\\:block button[hx-get="/record/{first.id}"]')
+    await page.click(f'#files-table-view table.files-matrix button[hx-get="/record/{first.id}"]')
     await page.wait_for_selector(f'#record-body [data-file-id="{first.id}"]')
     assert await _record_trees(page) == {"dock": 0, "modal": 1, "total": 1}
 
@@ -355,7 +358,8 @@ async def test_selection_survives_a_files_table_swap_by_file_identity(page: Any,
     await _wait_for_dock_record(page, first.id)
 
     async with page.expect_response(lambda r: "/s/files" in r.url or "/pipeline/files" in r.url):
-        await page.click("#files-table-view th button, #files-table-view th a")
+        # Beside the dock the rows are cards and the header row is visually hidden, so re-sort from the form.
+        await page.select_option('#files-table-view select[name="sort"]', "type")
     await settled(page)
     await page.wait_for_function(
         "id => document.querySelector(`#files-table-view tr[hx-get=\"/record/${id}\"]`)?.getAttribute('aria-current') === 'true'", arg=str(first.id)
