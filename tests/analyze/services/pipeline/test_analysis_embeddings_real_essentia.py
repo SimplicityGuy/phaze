@@ -12,10 +12,10 @@ the embedding, pooled with ``np.mean(axis=0)`` exactly as ``_predict_single`` po
 
 from __future__ import annotations
 
-import gc
+import json
 import os
 from pathlib import Path
-import resource
+import subprocess
 import sys
 from typing import Any
 
@@ -124,7 +124,7 @@ def test_the_fused_classifier_is_reusable_across_buffers(wrappers: dict[str, Any
         _assert_matches_the_wrapper(_noise(seconds, seed), wrappers, fused)
 
 
-# --- memory: repeated sweeps must not grow peak RSS ----------------------------------------------------
+# --- memory: repeated sweeps must not grow the live heap ----------------------------------------------
 
 _SWEEP_WINDOWS = 6
 _SWEEP_WINDOW_SEC = 150.0  # 148 patches: three batches, the last one partial
@@ -132,55 +132,159 @@ _SWEEP_WARMUP = 1
 _SWEEP_MEASURED = 3
 # Retaining ONE padded input batch per call ([64, 1, 128, 96] float32, 3 MiB) -- the smallest leak this
 # route could have, e.g. a Pool kept alive -- is 3 batches x 6 windows x 3 sweeps = 162 MiB. The budget is
-# far under that and far over allocator noise.
+# far under that and far over the clean sweep's measured growth (below).
 _SWEEP_BUDGET_BYTES = 48 * 1024 * 1024
 
+# WHAT is measured, and why. The question is "does a fused sweep RETAIN memory", so the quantity is the
+# process's LIVE HEAP after each sweep -- bytes allocated and not yet freed -- read in a FRESH interpreter:
+#   * malloc's own in-use count (macOS ``malloc_zone_statistics`` over every zone; Linux glibc ``mallinfo2``
+#     ``uordblks + hblkhd``, all arenas plus mmapped chunks). TensorFlow's CPU allocator, essentia's C++
+#     objects (Pool storage, algorithms, a streaming network's buffers) and numpy's data all allocate here;
+#   * plus pymalloc's allocated blocks (``sys._debugmallocstats``), which malloc never sees: small Python
+#     objects live in mmap-backed arenas of their own.
+# A HIGH-WATER MARK (``ru_maxrss``, what this test used to read) cannot answer it: one sweep's transient peak
+# is ~900 MiB over a ~270 MiB live heap and lands a little higher or lower each time, so the mark ratchets up
+# with no retention at all. Measured on Apple silicon under load (load average 15-36), clean sweeps: live heap
+# +0.06 MiB over the 3 measured sweeps while ru_maxrss rose +12 to +185 MiB (the test failed 1 run in 3).
+# The CURRENT-footprint figures the cover-art harness reads do not work here either: on clean sweeps macOS
+# ``ri_phys_footprint`` swung 324-1437 MiB with no trend (falling below the pre-sweep baseline as the VM
+# compressed and swapped), ``ri_resident_size`` likewise. The live heap does not page: it is the same
+# number whether the pages are resident, compressed or swapped.
+# WHAT IT MISSES: native code that calls ``mmap`` itself, outside malloc and pymalloc, is not seen. Measured on
+# macOS: a 3 MiB anonymous mapping kept per call (54 MiB over the 3 sweeps) moved the live heap 0.1 MiB. The
+# graph itself is in malloc: a classifier kept alive per sweep grows malloc by 105.6 MiB a sweep and the process
+# footprint by 88.4 on macOS, and malloc by 104.5 and Rss by 102.8 on native arm64 Linux.
+# Do NOT re-chase Rss growth seen under amd64 EMULATION (the x86_64 image on an Apple-silicon Docker VM): there a
+# clean sweep grows Rss by ~200 MiB a sweep with the live heap flat, all of it in one mapping in the
+# translator's own address range; on native arm64 Linux the same clean sweep's Rss is flat after the first.
+_SWEEP_CHILD = """
+import ctypes, gc, json, os, sys, tempfile
+import essentia
+from phaze.services import analysis
+from phaze.services.analysis import FusedEffnetDiscogs
+from phaze.services.analysis_embeddings import embedding_of
+import numpy as np
 
-def _hwm_bytes() -> int:
-    """Whole-process peak RSS in bytes, from the kernel's high-water mark (macOS bytes, Linux KiB)."""
-    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return raw if sys.platform == "darwin" else raw * 1024
+graph, leak = sys.argv[1], sys.argv[2]
+warmup, measured, windows, window_sec = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6])
+
+def malloc_in_use():
+    if sys.platform == "darwin":
+        class Stats(ctypes.Structure):
+            _fields_ = [("blocks_in_use", ctypes.c_uint), ("size_in_use", ctypes.c_size_t),
+                        ("max_size_in_use", ctypes.c_size_t), ("size_allocated", ctypes.c_size_t)]
+        stats = Stats()
+        ctypes.CDLL(None).malloc_zone_statistics(None, ctypes.byref(stats))
+        return stats.size_in_use
+    class Mallinfo2(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_size_t) for n in
+                    ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks", "uordblks", "fordblks", "keepcost")]
+    libc = ctypes.CDLL("libc.so.6")
+    libc.mallinfo2.restype = Mallinfo2
+    info = libc.mallinfo2()
+    return info.uordblks + info.hblkhd
+
+def pymalloc_allocated():
+    with tempfile.TemporaryFile("w+") as out:
+        saved = os.dup(2)
+        os.dup2(out.fileno(), 2)
+        try:
+            sys._debugmallocstats()
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        out.seek(0)
+        for line in out:
+            if line.startswith("# bytes in allocated blocks"):
+                return int(line.split("=")[1].replace(",", ""))
+    raise RuntimeError("sys._debugmallocstats printed no pymalloc block count")
+
+retained = []
+if leak == "pool":  # every Pool the fused call builds stays alive: one padded batch per call
+    class LeakyEssentia:
+        def __getattr__(self, name):
+            return getattr(essentia, name)
+        def Pool(self):
+            pool = essentia.Pool()
+            retained.append(pool)
+            return pool
+    analysis.essentia = LeakyEssentia()
+elif leak == "pyobj":  # every call keeps a list of small Python objects, which live in pymalloc arenas
+    real_call = FusedEffnetDiscogs.__call__
+    def leaky_call(self, audio):
+        retained.append([(i, float(i)) for i in range(35_000)])
+        return real_call(self, audio)
+    FusedEffnetDiscogs.__call__ = leaky_call
+elif leak != "none" and leak != "graph":
+    raise SystemExit(f"unknown leak {leak!r}")
+
+buffers = [(np.random.default_rng(100 + i).standard_normal(int(16000 * window_sec)) * 0.1).astype(np.float32) for i in range(windows)]
+
+def sweep():
+    analysis._classifier_cache["fused-heap-probe"] = FusedEffnetDiscogs(graph)
+    if leak == "graph":  # the classifier -- graph, TF session and its allocations -- is never freed
+        retained.append(analysis._classifier_cache["fused-heap-probe"])
+    try:
+        for buf in buffers:
+            assert embedding_of(analysis._classifier_cache["fused-heap-probe"](buf)) is not None
+    finally:
+        analysis._release_classifier("fused-heap-probe")
+
+series = []
+for _ in range(warmup + measured):
+    sweep()
+    gc.collect()
+    series.append((malloc_in_use(), pymalloc_allocated()))
+assert "fused-heap-probe" not in analysis._classifier_cache
+live = [m + p for m, p in series]
+print(json.dumps({"growth": live[-1] - live[warmup - 1], "series_mib": [[round(m / 2**20, 2), round(p / 2**20, 2)] for m, p in series],
+                  "essentia": essentia.__file__}))
+"""
+
+
+def _live_heap_growth(leak: str) -> tuple[int, str]:
+    """Live-heap growth in bytes over the measured sweeps, in a fresh interpreter, plus a description for a failure message."""
+    out = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", _SWEEP_CHILD, _graph_path(), leak, *map(str, (_SWEEP_WARMUP, _SWEEP_MEASURED, _SWEEP_WINDOWS, _SWEEP_WINDOW_SEC))],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert out.returncode == 0, f"the sweep child exited {out.returncode}: {out.stderr[-3000:]}"
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    return int(result["growth"]), f"[malloc, pymalloc] MiB after each sweep {result['series_mib']}; essentia {result['essentia']}"
 
 
 @pytest.mark.integration
-def test_repeated_fused_sweeps_do_not_grow_peak_rss() -> None:
+def test_repeated_fused_sweeps_do_not_grow_the_live_heap() -> None:
     """N identical sweeps of a chunk must not cost N times one sweep's memory (the D-09 shape, for the new graph call).
 
     Each sweep is what the genre sweep does per chunk with the option on: build the classifier, run it
     over every window, keep only the pooled embedding per window, release it through the production
-    ``_release_classifier`` path. Nothing changes between sweeps, so the high-water mark may rise on the
-    first and must then hold.
+    ``_release_classifier`` path. Nothing changes between sweeps, so the live heap may settle on the
+    first and must then hold. Measured over the 3 measured sweeps: +0.02 to +0.08 MiB on macOS (Apple silicon,
+    7 runs), +0.03 MiB on Linux in the x86_64 image (emulated) and in the arm64 image (native).
     """
-    buffers = [_noise(_SWEEP_WINDOW_SEC, seed=100 + i) for i in range(_SWEEP_WINDOWS)]
-
-    def _sweep() -> list[np.ndarray]:
-        analysis_mod._classifier_cache["fused-rss-probe"] = FusedEffnetDiscogs(_graph_path())
-        try:
-            kept = []
-            for buf in buffers:
-                embedding = embedding_of(analysis_mod._classifier_cache["fused-rss-probe"](buf))
-                assert embedding is not None
-                kept.append(embedding)
-            return kept
-        finally:
-            analysis_mod._release_classifier("fused-rss-probe")
-
-    for _ in range(_SWEEP_WARMUP):
-        _sweep()
-    gc.collect()
-    settled = _hwm_bytes()
-
-    for _ in range(_SWEEP_MEASURED):
-        kept = _sweep()
-        assert len(kept) == _SWEEP_WINDOWS
-        del kept
-        gc.collect()
-
-    grew = _hwm_bytes() - settled
-    assert "fused-rss-probe" not in analysis_mod._classifier_cache
+    grew, described = _live_heap_growth("none")
     assert grew < _SWEEP_BUDGET_BYTES, (
-        f"peak RSS grew {grew / 2**20:.1f} MiB across {_SWEEP_MEASURED} identical fused sweeps "
-        f"(budget {_SWEEP_BUDGET_BYTES / 2**20:.0f} MiB): the fused EffNet call is retaining memory per call"
+        f"the live heap grew {grew / 2**20:.1f} MiB across {_SWEEP_MEASURED} identical fused sweeps "
+        f"(budget {_SWEEP_BUDGET_BYTES / 2**20:.0f} MiB): the fused EffNet call is retaining memory per call. {described}"
+    )
+
+
+# Each leak, measured by this harness over the 3 measured sweeps (growth in MiB; macOS Apple silicon /
+# Linux x86_64 image, emulated / Linux arm64 image, native):
+#   pool   -- every essentia Pool kept: 182.4-209.7 / 162.1 / 162.1
+#   graph  -- every sweep's classifier kept: 316.9 / 231.3 / 313.5
+#   pyobj  -- small Python objects kept per call (malloc alone sees 5.7 of it on macOS): 82.4-82.5 / 82.9 / 82.15
+@pytest.mark.integration
+@pytest.mark.parametrize("leak", ["pool", "graph", "pyobj"])
+def test_the_live_heap_harness_fails_a_sweep_that_retains_memory(leak: str) -> None:
+    """The positive control: the same harness, with a deliberate retention, must exceed the budget the guard holds."""
+    grew, described = _live_heap_growth(leak)
+    assert grew >= _SWEEP_BUDGET_BYTES, (
+        f"a sweep retaining memory ({leak}) grew the live heap only {grew / 2**20:.1f} MiB, under the "
+        f"{_SWEEP_BUDGET_BYTES / 2**20:.0f} MiB budget: the guard above could not have failed. {described}"
     )
 
 
