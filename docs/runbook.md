@@ -834,9 +834,18 @@ Old backups are never removed for you. Delete the ones you no longer need with `
 A restore **replaces the whole database** with the backup. Everything recorded after the backup
 leaves the live database: moves, approvals, analysis results.
 
-1. **Stop every client of the database**: `just down`, and every file-server agent stack
-   (`just down-agent` / `just down-cloud-agent` on those hosts). Agents connect to Postgres
-   directly as the SAQ broker. Restore refuses while any session is connected and names them.
+1. **Stop every client of the database, and leave `postgres` and `redis` running.** Do not use
+   `just down` here: it removes the postgres container too, and restore runs its tools inside that
+   container, so it stops with `could not read POSTGRES_USER from the postgres container`. It also
+   removes Valkey, which [After a restore](#after-a-restore) step 5 reads.
+
+   ```bash
+   docker compose -f docker-compose.yml stop api worker
+   ```
+
+   Then stop every file-server agent stack (`just down-agent` / `just down-cloud-agent` on those
+   hosts). Agents connect to Postgres directly as the SAQ broker. Restore refuses while any session
+   is connected and names them.
 2. **Restore**, then type the database name when asked (or pass it as the second argument):
 
    ```bash
@@ -847,6 +856,21 @@ leaves the live database: moves, approvals, analysis results.
    checksums or dump do not read back.
 3. **Read what it printed**, then work through [After a restore](#after-a-restore) **before starting
    the stack again**.
+
+**If postgres is not running** (a fresh host, or after `just down`), start only postgres before the
+restore. `--wait` returns once its healthcheck passes:
+
+```bash
+docker compose -f docker-compose.yml up -d --wait postgres
+```
+
+Start Valkey as well, because [After a restore](#after-a-restore) step 5 reads it:
+
+```bash
+docker compose -f docker-compose.yml up -d --wait redis
+```
+
+Start the rest of the stack only after the restore, at [After a restore](#after-a-restore) step 7.
 
 What it does, in order, with the live database untouched until the last step:
 
@@ -929,7 +953,9 @@ the backup is on disk but not in the database. Before you execute anything:
 4. **Junk reviews left executing**: follow
    [Junk-review rows stuck in executing](#junk-review-rows-stuck-in-executing). Prove where the
    file is before resetting anything.
-5. **Check that no Execute dispatch is still held in Valkey**, which a restore does not touch:
+5. **Check that no Execute dispatch is still held in Valkey**, which a restore does not touch. Valkey
+   must be running: [Restore a backup](#restore-a-backup) step 1 leaves it up, and after `just down`
+   start it as shown there:
    `docker compose exec redis redis-cli --no-auth-warning -a "$REDIS_PASSWORD" GET execdispatch:active`
    should print `(nil)`, as in [deployment.md → The `redis` service runs Valkey](deployment.md#the-redis-service-runs-valkey).
 6. **Check the agents and roles** in what restore printed, before you start the stack.
