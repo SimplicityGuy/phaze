@@ -333,5 +333,9 @@ async def test_dedupe_groups_parity(
     # so the raw ``==`` keeps its teeth on every other key.
     assert all("strictly_better" in group for group in new_groups)
     new_groups = [{k: v for k, v in group.items() if k != "strictly_better"} for group in new_groups]
+    # phaze-8p487: each file's ``current_path`` is likewise a new, additive key (the confirm step lists every
+    # copy by it). Assert it is present, then strip it too.
+    assert all("current_path" in file for group in new_groups for file in group["files"])
+    new_groups = [{**group, "files": [{k: v for k, v in file.items() if k != "current_path"} for file in group["files"]]} for group in new_groups]
 
     assert old_groups == new_groups

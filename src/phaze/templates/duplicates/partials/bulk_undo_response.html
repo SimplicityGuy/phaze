@@ -15,7 +15,10 @@
    own undo toast targets. Guarded on restored_count so a replayed Undo All (which restores nothing)
    cannot inject a second copy of a card that is already on screen. #}
 {% import "ui/primitives.html" as ui %}
-{% if restored_count and not skipped_count %}
+{% if refusals | default([]) %}
+{# phaze-8p487: refused -- a file in one of the groups changed since it was resolved. Nothing was undone. #}
+{% with reasons=refusals %}{% include "duplicates/partials/_undo_refusal.html" %}{% endwith %}
+{% elif restored_count and not skipped_count %}
 {{ ui.action_status("Undo All complete: " ~ (restored_count | thousands) ~ (" file" if restored_count == 1 else " files") ~ " restored; " ~ (skipped_count | thousands) ~ " submitted entries skipped.") }}
 {% else %}
 <p role="alert" class="text-sm text-danger">{{ restored_count | thousands }} file{{ '' if restored_count == 1 else 's' }} restored; {{ skipped_count | thousands }} submitted entries skipped. The duplicate resolutions may have changed; inspect their current state before another decision.</p>

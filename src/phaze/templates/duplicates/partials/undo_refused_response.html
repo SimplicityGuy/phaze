@@ -1,0 +1,7 @@
+{# phaze-8p487: response to a refused POST /duplicates/{hash}/undo. It replaces (outerHTML) whatever the
+   Undo form targeted -- the resolve response's "group-{hash}" placeholder, or a Resolved-tab row -- so
+   the reasons appear where the operator clicked. No Undo is offered again: it would be refused again
+   until the files are looked at. #}
+<div id="group-{{ group_hash }}" class="rounded-lg border border-red-300 p-4 dark:border-red-800">
+    {% include "duplicates/partials/_undo_refusal.html" %}
+</div>

@@ -41,7 +41,7 @@ from phaze.routers.shell.stage_maps import _EMPTY_STATE_PARTIAL, CHANGES_LIST_CO
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.routers.view_state import PAGE_SIZE_CHOICES, ListViewState
 from phaze.runtime_config import effective_settings
-from phaze.services.dedup import GROUP_PAGE_SIZE, count_duplicate_groups
+from phaze.services.dedup import GROUP_PAGE_SIZE, RESOLVED_PAGE_SIZE, count_duplicate_groups, get_resolved_groups
 from phaze.services.execution_preflight import get_execution_preflight
 from phaze.services.junk_review_page import GROUP_PAGE_SIZE as JUNK_GROUP_PAGE_SIZE, count_open_groups, list_open_groups
 from phaze.services.pagination import DEFAULT_PAGE_SIZE, clamp_page, clamp_page_size
@@ -451,6 +451,40 @@ async def _dedupe_stage_context(session: AsyncSession) -> dict[str, Any]:
     }
 
 
+async def _dedupe_resolved_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
+    """The Duplicates page's Resolved tab, ``/s/dedupe?view=resolved&page=N`` (phaze-8p487).
+
+    Resolved groups are read from the ``dedup_resolution`` markers (``services/dedup.get_resolved_groups``),
+    so they are listed after a reload, newest first, ``RESOLVED_PAGE_SIZE`` keepers per page. Each row's
+    Undo posts to the existing ``/duplicates/{hash}/undo`` with the same payload the resolve toast carries.
+    ``dedupe_resolved`` is ``None`` when the read failed, which the tab shows as "could not be read".
+    """
+    try:
+        page = clamp_page(int(request.query_params.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    resolved = await get_resolved_groups(session, limit=RESOLVED_PAGE_SIZE, offset=(page - 1) * RESOLVED_PAGE_SIZE)
+    if resolved is None:
+        subcount = "Resolved duplicate groups could not be read"
+    else:
+        shown, total = len(resolved["groups"]), resolved["total"]
+        first = (page - 1) * RESOLVED_PAGE_SIZE + 1
+        noun = "group" if total == 1 else "groups"
+        if shown >= total:
+            subcount = f"{total:,} resolved {noun} · newest first"
+        elif shown:
+            subcount = f"Showing {first:,} to {first + shown - 1:,} of {total:,} resolved {noun} · newest first"
+        else:
+            subcount = f"{total:,} resolved {noun} · none on this page"
+    return {
+        "dedupe_view": "resolved",
+        "dedupe_resolved": resolved,
+        "dedupe_resolved_page": page,
+        "dedupe_resolved_page_size": RESOLVED_PAGE_SIZE,
+        "dedupe_subcount": subcount,
+    }
+
+
 async def _junk_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
     """The Junk review stage: one page of open content groups -- awaiting a decision or the quarantine run (phaze-l1j35).
 
@@ -585,7 +619,9 @@ _STAGE_CONTEXT_BUILDERS: dict[str, Callable[[Request, AsyncSession, str], Awaita
     "move": lambda request, session, _stage: build_changes_review_context(request, session),
     "tagwrite": lambda request, session, _stage: build_changes_review_context(request, session),
     "propose": lambda request, session, _stage: build_propose_list_context(request, session),
-    "dedupe": lambda _request, session, _stage: _dedupe_stage_context(session),
+    "dedupe": lambda request, session, _stage: (
+        _dedupe_resolved_stage_context(request, session) if request.query_params.get("view") == "resolved" else _dedupe_stage_context(session)
+    ),
     "junk": lambda request, session, _stage: _junk_stage_context(request, session),
     "cue": lambda _request, session, _stage: _cue_stage_context(session),
     "apply": lambda request, session, _stage: _apply_stage_context(request, session),

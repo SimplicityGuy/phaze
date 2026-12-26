@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import structlog
 
 from phaze.services.bitrate import bps_to_kbps
+from phaze.services.dedupe_wording import DEDUPE_WORDS
 from phaze.utils.humanize import format_count
 
 
@@ -62,6 +63,8 @@ def build_dupe_group_card(group: dict[str, Any]) -> dict[str, Any]:
                 "id": file["id"],
                 "name": Path(file["original_path"]).name,
                 "path": file["original_path"],
+                # phaze-8p487: the full path the file is at now; the confirm step lists every copy by it.
+                "current_path": file.get("current_path") or file["original_path"],
                 "quality": _format_quality(file),
                 "duration": file.get("duration"),
                 "tag_label": file.get("tag_label", "None"),
@@ -82,8 +85,8 @@ def dedupe_subcount_text(rendered: int | None, total: int) -> str:
         return f"Showing {format_count(None)} of {format_count(total)} duplicate groups · the group list could not be read"
     if rendered >= total:
         noun = "group" if total == 1 else "groups"
-        return f"{format_count(total)} duplicate {noun} · pick the keeper, others archived"
-    return f"Showing {format_count(rendered)} of {format_count(total)} duplicate groups · pick the keeper, others archived"
+        return f"{format_count(total)} duplicate {noun} · pick the keeper, others {DEDUPE_WORDS['past']}"
+    return f"Showing {format_count(rendered)} of {format_count(total)} duplicate groups · pick the keeper, others {DEDUPE_WORDS['past']}"
 
 
 class SqlDedupeReviewReader:

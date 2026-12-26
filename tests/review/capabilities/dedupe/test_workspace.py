@@ -77,7 +77,10 @@ async def test_dedupe_auto_keep_submits_rendered_group_hashes(
 
     assert 'hx-post="/duplicates/review-all"' in body
     assert 'hx-post="/duplicates/resolve-all"' not in body, "the workspace action must not commit before review"
-    assert '"page"' not in body, "AUTO-KEEP must not carry a page/page_size re-derivation"
+    # phaze-8p487: scoped to the AUTO-KEEP button -- the Open/Resolved tab strip's aria-current="page" is not a page re-derivation.
+    auto_keep = re.search(r'<button[^>]*hx-post="/duplicates/review-all"[^>]*>', body)
+    assert auto_keep is not None
+    assert '"page"' not in auto_keep.group() and "hx-vals" not in auto_keep.group(), "AUTO-KEEP must not carry a page/page_size re-derivation"
     assert '"page_size"' not in body
     assert 'hx-include="#dedupe-group-hash-inputs"' in body, "AUTO-KEEP must pull the rendered group hashes via hx-include"
     assert f'<input type="hidden" name="group_hashes" value="{sha}">' in body, "the rendered group's hash must be submittable"

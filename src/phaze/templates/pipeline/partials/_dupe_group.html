@@ -35,14 +35,14 @@
                 <span class="col-start-2 flex flex-wrap items-start gap-2 sm:col-start-3 sm:row-start-1">
                     {% if f.keeper %}{% if group.strictly_better %}{{ ui.status_badge("Recommendation", "highest quality", "success", "✓") }}{% else %}{{ ui.status_badge("Recommendation", "tie: " ~ group.rationale, "neutral", "=") }}{% endif %}{% endif %}
                     <span x-show="selected === '{{ f.id }}'" class="font-jura text-[10px] uppercase tracking-wider text-ok ">pending keeper</span>
-                    <span x-show="selected !== '{{ f.id }}'" class="font-jura text-[10px] uppercase tracking-wider text-muted ">will archive</span>
+                    <span x-show="selected !== '{{ f.id }}'" class="font-jura text-[10px] uppercase tracking-wider text-muted ">{{ dedupe_words.pending_badge }}</span>
                 </span>
             </label>
             {% endfor %}
         </div>
     </fieldset>
     <div class="mt-4 flex flex-col gap-2 border-t border-gray-200 pt-3 sm:flex-row sm:items-center sm:justify-between dark:border-phaze-border">
-        <p class="text-xs text-muted ">Review {{ (group.count - 1) | thousands }} {{ 'copy' if group.count == 2 else 'copies' }} to archive; keep the selected copy. Nothing is archived until confirmation.</p>
+        <p class="text-xs text-muted ">Review {{ (group.count - 1) | thousands }} {{ 'copy' if group.count == 2 else 'copies' }} to {{ dedupe_words.verb }}; keep the selected copy. Nothing is {{ dedupe_words.past }} until confirmation.</p>
         {# phaze-tckiy: no method/action -- a click before htmx has processed this form falls
            through to a native GET and the keeper decision is silently never staged, which reads as an
            ordinary page reload. `disabled` + `data-hx-guard`; released by shell.html's htmx:load

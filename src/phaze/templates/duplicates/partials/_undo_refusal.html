@@ -1,0 +1,9 @@
+{# phaze-8p487: why an undo was refused. `reasons` comes from services/dedup.py _change_reasons -- one
+   line per file that changed since its group was resolved. Shared by the refused single undo, the
+   refused bulk undo and the Resolved tab, so all three say the same thing. #}
+<div role="alert" class="text-sm text-danger">
+    <p class="font-medium">{{ refusal_heading | default("Undo refused. Nothing was changed, because a file in this group changed after it was resolved:") }}</p>
+    <ul class="mt-1 list-disc space-y-1 pl-5">
+        {% for reason in reasons %}<li class="break-all">{{ reason }}</li>{% endfor %}
+    </ul>
+</div>
