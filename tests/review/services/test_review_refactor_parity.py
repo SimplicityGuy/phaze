@@ -188,7 +188,14 @@ _REMOVED_SINCE_PRE_REFACTOR = {"current_path"}
 # accidental drop of the field still fails loudly. Add to this set ONLY for a field that is new,
 # additive, and recorded on a bead -- never to paper over a real divergence.
 # phaze-vssr1 separates generated confidence warnings from other reasons for live slider copy.
-_ADDED_SINCE_PRE_REFACTOR = {"set_profile", "other_warnings", "violations"}  # violations: phaze-vecbf
+_ADDED_SINCE_PRE_REFACTOR = {
+    "set_profile",
+    "other_warnings",
+    "violations",
+    "reason",
+    "extension_change",
+    "destination_display",
+}  # phaze-5xnfk: reason, extension_change, destination_display
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:

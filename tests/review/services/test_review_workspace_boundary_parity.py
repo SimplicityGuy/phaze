@@ -56,21 +56,22 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert actual.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     # phaze-vecbf: the additive violations channel is empty for these valid destinations.
     assert all(row["violations"] == [] for row in actual.rows)
-    original_rows = [{key: value for key, value in row.items() if key not in {"other_warnings", "violations"}} for row in actual.rows]
+    original_rows = [
+        {key: value for key, value in row.items() if key not in {"other_warnings", "violations", "reason", "extension_change", "destination_display"}}
+        for row in actual.rows
+    ]
     assert actual._replace(rows=original_rows) == expected
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
     absent_page = await review.get_changes_review_page(session, status="needs_review", page=1, page_size=1)
     assert absent_page.rows[0]["id"] == absent.id
-    assert absent_page.rows[0]["other_warnings"] == [
-        "No destination change; the file will be renamed in its current directory.",
-        "Operator-visible reason.",
-    ]
+    # phaze-5xnfk: the reason is its own field ("Why"), never a warning.
+    assert absent_page.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     assert absent_page.rows[0]["warnings"] == [
         "Confidence unavailable; individual review required.",
         "No destination change; the file will be renamed in its current directory.",
-        "Operator-visible reason.",
     ]
+    assert absent_page.rows[0]["reason"] == "Operator-visible reason."
 
 
 @pytest.mark.asyncio

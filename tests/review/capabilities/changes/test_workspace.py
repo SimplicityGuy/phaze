@@ -232,7 +232,7 @@ async def test_diff_row_before_after(
     rn = await client.get("/s/rename", headers={"HX-Request": "true"})
     assert rn.status_code == 200
     body = rn.text
-    assert "line-through" in body and "rose" in body and "emerald" in body
+    assert "line-through" not in body and "rose" not in body and "emerald" in body, "the old name is plain readable text"
     assert "grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]" in body
     assert "messy.mp3" in body and "Renamed.mp3" in body
     assert f'hx-patch="/proposals/{p.id}/approve"' in body

@@ -8,14 +8,17 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import selectinload
 import structlog
 
+from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
+from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_queries import Pagination, ProposalStats
+from phaze.services.review_diff import extension_change
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,9 +127,30 @@ def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, i
         warnings.append(f"Below the {threshold}% bulk-approval threshold; individual review required.")
     if proposal.proposed_path is None:
         warnings.append("No destination change; the file will be renamed in its current directory.")
-    if proposal.reason:
-        warnings.append(proposal.reason)
     return warnings
+
+
+def proposal_reason(proposal: RenameProposal) -> str | None:
+    """Why the proposer suggested this change: evidence for it, shown as "Why", never as a caution (phaze-5xnfk)."""
+    return proposal.reason or None
+
+
+async def agent_scan_roots(session: AsyncSession, agent_ids: set[str]) -> dict[str, list[str]]:
+    """Each agent's configured scan roots, for naming the root a destination lands under."""
+    if not agent_ids:
+        return {}
+    rows = (await session.execute(select(Agent.id, Agent.scan_roots).where(Agent.id.in_(agent_ids)))).all()
+    return {row.id: list(row.scan_roots or []) for row in rows}
+
+
+def destination_display_for(proposal: RenameProposal, scan_roots: Sequence[str]) -> str:
+    """``<scan root>/<folder>/<name>`` for the row, via the one display rule the preview and Execute dialog share."""
+    return display_destination(proposal.file.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
+
+
+def extension_change_for(proposal: RenameProposal) -> tuple[str, str] | None:
+    """``(old, new)`` suffixes when this proposal changes the file's extension."""
+    return extension_change(proposal.file.original_filename, proposal.proposed_filename)
 
 
 def destination_violation_messages(proposal: RenameProposal) -> list[str]:
@@ -148,6 +172,7 @@ def _build_changes_review_row(
     proposal_review_digest: Callable[[RenameProposal], str],
     *,
     threshold: int = 90,
+    scan_roots: Sequence[str] = (),
 ) -> dict[str, Any]:
     raw_status = ProposalStatus(proposal.status)
     review_status = _REVIEW_STATUS_FOR[raw_status]
@@ -160,6 +185,9 @@ def _build_changes_review_row(
         "current_path": proposal.file.current_path,
         "proposed_filename": proposal.proposed_filename,
         "proposed_path": proposal.proposed_path,
+        "destination_display": destination_display_for(proposal, scan_roots),
+        "extension_change": extension_change_for(proposal),
+        "reason": proposal_reason(proposal),
         "confidence": proposal.confidence,
         "status": review_status,
         "raw_status": proposal.status,
@@ -251,8 +279,12 @@ class SqlChangesReviewReader:
                 )
                 proposals = (await session.execute(query)).scalars().all()
                 collision_ids = await self._get_review_collision_ids(session)
+                roots = await agent_scan_roots(session, {proposal.file.agent_id for proposal in proposals})
                 rows = [
-                    _build_changes_review_row(proposal, collision_ids, self._proposal_review_digest, threshold=threshold) for proposal in proposals
+                    _build_changes_review_row(
+                        proposal, collision_ids, self._proposal_review_digest, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ())
+                    )
+                    for proposal in proposals
                 ]
                 return ChangesReviewPage(
                     rows=rows,
