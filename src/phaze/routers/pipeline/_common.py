@@ -115,27 +115,25 @@ def _files_retry_oob(
     file_type: str | None = None,
     missing: datetime | None = None,
     history: dict[str, bool] | None = None,
+    failure_reasons: dict[str, str] | None = None,
 ) -> str:
-    """Refresh retry controls and current-state summaries on both responsive Files surfaces."""
+    """Refresh one Files row's retry control and current-state summary after a per-file retry.
+
+    phaze-1cbyn: the Files table renders each file once, so each id is pushed once. ``failure_reasons``
+    (:func:`~phaze.services.pipeline.files.get_file_failure_reasons`) keeps the pushed summary saying
+    why any still-failed stage failed, exactly as a fresh page load would.
+    """
     stage_label = _ENRICH_STAGE_LABELS[stage]
     applicability = file_stage_applicability(file_type, buckets, history)
-    controls = "".join(
-        templates.get_template("pipeline/partials/_files_stage_control.html").render(
-            file_id=file_id,
-            key=stage,
-            stage_label=stage_label,
-            bucket=buckets.get(stage, "not_started"),
-            stage_applicable=applicability[stage],
-            surface=surface,
-            oob=True,
-        )
-        for surface in ("table", "mobile")
+    control = templates.get_template("pipeline/partials/_files_stage_control.html").render(
+        file_id=file_id,
+        key=stage,
+        stage_label=stage_label,
+        bucket=buckets.get(stage, "not_started"),
+        stage_applicable=applicability[stage],
+        oob=True,
     )
     current = templates.get_template("pipeline/partials/_files_current_status.html").render(
-        buckets=buckets, missing=missing, stage_applicability=applicability
+        buckets=buckets, missing=missing, stage_applicability=applicability, failure_reasons=failure_reasons or {}
     )
-    summaries = "".join(
-        f'<span id="{prefix}-current-status-{file_id}" class="block whitespace-normal" hx-swap-oob="true">{current}</span>'
-        for prefix in ("files", "files-mobile")
-    )
-    return controls + summaries
+    return control + f'<span id="files-current-status-{file_id}" class="block" hx-swap-oob="true">{current}</span>'

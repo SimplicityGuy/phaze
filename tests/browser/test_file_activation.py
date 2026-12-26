@@ -59,7 +59,7 @@ async def test_files_row_keyboard_and_details_button_share_one_opener_contract(p
     await _wait_for_record(page, target.id)
     await _close_and_expect_opener(page, row)
 
-    details = f'#files-table-view .md\\:block button[hx-get="/record/{target.id}"]'
+    details = f'#files-table-view table.files-matrix button[hx-get="/record/{target.id}"]'
     await _record_request_counter(page, target.id)
     async with swap_settles(page):
         await page.click(details)

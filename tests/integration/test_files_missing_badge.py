@@ -44,7 +44,7 @@ def _file(name: str, *, missing: bool) -> FileRecord:
 
 def _status_cells(body: str, file_id: uuid.UUID) -> list[str]:
     soup = BeautifulSoup(body, "html.parser")
-    return [str(soup.select_one(f"#{prefix}-current-status-{file_id}")) for prefix in ("files", "files-mobile")]
+    return [str(cell) for cell in soup.select(f'[id="files-current-status-{file_id}"]')]
 
 
 async def test_a_missing_row_reads_missing_and_a_present_row_keeps_its_stage_summary(client: AsyncClient, session: AsyncSession) -> None:
@@ -56,7 +56,7 @@ async def test_a_missing_row_reads_missing_and_a_present_row_keeps_its_stage_sum
 
     gone_cells = _status_cells(body, gone.id)
     here_cells = _status_cells(body, here.id)
-    assert len(gone_cells) == len(here_cells) == 2, "the desktop row and the mobile card both carry the cell"
+    assert len(gone_cells) == len(here_cells) == 1, "one rendering per file (phaze-1cbyn): the row is also the phone card"
     for cell in gone_cells:
         assert 'aria-label="File missing on disk since 2026-10-08"' in cell
         assert "<span>missing" in cell

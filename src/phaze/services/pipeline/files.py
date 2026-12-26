@@ -9,15 +9,17 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import and_, exists, false, or_, select
+from sqlalchemy import and_, exists, false, func, or_, select
 from sqlalchemy.orm import selectinload
 import structlog
 
 from phaze.enums.stage import Stage, Status
 from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisResult, AnalysisWindow
+from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
+from phaze.models.proposal import RenameProposal
 from phaze.models.scan_batch import ScanBatch
 from phaze.models.scheduling_ledger import SchedulingLedger
 from phaze.models.tracklist import Tracklist
@@ -112,6 +114,51 @@ def _stage_history_columns() -> list[ColumnElement[bool]]:
     ]
 
 
+# phaze-1cbyn: the stages whose failure has a STORED reason, in column order, and how much of it a row
+# reads. A row shows only the first line, so the query never ships a whole traceback per file.
+_FAILURE_REASON_STAGES: tuple[str, ...] = ("metadata", "analyze", "apply")
+_FAILURE_REASON_READ_CHARS = 1000
+
+
+def _failure_reason_columns() -> list[ColumnElement[str | None]]:
+    """Per-file stored failure text for metadata, analyze and execute, correlated to ``FileRecord``.
+
+    Each column is NULL unless that stage has a failure row, so it lines up with ``failed_clause``:
+    ``FileMetadata`` / ``AnalysisResult`` with ``failed_at`` set, and the latest failed ``ExecutionLog``
+    reached through the file's proposals (``execution_log`` has no ``file_id``). Propose and Review have
+    no stored reason: their only failure marker is a proposal's ``status``.
+    """
+    return [
+        select(func.left(FileMetadata.error_message, _FAILURE_REASON_READ_CHARS))
+        .where(FileMetadata.file_id == FileRecord.id, FileMetadata.failed_at.isnot(None))
+        .limit(1)
+        .scalar_subquery(),
+        select(func.left(AnalysisResult.error_message, _FAILURE_REASON_READ_CHARS))
+        .where(AnalysisResult.file_id == FileRecord.id, AnalysisResult.failed_at.isnot(None))
+        .limit(1)
+        .scalar_subquery(),
+        select(func.left(ExecutionLog.error_message, _FAILURE_REASON_READ_CHARS))
+        .join(RenameProposal, ExecutionLog.proposal_id == RenameProposal.id)
+        .where(RenameProposal.file_id == FileRecord.id, ExecutionLog.status == "failed")
+        .order_by(ExecutionLog.created_at.desc(), ExecutionLog.id.desc())
+        .limit(1)
+        .scalar_subquery(),
+    ]
+
+
+def first_line(message: str | None) -> str:
+    """The first non-blank line of a stored error, stripped; empty when nothing was recorded."""
+    for line in (message or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _failure_reasons(values: tuple[str | None, ...] | list[str | None]) -> dict[str, str]:
+    """``{stage: first line}`` for each stage that has a failure row (``None`` values are dropped)."""
+    return {stage: first_line(value) for stage, value in zip(_FAILURE_REASON_STAGES, values, strict=True) if value is not None}
+
+
 def _orphan_row_clause(stage: Stage) -> ColumnElement[bool]:
     """One stage's row-level orphaned predicate: in-flight per the CASE ladder AND orphaned_clause.
 
@@ -130,6 +177,9 @@ class FilesPageRow:
     buckets: dict[str, str]
     scan_root: str = "Unassigned scan root"
     stage_history: dict[str, bool] | None = None
+    # phaze-1cbyn: the first line of each failed stage's stored error, keyed by Stage value. A key is
+    # present only when the stage has a failure row; an empty string means no text was recorded.
+    failure_reasons: dict[str, str] = field(default_factory=dict)
 
     @property
     def stage_applicability(self) -> dict[str, bool]:
@@ -247,7 +297,7 @@ def _files_page_stmt(
     # Exactly one additional selectinload for the bounded page, including its sentinel; never N+1.
     return cast(
         "Select[*tuple[Any, ...]]",
-        select(FileRecord, *cols, *_stage_history_columns(), Agent.scan_roots, ScanBatch.configured_root)
+        select(FileRecord, *cols, *_stage_history_columns(), *_failure_reason_columns(), Agent.scan_roots, ScanBatch.configured_root)
         .join(members, members.c.id == FileRecord.id)
         .outerjoin(Agent, Agent.id == FileRecord.agent_id)
         .outerjoin(ScanBatch, ScanBatch.id == FileRecord.batch_id)
@@ -303,6 +353,7 @@ async def get_files_page(
             buckets={stage_member.value: row[idx + 1] for idx, stage_member in enumerate(_FILES_PAGE_STAGES)},
             scan_root=_scan_root(row[0].original_path, row[-2] or [], row[-1]),
             stage_history={key: bool(row[len(_FILES_PAGE_STAGES) + idx + 1]) for idx, key in enumerate(("metadata", "analyze", "tracklist"))},
+            failure_reasons=_failure_reasons(row[len(_FILES_PAGE_STAGES) + 4 : len(_FILES_PAGE_STAGES) + 4 + len(_FAILURE_REASON_STAGES)]),
         )
         for row in page_rows
     ]
@@ -334,6 +385,21 @@ async def get_file_stage_buckets(session: AsyncSession, file_id: uuid.UUID, *, h
     if history is not None:
         history.update({key: bool(row[len(_FILES_PAGE_STAGES) + idx]) for idx, key in enumerate(("metadata", "analyze", "tracklist"))})
     return {stage_member.value: row[idx] for idx, stage_member in enumerate(_FILES_PAGE_STAGES)}
+
+
+async def get_file_failure_reasons(session: AsyncSession, file_id: uuid.UUID) -> dict[str, str]:
+    """ONE file's ``{stage: first line of its stored error}`` -- the same columns the Files page reads.
+
+    Used where a writer re-renders a single row's current-state summary (the per-row Retry OOB), so the
+    pushed summary carries the same reasons a fresh page load would. Degrades to ``{}`` on any error.
+    """
+    try:
+        async with session.begin_nested():
+            row = (await session.execute(select(*_failure_reason_columns()).where(FileRecord.id == file_id))).one_or_none()
+    except Exception:
+        logger.warning("file_failure_reasons_degraded", file_id=str(file_id), exc_info=True)
+        return {}
+    return _failure_reasons(tuple(row)) if row is not None else {}
 
 
 # phaze-cavai: the (stage -> ledger function) pairs orphan diagnostics can explain. Exactly the two

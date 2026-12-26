@@ -23,7 +23,7 @@ from phaze.models.metadata import FileMetadata
 from phaze.routers.pipeline._common import _NO_ACTIVE_AGENT_MESSAGE, _background_tasks, _files_retry_oob, logger, router, templates
 from phaze.schemas.agent_tasks import ExtractMetadataPayload
 from phaze.services import enqueue_router
-from phaze.services.pipeline import get_file_stage_buckets, get_metadata_failed_files, get_metadata_pending_files
+from phaze.services.pipeline import get_file_failure_reasons, get_file_stage_buckets, get_metadata_failed_files, get_metadata_pending_files
 from phaze.utils.humanize import format_count
 
 
@@ -296,5 +296,14 @@ async def retry_metadata_failed_file(
     buckets = await get_file_stage_buckets(session, file_id, history=stage_history)
     ack = templates.get_template("pipeline/partials/metadata_retry_response.html").render(count=1, no_active_agent=False, toast=True)
     return HTMLResponse(
-        ack + _files_retry_oob(file_id, "metadata", buckets, file_type=file.file_type, missing=file.missing_at, history=stage_history)
+        ack
+        + _files_retry_oob(
+            file_id,
+            "metadata",
+            buckets,
+            file_type=file.file_type,
+            missing=file.missing_at,
+            history=stage_history,
+            failure_reasons=await get_file_failure_reasons(session, file_id),
+        )
     )

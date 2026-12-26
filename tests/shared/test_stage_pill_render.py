@@ -238,15 +238,17 @@ def test_namespaced_stage_oob_matches_files_and_record_variants(bucket: str) -> 
     from phaze.routers.pipeline._common import _stage_pill_oob
 
     file_id = uuid.uuid4()
-    for prefix, surface, variant in (("files-stage-pill", "table", "glyph"), ("files-mobile-stage-pill", "mobile", "word")):
-        first = _templates.env.get_template("pipeline/partials/_files_stage_control.html").render(
-            file_id=file_id, key="analyze", stage_label="Analyze", bucket=bucket, surface=surface, oob=False
-        )
-        pushed = _stage_pill_oob(file_id, "analyze", bucket, id_prefix=prefix)
-        a = BeautifulSoup(first, "html.parser").select_one("[aria-label]")
-        b = BeautifulSoup(pushed, "html.parser").select_one("[aria-label]")
-        assert str(a) == str(b)
-        assert (b.get("data-status-variant") == "glyph") == (variant == "glyph")
+    # phaze-1cbyn: the Files table renders each file once, so there is one Files surface (the glyph cell);
+    # the old phone-card copy and its `files-mobile-stage-pill` id space are gone.
+    first = _templates.env.get_template("pipeline/partials/_files_stage_control.html").render(
+        file_id=file_id, key="analyze", stage_label="Analyze", bucket=bucket, oob=False
+    )
+    pushed = _stage_pill_oob(file_id, "analyze", bucket, id_prefix="files-stage-pill")
+    a = BeautifulSoup(first, "html.parser").select_one("[aria-label]")
+    b = BeautifulSoup(pushed, "html.parser").select_one("[aria-label]")
+    assert str(a) == str(b)
+    assert b.get("data-status-variant") == "glyph"
+    assert b.get("role") == "img"
     record = BeautifulSoup(_stage_pill_oob(file_id, "analyze", bucket), "html.parser").select_one("[aria-label]")
     assert not record.has_attr("data-status-variant")
 

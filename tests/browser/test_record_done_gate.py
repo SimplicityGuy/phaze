@@ -60,7 +60,7 @@ _SET_DURATION_SEC = 7_200.0
 _EXPECTED_BPM_HI = "130"
 _EXPECTED_BPM_LO = "120"
 
-_DESKTOP_TABLE = "#files-table-view .md\\:block"
+_DESKTOP_TABLE = "#files-table-view table.files-matrix"  # phaze-1cbyn: one rendering per file
 
 # Distinguishing ``TagWriteLog.source`` values for ``_seed_two_history_rows`` -- each renders as
 # the row's trailing ``· <detail>`` text in the (closed-by-default) History list.

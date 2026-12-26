@@ -122,7 +122,15 @@ RULES = (
 )
 
 
-async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | None = None) -> list[dict[str, Any]]:
+# phaze-1cbyn: the 2026-12-14 review ran axe-core's WCAG 2 A and AA tags, not this subset, and found
+# what the subset cannot see (a role-less aria-label, a heading inside a list). A surface whose bead
+# promises "axe reports no violation" is scanned with these tags too, scoped to that surface.
+WCAG_TAGS = ("wcag2a", "wcag2aa")
+
+
+async def run_axe(
+    page: Any, *, rules: tuple[str, ...] = RULES, include: str | None = None, tags: tuple[str, ...] | None = None
+) -> list[dict[str, Any]]:
     """Run axe against ``page`` and return its violations.
 
     ``include`` scopes the scan to one selector -- useful for asserting a specific dialog or
@@ -131,6 +139,9 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
     The runner is invoked with an explicit rule list rather than by disabling rules, so adding a
     rule to :data:`RULES` is the only way to widen the gate. A scan that silently grew new rules
     would turn an unrelated change red and teach the next person to disable the check.
+
+    ``tags`` (e.g. :data:`WCAG_TAGS`) runs every rule carrying those tags instead of :data:`RULES`; use it
+    only scoped to a surface whose acceptance criterion is the full tag set.
     """
     if not await page.evaluate("() => window.axe !== undefined"):
         await page.add_script_tag(content=axe_source())
@@ -138,9 +149,9 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
 
     context = {"include": [[include]]} if include else None
     result = await page.evaluate(
-        """async ({ context, ruleIds }) => {
+        """async ({ context, ruleIds, tags }) => {
             const options = {
-                runOnly: { type: 'rule', values: ruleIds },
+                runOnly: tags ? { type: 'tag', values: tags } : { type: 'rule', values: ruleIds },
                 // Frames are opted out: this app renders none, and axe's frame handling otherwise
                 // adds an unbounded wait to every scan for no coverage.
                 iframes: false,
@@ -154,7 +165,7 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
                 count: v.nodes.length,
             }));
         }""",
-        {"context": context, "ruleIds": list(rules)},
+        {"context": context, "ruleIds": list(rules), "tags": list(tags) if tags else None},
     )
     return list(result)
 
