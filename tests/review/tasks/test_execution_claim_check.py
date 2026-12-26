@@ -36,6 +36,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchP
 from phaze.services.agent_client import AgentApiAuthError, AgentApiClientError, AgentApiServerError, PhazeAgentClient
 from phaze.services.execution_dispatch import claim_approved_proposals, release_unsent_proposals
 from phaze.tasks import execution
+from tests._execute_capability import mark_execute_capable
 from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings
 
 
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
 
 async def _seed_three_approved(session: AsyncSession, agent_id: str, root: Path) -> list[RenameProposal]:
+    await mark_execute_capable(session, agent_id)
     proposals = []
     for name in ("a", "b", "c"):
         source = root / "incoming" / f"messy_{name}.mp3"

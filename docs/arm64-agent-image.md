@@ -290,8 +290,8 @@ investigate**, not a tolerance to widen.
 
 The image is published as `ghcr.io/<owner>/phaze:<tag>-arm64` — `latest-arm64` on the
 default branch and `<version>-arm64` (e.g. `2026.8.4-arm64`) on a release tag (via
-`flavor: suffix=-arm64,onlatest=true`). The **cloud-agent Compose file** defaults to
-`${PHAZE_IMAGE_TAG:-latest}-arm64` — i.e. **`latest-arm64` unless pinned**
-([`docker-compose.cloud-agent.yml`](../docker-compose.cloud-agent.yml)). Production should
-**pin a specific `<version>-arm64`** by setting `PHAZE_IMAGE_TAG=2026.8.4` in the A1's `.env`,
-rather than tracking the moving `latest-arm64`.
+`flavor: suffix=-arm64,onlatest=true`). The **cloud-agent Compose file** pulls
+`${PHAZE_IMAGE_TAG:?…}-arm64` and has **no default**
+([`docker-compose.cloud-agent.yml`](../docker-compose.cloud-agent.yml)): it refuses to start until the A1's `.env`
+sets `PHAZE_IMAGE_TAG` to a published release (for example `PHAZE_IMAGE_TAG=2026.12.3`, which pulls
+`2026.12.3-arm64`), so the agent never tracks the moving `latest-arm64`.

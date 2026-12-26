@@ -98,8 +98,8 @@ async def test_expanded_row_spans_the_full_table_width(smoke: AsyncClient) -> No
     row = body[start : body.find("</tr>", start)]
     match = re.search(r'colspan="(\d+)"', row)
     assert match, "expected the expanded row's <td> to carry a colspan"
-    # Agent / Kind / Status / Queue / Last seen / Scan roots / Actions -- 7 columns.
-    assert int(match.group(1)) == 7
+    # Agent / Kind / Status / Package version / Queue / Last seen / Scan roots / Actions -- 8 columns.
+    assert int(match.group(1)) == 8
 
 
 @pytest.mark.asyncio

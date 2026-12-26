@@ -722,7 +722,7 @@ These are consumed by the Compose stack (`docker-compose.yml`, `docker-compose.a
 | `REDIS_PASSWORD`   | **Yes**  | (none)        | Password for `valkey-server --requirepass`. Compose fails at parse time if unset (`${REDIS_PASSWORD:?...}`). `.env.example` ships a `changeme` placeholder for dev. **Also read by `phaze.config`** (see the Core settings table above, Redis password encoding) — the api + worker services now pass it through unchanged instead of pre-assembling it into `REDIS_URL`. |
 | `REDIS_BIND_IP`    | No       | `127.0.0.1`   | Host interface to bind Redis `:6379` on. Production overrides to a LAN IP so off-host agents can connect. |
 | `CA_PATH`          | No       | `./certs`     | Host path bind-mounted read-only to `/certs` in agent containers (operator-distributed CA cert). |
-| `PHAZE_IMAGE_TAG`  | No       | `latest`      | GHCR image tag pulled by `docker-compose.agent.yml` (e.g., `2026.7.0`).      |
+| `PHAZE_IMAGE_TAG`  | Yes      | none          | GHCR release tag pulled by both agent compose files (e.g., `2026.12.3`); compose refuses to start without it. |
 
 ## Config file format
 
@@ -785,4 +785,4 @@ There are no `.env.development` / `.env.production` files; environment selection
 - **Redis exposure** — keep `REDIS_BIND_IP=127.0.0.1` in dev; set it to the app server's LAN IP in production so agents on other hosts can reach Redis.
 - **TLS SANs** — extend `PHAZE_API_TLS_SANS` with the app server's production LAN hostname / IP so agents can verify the TLS handshake.
 - **Migrations** — set `PHAZE_AUTO_MIGRATE=false` in production to run Alembic migrations manually during a maintenance window.
-- **Agent images** — `docker-compose.agent.yml` pulls `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}`; pin `PHAZE_IMAGE_TAG` (e.g., `2026.7.0`) per deployment.
+- **Agent images** — `docker-compose.agent.yml` pulls `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}`; `PHAZE_IMAGE_TAG` (e.g., `2026.12.3`) is required, with no `latest` fallback.

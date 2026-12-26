@@ -15,10 +15,12 @@ from typing import TYPE_CHECKING
 
 from bs4 import BeautifulSoup
 import pytest
+import pytest_asyncio
 
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus
+from tests._execute_capability import mark_execute_capable
 
 
 if TYPE_CHECKING:
@@ -34,6 +36,12 @@ async def _approve(session: AsyncSession, *proposals: RenameProposal) -> None:
     for proposal in proposals:
         proposal.status = ProposalStatus.APPROVED.value
     await session.commit()
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _test_fileserver_runs_execute(session: AsyncSession) -> None:
+    """``make_file``'s agent reports the pre-move claim check, so Execute would send it work (phaze-xxmru)."""
+    await mark_execute_capable(session, "test-fileserver")
 
 
 @pytest.mark.asyncio

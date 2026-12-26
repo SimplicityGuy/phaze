@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
-from phaze.constants import AGENT_LIVENESS_ALIVE_SECONDS
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.schemas.agent_tasks import CueSourceBinding
+from phaze.services.agent_capabilities import capability_is_current, lane_status
 from phaze.services.cue_generator import generate_cue_content
 from phaze.services.cue_review import cue_tracks_from_selected
 from phaze.services.local_source_import import get_selected_recording_source
@@ -48,21 +47,9 @@ async def agent_supports_selected_cue(session: AsyncSession, agent_id: str) -> b
     agent = await session.scalar(select(Agent).where(Agent.id == agent_id).execution_options(populate_existing=True))
     if agent is None or agent.revoked_at is not None:
         return False
-    status = agent.last_status or {}
-    if isinstance(status.get("lanes"), dict):
-        status = status["lanes"].get("meta", {})
     # ``lanes.meta`` is agent-written JSON: anything but an object grants nothing.
-    return isinstance(status, dict) and all(_capability_is_current(status, capability) for capability in _CUE_CAPABILITIES)
-
-
-def _capability_is_current(status: dict[str, Any], capability: str) -> bool:
-    if status.get(capability) is not True:
-        return False
-    try:
-        received = datetime.fromisoformat(status[f"{capability}_received_at"])
-        return 0 <= (datetime.now(UTC) - received).total_seconds() < AGENT_LIVENESS_ALIVE_SECONDS
-    except (KeyError, TypeError, ValueError):
-        return False
+    status = lane_status(agent.last_status or {}, "meta")
+    return status is not None and all(capability_is_current(status, capability) for capability in _CUE_CAPABILITIES)
 
 
 async def build_selected_cue_artifact(session: AsyncSession, media_id: uuid.UUID) -> SelectedCueArtifact:

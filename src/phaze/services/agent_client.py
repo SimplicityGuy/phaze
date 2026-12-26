@@ -871,16 +871,17 @@ class PhazeAgentClient:
         An absent ``effective_config`` is OMITTED from the body, never sent as ``null``: a control
         plane older than that field forbids extra keys and 422s ``"effective_config": null`` exactly
         as it would a populated one, so the core beat ``send_heartbeat`` falls back to must not
-        carry the key at all (phaze-mvq8z.20).
+        carry the key at all (phaze-mvq8z.20). An absent optional capability is omitted the same way.
         """
+        from phaze.schemas.agent_heartbeat import OPTIONAL_CAPABILITIES  # noqa: PLC0415
+
         await self._request(
             "POST",
             "/api/internal/agent/heartbeat",
             json=payload.model_dump(
                 mode="json",
                 exclude=({"effective_config"} if payload.effective_config is None else set())
-                | ({"selected_cue_v1"} if payload.selected_cue_v1 is None else set())
-                | ({"cue_write_log_v1"} if payload.cue_write_log_v1 is None else set()),
+                | {capability for capability in OPTIONAL_CAPABILITIES if getattr(payload, capability) is None},
             ),
         )
         return None

@@ -20,6 +20,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS
 from phaze.services.execution_queries import AuditLogPage
 from phaze.services.pagination import MIN_PAGE_SIZE
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -95,7 +96,7 @@ async def create_approved_proposal_for_agent(session: AsyncSession, *, agent_id:
     """
     existing = await session.get(Agent, agent_id)
     if existing is None:
-        session.add(Agent(id=agent_id, name=agent_name))
+        session.add(Agent(id=agent_id, name=agent_name, last_status=execute_capable_status()))
         await session.flush()
 
     file_id = uuid.uuid4()

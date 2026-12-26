@@ -68,16 +68,20 @@
 #     operator sets MODELS_PATH to on the host side.
 #   - CA_PATH bind mount is ro everywhere (operator-distributed CA cert).
 #
-# Image tag pinning (D-16): default `latest` is convenient for first-time
-# operators. Production should pin to a specific version tag via
-# `PHAZE_IMAGE_TAG=2026.7.0` in .env. The docker-publish.yml workflow tags both
-# `:latest` and `:<version>` on tagged releases (verified by
-# test_docker_publish_workflow_tags_both_latest_and_version).
+# Image tag pinning (D-16, phaze-xxmru): there is NO default. `docker compose`
+# refuses to start until `.env` sets `PHAZE_IMAGE_TAG` to a published release,
+# e.g. `PHAZE_IMAGE_TAG=2026.12.3`. These containers move archive files, so the
+# code that does it must be a release the operator chose, not whatever `latest`
+# pointed at when the host last pulled. Pin the same release the server runs:
+# the controller sends Execute work only to an agent whose execute lane reports
+# the pre-move claim check, and an older image never reports it. The
+# docker-publish.yml workflow tags both `:latest` and `:<version>` on tagged
+# releases (verified by test_docker_publish_workflow_tags_both_latest_and_version).
 
 services:
   # --- quick-260707-dh1: three lane workers, one image, identical command, env-only difference ---
   worker-analyze:
-    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}
+    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}
     command: uv run saq phaze.tasks.agent_worker.settings
     env_file: .env
     environment:
@@ -112,7 +116,7 @@ services:
     restart: unless-stopped
 
   worker-meta:
-    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}
+    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}
     command: uv run saq phaze.tasks.agent_worker.settings
     env_file: .env
     environment:
@@ -132,7 +136,7 @@ services:
     restart: unless-stopped
 
   worker-io:
-    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}
+    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}
     command: uv run saq phaze.tasks.agent_worker.settings
     env_file: .env
     environment:
@@ -160,7 +164,7 @@ services:
   #   docker compose -f docker-compose.agent.yml --profile drain up -d worker-drain
   # Remove it once `phaze-agent-nox` reports 0 queued + 0 active (see docs/agent-queue-lanes.md).
   worker-drain:
-    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}
+    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}
     command: uv run saq phaze.tasks.agent_worker.settings
     profiles: ["drain"]
     env_file: .env
@@ -184,7 +188,7 @@ services:
     restart: unless-stopped
 
   watcher:
-    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}
+    image: ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?set PHAZE_IMAGE_TAG to a release tag such as 2026.12.3}
     command: uv run python -m phaze.agent_watcher
     env_file: .env
     environment:

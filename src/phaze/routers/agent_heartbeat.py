@@ -34,7 +34,7 @@ from sqlalchemy.sql import func
 from phaze.database import get_session
 from phaze.models.agent import Agent
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_heartbeat import HeartbeatRequest
+from phaze.schemas.agent_heartbeat import OPTIONAL_CAPABILITIES, HeartbeatRequest
 
 
 router = APIRouter(prefix="/api/internal/agent/heartbeat", tags=["agent-internal"])
@@ -116,13 +116,14 @@ async def post_heartbeat(
     # here keeps THAT beat's stored shape byte-identical to before this bead, with no stray
     # `effective_config: null` key.
     omit_effective_config: set[str] = set() if body.effective_config is not None else {"effective_config"}
-    # Optional capabilities (selected_cue_v1; phaze-bujj6 cue_write_log_v1): absent ones are left out
-    # of storage, and each present one is stamped with its receipt time so a stale claim expires.
-    for capability in ("selected_cue_v1", "cue_write_log_v1"):
+    # Optional capabilities (selected_cue_v1; phaze-bujj6 cue_write_log_v1; phaze-xxmru execute_claim_v1):
+    # absent ones are left out of storage, and each present one is stamped with its receipt time so a
+    # stale claim expires.
+    for capability in OPTIONAL_CAPABILITIES:
         if getattr(body, capability) is None:
             omit_effective_config.add(capability)
     stored_status = body.model_dump(exclude=omit_effective_config)
-    for capability in ("selected_cue_v1", "cue_write_log_v1"):
+    for capability in OPTIONAL_CAPABILITIES:
         if getattr(body, capability) is not None:
             stored_status[f"{capability}_received_at"] = datetime.now(UTC).isoformat()
     if body.lane is None:

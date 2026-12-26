@@ -63,7 +63,14 @@ from phaze.runtime_config_agent import (
     poll_agent_runtime_config,
     rejection_backoff_ticks,
 )
-from phaze.schemas.agent_heartbeat import LAST_RELOAD_ERROR_MAX_LENGTH, EffectiveConfig, EffectiveConfigLastReload, HeartbeatRequest
+from phaze.schemas.agent_heartbeat import (
+    LAST_RELOAD_ERROR_MAX_LENGTH,
+    OPTIONAL_CAPABILITIES,
+    EffectiveConfig,
+    EffectiveConfigLastReload,
+    HeartbeatRequest,
+)
+from phaze.services.agent_capabilities import execute_lane
 from phaze.services.agent_client import AgentApiClientError, AgentApiError
 
 
@@ -286,19 +293,23 @@ async def send_heartbeat(ctx: dict[str, Any]) -> None:
         effective_config=_build_effective_config(runtime_config_store) if runtime_config_store is not None else None,
         selected_cue_v1=True if ctx.get("agent_lane") in {None, "meta"} else None,
         cue_write_log_v1=True if ctx.get("agent_lane") in {None, "meta"} else None,
+        # phaze-xxmru: this build re-checks each proposal's claim before moving its file, so the lane that
+        # runs execute jobs says so; the controller sends execute jobs only to an agent whose lane does.
+        execute_claim_v1=True if ctx.get("agent_lane") in {None, execute_lane()} else None,
     )
+    optional_fields = ("effective_config", *OPTIONAL_CAPABILITIES)
     try:
         try:
             await client.heartbeat(payload)
         except AgentApiClientError:
-            if payload.effective_config is None and payload.selected_cue_v1 is None and payload.cue_write_log_v1 is None:
+            if all(getattr(payload, field) is None for field in optional_fields):
                 raise
             # phaze-mvq8z.20: a control plane older than `effective_config` 422s every beat that
             # carries it, and agents may upgrade first. The snapshot is optional; liveness is not --
             # so re-send the core beat without it. Tried again with the snapshot on every tick, so
             # the panel fills in by itself once the control plane catches up.
             logger.warning("heartbeat: control plane rejected effective_config; re-sending the beat without it")
-            await client.heartbeat(payload.model_copy(update={"effective_config": None, "selected_cue_v1": None, "cue_write_log_v1": None}))
+            await client.heartbeat(payload.model_copy(update=dict.fromkeys(optional_fields)))
         # DEBUG only by design (PR3): the 30s cadence fires constantly, so an INFO
         # here would flood operational logs -- heartbeat liveness lives at DEBUG.
         logger.debug("heartbeat sent", agent=identity.agent_id, queue_depth=queue_depth)
