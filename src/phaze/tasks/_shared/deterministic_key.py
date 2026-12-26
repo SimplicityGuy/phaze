@@ -1,10 +1,9 @@
 """Central deterministic-key ``before_enqueue`` hook + completion ``after_process`` hook.
 
-Generalizes the Phase-32 ``process_file:<file_id>`` deterministic-key fix to the WHOLE
-pipeline, enforced at the single SAQ ``before_enqueue`` chokepoint so no call site can
-drift back to a random-uuid key (D-05, locked decision A). The 2026-06-11 queue-doubling
-incident proved that random-uuid jobs cannot dedup against a deterministic re-enqueue;
-centralizing key construction here makes every routable task schedule-safe by construction.
+Deterministic keys for the WHOLE pipeline, enforced at the single SAQ ``before_enqueue``
+chokepoint so no call site can drift back to a random-uuid key (D-05): a random-uuid job
+cannot dedup against a deterministic re-enqueue, so the queue doubles. Centralizing key
+construction here makes every routable task schedule-safe by construction.
 
 Two hooks live here:
 
@@ -18,44 +17,34 @@ Two hooks live here:
 
 The ``process_file`` builder MUST compute the IDENTICAL string the existing
 :func:`phaze.services.analysis_enqueue.process_file_job_key` produces
-(``process_file:<file_id>``), so the already-keyed path stays a no-op-equivalent
-(35-RESEARCH Q1).
+(``process_file:<file_id>``), so the already-keyed path stays a no-op-equivalent.
 
-NOTE -- ACCEPTED enqueued upward drift (plan-checker W3): this hook runs PRE-dedup, so a
+NOTE -- ACCEPTED enqueued upward drift: this hook runs PRE-dedup, so a
 duplicate-key re-enqueue that Redis dedup later no-ops STILL bumps ``enqueued``. That drift
 is ACCEPTED: ``enqueued`` is a NON-AUTHORITATIVE soft hint only -- the UI renders the
-em-dash ``-`` as the real denominator and ``get_stage_progress`` (DB-truth, 35-03) owns
+em-dash ``-`` as the real denominator and ``get_stage_progress`` (DB-truth) owns
 every rendered ``done``. Do NOT add pre-dedup detection to "fix" this.
 
-NOTE -- WHY ALL FOUR ``except Exception`` HANDLERS HERE ARE DELIBERATELY BROAD (phaze-bk9el.27).
-Reviewed one by one against the concern that a broad handler in a KEY-COMPUTING module could degrade
-to a safe-looking non-deterministic path. It cannot, and the reason is structural rather than a
-judgement call: **not one of the four is on the key path**. :func:`apply_deterministic_key` assigns
-``job.key`` unconditionally, from a pure in-memory builder, BEFORE it opens any ``try``; every handler
-below that line wraps BOOKKEEPING ONLY -- the best-effort ``enqueued`` / ``completed`` counter INCR
-(a Redis cache) and the scheduling-ledger upsert / clear (Postgres). A failure in any of them leaves
-the key exactly as computed, so the degraded state is "counter drifted" or "ledger row not written /
-not cleared", both of which the surrounding design already owns (the counter is explicitly
-NON-AUTHORITATIVE per W3 above; an unwritten or uncleared ledger row is recovered by the Plan-04
-backfill / the next recovery pass).
+NOTE -- ALL FOUR ``except Exception`` HANDLERS HERE ARE DELIBERATELY BROAD; DO NOT NARROW THEM
+(phaze-bk9el.27). None is on the key path: :func:`apply_deterministic_key` assigns ``job.key``
+unconditionally, from a pure in-memory builder, BEFORE any ``try``. Each handler wraps BOOKKEEPING
+ONLY -- the best-effort counter INCR (a Redis cache) and the scheduling-ledger upsert / clear
+(Postgres) -- so a failure degrades to "counter drifted" or "ledger row not written / not cleared",
+both owned elsewhere: the counter is non-authoritative; an unwritten ledger row is re-seeded by the
+startup backfill while its job is still queued or active; an uncleared one is removed by
+``ledger_reaper`` once its work is complete. The
+contract is T-45-03, and it is CATEGORICAL: a bookkeeping hiccup must NEVER block an enqueue or a job
+teardown. A narrowed ``except (RedisError, SQLAlchemyError)`` would turn every unanticipated failure
+(a DNS failure, a pool exhaustion of another class, a test fake) into a raise INTO SAQ's enqueue path,
+and the handles are duck-typed, so no exception taxonomy is knowable here. Each handler wraps a few
+statements, catches ``Exception`` not ``BaseException`` (cancellation still propagates), and logs
+with ``exc_info=True``.
 
-NARROWING THEM WOULD BE THE REGRESSION, not the improvement. The contract these handlers implement is
-T-45-03, and it is CATEGORICAL: a bookkeeping hiccup must NEVER block an enqueue or a job teardown.
-A narrowed ``except (RedisError, SQLAlchemyError)`` would honour that contract only for the failure
-modes someone enumerated in advance, and would convert every unanticipated one -- a DNS failure, a
-pool exhaustion that does not subclass what was named, a fake queue in a test whose handle raises
-something else entirely -- into a raise that propagates INTO SAQ's enqueue path. That is precisely the
-outcome the contract forbids, reached by way of making the code look more careful. The handles are also
-duck-typed (``getattr(job.queue, "cache_redis", None)`` / ``ledger_sessionmaker``), so no concrete
-client exception taxonomy is even knowable here. Each handler is kept narrow in the way that actually
-matters -- it wraps a few statements, catches ``Exception`` and not ``BaseException`` (so cancellation
-and ``KeyboardInterrupt`` still propagate), and logs with ``exc_info=True`` rather than swallowing.
-
-NOTE -- intent of the ``completed`` counter (plan-checker W4): :func:`increment_completed`
+NOTE -- intent of the ``completed`` counter: :func:`increment_completed`
 maintains ``phaze:pipeline:completed:<function>`` to satisfy D-02's mandate for MAINTAINED
 per-function counters. No node renders it directly (every ``done`` renders from DB-truth
-per D-03); it is a deliberate reconcile/backstop cache, NOT dead code. 35-04 documents how
-``read_counters`` feeds reconcile-on-read without overriding the DB-truth ``done``.
+per D-03); it is a deliberate reconcile/backstop cache, NOT dead code: ``read_counters`` feeds
+reconcile-on-read without overriding the DB-truth ``done``.
 """
 
 from __future__ import annotations
@@ -85,36 +74,33 @@ logger = structlog.get_logger(__name__)
 def _hash_ids(file_ids: Any) -> str:
     """Return an order-independent sha256 hex digest of a batch of ids.
 
-    ``generate_proposals`` is a batch task (35-RESEARCH Q3): its job identity is the
+    ``generate_proposals`` is a batch task: its job identity is the
     SET of ``file_ids``, not any single file. Sorting before hashing makes
     ``[A, B, C]``, ``[C, B, A]`` and ``[B, A, C]`` collapse to the SAME key, so a
     re-enqueue of the same batch dedups regardless of caller ordering. Per-file
-    idempotency lives in the proposals upsert (35-02), not in this key.
+    idempotency lives in the proposals upsert, not in this key.
     """
     joined = ",".join(sorted(str(i) for i in file_ids))
     return hashlib.sha256(joined.encode()).hexdigest()
 
 
 # Each builder maps a job's kwargs (the task payload) to the natural id that makes a re-enqueue
-# of the same logical work dedup. Natural ids VERIFIED present in each payload (35-RESEARCH Q1
-# table). MUST cover the drift-guard test's routable universe (CONTROLLER_TASKS | AGENT_TASKS)
-# minus the documented _UNKEYED_TASKS exemptions. The first entries also back
-# ``pipeline_counters.PIPELINE_FUNCTIONS`` (dashboard counters); ``s3_upload`` is keyed here for
-# scheduling-ledger dedup/re-drive (Phase 53, Plan 04) ahead of its dashboard-counter wiring,
-# which lands with the live routing seam (Phase 55).
+# of the same logical work dedup. MUST cover the drift-guard test's routable universe
+# (CONTROLLER_TASKS | AGENT_TASKS) minus the documented _UNKEYED_TASKS exemptions. The first
+# entries also back ``pipeline_counters.PIPELINE_FUNCTIONS`` (dashboard counters).
 _KEY_BUILDERS: dict[str, Callable[[dict[str, Any]], str]] = {
     "process_file": lambda k: str(k["file_id"]),
     "extract_file_metadata": lambda k: str(k["file_id"]),
     "match_tracklist_to_discogs": lambda k: str(k["tracklist_id"]),
     "match_recording_source_to_discogs": lambda k: f"{k['media_id']}:{k['expected_observation_id']}:{k['expected_selection_token']}",
     "generate_proposals": lambda k: _hash_ids(k["file_ids"]),
-    # Phase 50 (CLOUDPIPE-05): push_file:<file_id> dedup collapses a double-tick of the
+    # CLOUDPIPE-05: push_file:<file_id> dedup collapses a double-tick of the
     # bounded cloud-window staging cron to a no-op (T-50-double-enqueue).
     "push_file": lambda k: str(k["file_id"]),
-    # Phase 53 (KSTAGE-02): s3_upload:<file_id> dedup collapses a re-driven staging upload to a
-    # no-op and persists the attempt counter the Plan-04 callback re-drive loop reads.
+    # KSTAGE-02: s3_upload:<file_id> dedup collapses a re-driven staging upload to a no-op and
+    # persists the attempt counter the callback re-drive loop reads.
     "s3_upload": lambda k: str(k["file_id"]),
-    # Phase 54 (KSUBMIT-01): submit_cloud_job:<file_id> dedup collapses a double enqueue of an
+    # KSUBMIT-01: submit_cloud_job:<file_id> dedup collapses a double enqueue of an
     # already-submitting file to a no-op, mirroring s3_upload; the reconcile re-drive loop relies
     # on this key so a still-submitting file is never double-submitted.
     "submit_cloud_job": lambda k: str(k["file_id"]),
@@ -156,10 +142,10 @@ def _warn_if_payload_is_time_limited(function: str, key: str, kwargs: dict[str, 
 
     THE WRITE-SIDE HALF of the replay-safety invariant: a ``scheduling_ledger`` payload must be
     replayable at an arbitrary future time. This is the exact point where that stops being true --
-    the payload is about to become durable -- so it is where the violation is cheapest to see. The
-    2026-07-31 incident had NOTHING at this layer: 430 ``s3_upload`` rows carrying presigned URLs
-    were written, orphaned, replayed and burned into terminal ``failed`` without a single log line
-    distinguishing them from the 2,512 rows that replayed fine.
+    the payload is about to become durable -- so it is where the violation is cheapest to see.
+    Without it, rows carrying presigned URLs are written, orphaned, replayed and burned into
+    terminal ``failed`` with no log line distinguishing them from rows that replay fine
+    (``docs/design/0004-ledger-replay-safety.md``).
 
     DETECTS, never blocks. The ledger write itself is best-effort by contract (T-45-03) and an
     enqueue must never fail on a bookkeeping opinion; a producer that legitimately needs expiring
@@ -203,10 +189,9 @@ async def apply_deterministic_key(job: Job) -> None:
 
     job.key = f"{job.function}:{builder(job.kwargs or {})}"
 
-    # Best-effort enqueued counter. Phase 36: the broker is Postgres now, so the cache client
-    # is the decoupled ``cache_redis`` handle the factory attaches to the queue object (NOT
-    # ``job.queue.redis`` -- PostgresQueue has no such attribute). Degrade silently if it is
-    # absent (e.g. a test fake without a wired cache_redis).
+    # Best-effort enqueued counter. The cache client is the ``cache_redis`` handle the factory
+    # attaches to the queue object (NOT ``job.queue.redis`` -- PostgresQueue has no such attribute).
+    # Degrade silently if it is absent (e.g. a test fake without a wired cache_redis).
     try:
         redis = getattr(job.queue, "cache_redis", None)
         if redis is not None:
@@ -215,7 +200,7 @@ async def apply_deterministic_key(job: Job) -> None:
         # Counter is a cache; never block the enqueue on a Redis hiccup.
         logger.warning("pipeline enqueued-counter increment failed", function=job.function, exc_info=True)
 
-    # Phase 45 (L-01): durable scheduling-ledger WRITE at the single before_enqueue chokepoint.
+    # L-01: durable scheduling-ledger WRITE at the single before_enqueue chokepoint.
     # The DB handle hangs off the queue (symmetric with cache_redis); it is ONLY present on the
     # control-side queues (controller + per-agent router queues). On the agent worker queue (and
     # test fakes) it is absent, so this whole block degrades to a logged no-op -- the agent
@@ -267,17 +252,15 @@ async def apply_deterministic_key(job: Job) -> None:
                     job.meta[ATTEMPT_META_KEY] = epoch.isoformat()
                 await session.commit()
     except Exception:
-        # The ledger is best-effort here; a hiccup degrades to "row not written" (recovered by the
-        # Plan-04 backfill / next recovery) and must NEVER block an enqueue (T-45-03).
+        # The ledger is best-effort here; a hiccup degrades to "row not written" (re-seeded by the
+        # startup backfill while the job is still queued or active) and must NEVER block an enqueue (T-45-03).
         logger.warning("scheduling-ledger upsert failed", function=job.function, key=job.key, exc_info=True)
 
 
 async def _bump_completed_counter(job: Job) -> None:
     """Best-effort ``completed`` counter INCR for one COMPLETE job (never raises).
 
-    Extracted from :func:`increment_completed` so that hook reads as the two independent actions its
-    docstring describes. Purely a move: the guard, the handle lookup, the catch and the log line are
-    byte-equivalent to what ran inline. See the module docstring for why the catch is broad.
+    See the module docstring for why the catch is broad.
     """
     try:
         redis = getattr(job.queue, "cache_redis", None)
@@ -291,8 +274,7 @@ async def _bump_completed_counter(job: Job) -> None:
 async def _clear_ledger_entry_for(job: Job) -> None:
     """Best-effort scheduling-ledger CLEAR for one job that reached a terminal status (never raises).
 
-    Extracted from :func:`increment_completed` alongside :func:`_bump_completed_counter`; likewise a
-    pure move. The function-LOCAL import is part of what moved and is still load-bearing: it keeps
+    The function-LOCAL import is load-bearing: it keeps
     ``phaze.services.scheduling_ledger`` (and thus ``phaze.models`` / ``sqlalchemy.ext.asyncio``) out of
     this ``_shared`` module's import graph on the agent path (``test_task_split``), and it executes only
     when a control-side ``ledger_sessionmaker`` is present.
@@ -317,20 +299,19 @@ async def _clear_ledger_entry_for(job: Job) -> None:
 async def increment_completed(ctx: dict[str, Any]) -> None:
     """SAQ ``after_process`` hook -- bump ``completed`` on COMPLETE + clear the ledger on terminal.
 
-    Wired as a Worker constructor kwarg (``"after_process"``) in both worker settings dicts
-    (35-RESEARCH Q2). ``after_process`` runs in a ``finally`` after EVERY outcome, so
+    Wired as a Worker constructor kwarg (``"after_process"``) in both worker settings dicts.
+    ``after_process`` runs in a ``finally`` after EVERY outcome, so
     ``job.status`` is the authoritative terminal/non-terminal signal: ``finish()`` sets a
     terminal status, ``retry()`` sets ``Status.QUEUED``.
 
     Two best-effort actions, both gated on ``job.function in _KEY_BUILDERS`` and never raising:
 
-    1. completed-counter INCR -- only on ``Status.COMPLETE`` (preserves the Phase-35 contract).
-    2. Phase 45 (L-02, controller half) scheduling-ledger CLEAR -- on ``job.status in
-       TERMINAL_STATUSES`` {COMPLETE, FAILED, ABORTED}, NOT on a retry (Status.QUEUED). Locked
-       decision #1: a terminal ``failed`` clears the row (no poison re-queue) just like success.
-       The clear only reaches Postgres when ``ledger_sessionmaker`` is present (controller
-       worker); on the agent worker (no handle) it is a logged no-op -- agent-stage clears are
-       Plan 02's job (the control-side callback handlers).
+    1. completed-counter INCR -- only on ``Status.COMPLETE``.
+    2. L-02 scheduling-ledger CLEAR -- on ``job.status in TERMINAL_STATUSES`` {COMPLETE, FAILED,
+       ABORTED}, NOT on a retry (Status.QUEUED). A terminal ``failed`` clears the row (no poison
+       re-queue) just like success. The clear only reaches Postgres when ``ledger_sessionmaker`` is
+       present (controller worker); on the agent worker it is a logged no-op -- agent-stage clears
+       belong to the control-side callback handlers.
 
        phaze-3yln: this call is NOT an unconditional delete-by-key. ``clear_ledger_entry`` itself
        carries an ownership guard -- it no-ops when a same-key re-enqueue has already landed a
@@ -338,15 +319,14 @@ async def increment_completed(ctx: dict[str, Any]) -> None:
        clear running (SAQ re-queues a terminal key via ``ON CONFLICT (key) DO UPDATE``, so that
        interleaving is reachable). See ``phaze.services.scheduling_ledger``'s module docstring
        INVARIANT paragraph and ``clear_ledger_entry``'s own docstring for the exact guard shape;
-       this hook does not need to know about it, it just calls the (now-safe) primitive.
+       this hook just calls the primitive.
     """
     job = ctx.get("job")
     if job is None or job.function not in _KEY_BUILDERS:
         return
 
-    # phaze-bk9el.27: the two actions are independent and each owns its own never-raise guard, so the
-    # hook itself is now just the status dispatch its docstring has always described. Both remain
-    # unconditionally best-effort and neither can raise into SAQ's after_process ``finally``.
+    # The two actions are independent and each owns its own never-raise guard; neither can raise
+    # into SAQ's after_process ``finally``.
     if job.status == Status.COMPLETE:
         await _bump_completed_counter(job)
 

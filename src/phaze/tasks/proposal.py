@@ -60,14 +60,14 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
     # generate_batch is a full LLM round-trip (routinely 30-120s). A pipeline drain enqueues one job
     # per batch across the whole corpus and the controller worker runs worker_max_jobs concurrently,
     # so holding the session open here pins that many PgBouncer SESSION-mode connections
-    # idle-in-transaction for the hours the drain lasts (and holds back the vacuum xmin horizon),
-    # reproducing the documented pool-exhaustion incident. Nothing DB-side is needed between the reads
+    # idle-in-transaction for the hours the drain lasts (and holds back the vacuum xmin horizon):
+    # pool exhaustion. Nothing DB-side is needed between the reads
     # and the writes, and build_file_context returns plain dicts (no live ORM refs), so split the work
     # into two short sessions with the network I/O in between.
     #
-    # phaze-potg5: the SAME rule applies to the per-file companion read. Since phaze-6bkk it is NOT a
-    # local read -- it is a `queue.apply("read_companion_files", timeout=30, ...)` request/response
-    # job dispatched to the owning agent's meta lane. Only the DB portion that resolves WHICH agent
+    # phaze-potg5: the SAME rule applies to the per-file companion read, which is NOT a local read
+    # but a `queue.apply("read_companion_files", timeout=30, ...)` request/response job dispatched
+    # to the owning agent's meta lane. Only the DB portion that resolves WHICH agent
     # owns each companion path (`load_companion_targets`) runs inside the read session below; the
     # agent round-trip itself (`fetch_companion_contents`) is deferred to step 1b, after the session
     # has closed, exactly like the LLM call and rate-limit backoff.
@@ -148,10 +148,8 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
 
         # phaze-5fta.4: resolve each file's scene date and attach its provenance, in the SAME read
         # session (one batched store query, no extra connection). This is a no-op returning 0 --
-        # and issuing no query at all -- while `convention_date_fallback_enabled` is off. It now
-        # defaults ON (phaze-5fta.5's external validation passed and the operator enabled it), so
-        # this is the live path; setting the flag false restores the byte-identical pre-phaze-5fta
-        # behavior without a code change.
+        # and issuing no query at all -- while `convention_date_fallback_enabled` is off (it
+        # defaults ON; phaze-5fta.5).
         await annotate_date_conventions(
             session,
             files_context,
@@ -164,14 +162,13 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
         return {"batch": batch_index, "count": 0, "status": "empty"}
 
     # 1b. Fetch companion CONTENTS from each owning agent -- network I/O, deliberately AFTER the
-    #     read session above has closed (phaze-potg5), mirroring how the LLM call and rate-limit
-    #     backoff were moved out of the read session in phaze-6fvu.
+    #     read session above has closed (phaze-potg5), like the LLM call and rate-limit backoff.
     for fid, ctx_dict, by_agent in zip(valid_file_ids, files_context, companion_targets, strict=True):
         ctx_dict["companions"] = await fetch_companion_contents(by_agent, settings.llm_max_companion_chars, task_router, uuid.UUID(fid))
 
-    # 2. Rate limit via Redis counter on the DEDICATED cache-redis handle. Phase 36: the
-    # broker is Postgres now, so `ctx["queue"]` (a PostgresQueue) has no `.redis`. The
-    # control worker stashes a decoupled cache client at `ctx["redis"]` (controller.startup).
+    # 2. Rate limit via Redis counter on the DEDICATED cache-redis handle: `ctx["queue"]` (a
+    # PostgresQueue) has no `.redis`, so the control worker stashes a cache client at
+    # `ctx["redis"]` (controller.startup).
     # NO DB connection is held across this backoff loop (phaze-6fvu).
     await check_rate_limit(ctx["redis"], lambda: current().llm_max_rpm)
 
@@ -180,9 +177,8 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
     # phaze-02v1s: correlate a malformed completion with the files it cost. The service logs the
     # MODE and a content preview (it is the only layer holding the raw bytes); this layer is the
     # only one holding the batch index and the file ids, and without them the operator learns that
-    # a batch died but not which one. Re-raised unchanged -- SAQ's retry/failure handling is
-    # untouched, and this is logging only, NOT the exception handling the seam finding described as
-    # absent. `MalformedCompletionError` deliberately escapes to fail the job loudly.
+    # a batch died but not which one. Logging only, re-raised unchanged: `MalformedCompletionError`
+    # deliberately escapes to fail the job loudly.
     try:
         batch_response = await proposal_service.generate_batch(files_context, model=settings.llm_model)
     except MalformedCompletionError as exc:

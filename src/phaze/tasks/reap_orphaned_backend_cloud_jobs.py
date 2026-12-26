@@ -11,7 +11,7 @@ backend: ``KueueBackend._reap_stranded_staging`` and ``ComputeAgentBackend._reap
 there is no ``self`` left to claim it, and nothing fails loudly to say so.
 
 Measured in production (spike phaze-tch4d, 2026-09-27): 35 rows (32 ``uploaded``, 3 ``uploading``)
-carrying ``backend_id='xenolab'`` -- a backend retired well before any of the above reapers existed --
+carrying the ``backend_id`` of a backend retired well before any of the above reapers existed,
 stuck since 2026-08-08, ~7 weeks. Because ``cloud_job`` is one-row-per-``file_id``
 (``uq_cloud_job_file_id``) and :func:`phaze.services.pipeline.cloud.get_cloud_staging_candidates` only
 ever offers ``status='awaiting'`` rows, those 35 files could NEVER be re-staged to ANY backend until
@@ -19,8 +19,8 @@ their row left :data:`~phaze.services.backends.base.IN_FLIGHT` -- permanently pa
 ``LocalBackend.in_flight_count`` too (that count is ``backend_id``-scoped, so an orphaned row was never
 even counted against any live lane's cap).
 
-THE RULE (``get_why`` on this exact question returns no existing decision record -- see the bead
-comment trail; the closest precedent is followed as far as the two populations allow):
+THE RULE (no decision record covers this, and this docstring is the only place the full reasoning
+lives; the closest precedent is followed as far as the two populations allow):
 
 * **STAGING rows (`uploading` / `uploaded`) are RE-QUEUED.** These are pure S3-side objects whose only
   liveness signal is a live SAQ broker job (``s3_upload:<file_id>`` / ``submit_cloud_job:<file_id>``) --
@@ -49,9 +49,8 @@ comment trail; the closest precedent is followed as far as the two populations a
   WHICH kind of backend produced it once its registry entry is gone, so this reaper cannot tell the two
   apart and, deliberately, treats every non-staging orphan the same conservative way the existing
   Inadmissible state already treats a live operator-misconfiguration case elsewhere in this pipeline:
-  hold, alert, never spend the cap. Production currently carries ZERO such rows (the 35 measured are
-  all ``uploaded``/``uploading``), so this conservative default is not presently masking anything; if
-  a genuine SUBMITTED/RUNNING orphan ever appears, the operator remedy is to hand-verify the file is not
+  hold, alert, never spend the cap. The 2026-09-27 measurement found ZERO such rows (the 35 were all
+  ``uploaded``/``uploading``); if a genuine SUBMITTED/RUNNING orphan ever appears, the operator remedy is to hand-verify the file is not
   still executing anywhere (the retired cluster, if still reachable out-of-band) and then either spill
   it manually (``hold_awaiting_cloud``) or re-add the backend id to config, which restores normal
   reconcile coverage for exactly this row.

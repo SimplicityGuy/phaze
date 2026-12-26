@@ -1,16 +1,12 @@
 """SAQ task: write_cue_sheet -- CUE file write on the agent's media mount (phaze-6bkk).
 
-``POST /cue/{tracklist_id}/generate`` used to call ``write_cue_file`` inside the api process. Under
-DIST-01 the api container has no media mount, so ``path.open("w", ...)`` raised
-``FileNotFoundError`` on a parent directory that does not exist there -- for every CUE sheet,
-always -- behind a toast that told the operator to check filesystem permissions. The api now
-renders the CUE text (pure string work over rows it already holds) and enqueues the bytes here,
-onto the OWNING agent's ``meta`` lane, where the archive really is.
+Under DIST-01 the api container has no media mount, so it cannot write a file into the archive.
+The api renders the CUE text (pure string work over rows it already holds) and enqueues the bytes
+here, onto the OWNING agent's ``meta`` lane, where the archive really is.
 
-phaze-bujj6 (review R5 F5): no longer fire-and-forget. It used to be, on the reasoning that a CUE
-sheet's only durable artifact is the file on disk -- which left phaze's one archive write with no
-record anywhere: not which ``.cue`` files phaze added, not whether a write failed, not how many
-versions sat beside a recording. The control plane now inserts a ``cue_write_log`` row in
+phaze-bujj6: not fire-and-forget, so every archive write leaves a record of which ``.cue`` files
+phaze added, whether a write failed and how many versions sit beside a recording. The control
+plane inserts a ``cue_write_log`` row in
 ``queued`` before it enqueues this job (``services.cue_writer``), and the job reports what it did
 through ``PATCH /api/internal/agent/cue-writes/{log_id}``: ``written`` with the new path and
 version, ``noop`` when the newest CUE beside the audio already holds these exact bytes (nothing
@@ -20,10 +16,10 @@ reach the control plane raises, so SAQ retries the report rather than losing it.
 an older controller carries no ``log_id`` and reports nothing.
 
 Requires the media mount to be READ-WRITE on the meta lane (docker-compose.agent.yml) -- see
-``phaze.tasks.tag_write`` for the phaze-mwvt / phaze-au0r cross-reference.
+``phaze.tasks.tag_write`` for the test that pins it.
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy.
-Enforced by tests/shared/core/test_task_split.py (Plan 10 / D-25).
+Enforced by tests/shared/core/test_task_split.py (D-25).
 """
 
 from __future__ import annotations
@@ -102,11 +98,11 @@ def _write_sync(audio_path: Path, content: str, scan_roots: list[str]) -> tuple[
     normalizes lexically and proves nothing). Same symlink-safe resolve-then-compare the executor
     uses for its move destinations (T-26-11-S1).
 
-    phaze-pqib3 (seam C5): that resolve is also what makes the RETARGET below necessary, which is
+    phaze-pqib3: that resolve is also what makes the RETARGET below necessary, which is
     why the two sit together. ``services/selected_cue.py`` (for ``routers/cue.py::generate_selected_cue``) renders ``FILE "<basename>"`` from
     the UNRESOLVED ``current_path`` -- the only name the api can know -- while the line above then
     writes the sheet beside the RESOLVED file. For a symlink into a differently-named target the
-    sheet therefore landed in the target's directory naming the symlink, and ``FILE`` is a bare
+    sheet would land in the target's directory naming the symlink, and ``FILE`` is a bare
     name that every consumer resolves relative to the ``.cue``'s OWN directory. This function is
     the first and only place that knows both halves, so it reconciles them: the sheet names the
     file it is actually placed beside. Nothing is retargeted for a path that is its own realpath,
@@ -164,8 +160,8 @@ async def write_cue_sheet(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     logger.info("cue write started", file_id=str(payload.file_id), tracklist_id=str(payload.tracklist_id), log_id=str(payload.log_id))
 
     # phaze-9dwb: the whole blocking sequence (exists() + iterdir() version scan, compare, create,
-    # write) is ONE thread offload -- the same discipline the api used to lack. The agent's event
-    # loop runs the Phase-46 liveness heartbeat, so a hung mount must not block it.
+    # write) is ONE thread offload. The agent's event loop runs the liveness heartbeat, so a hung
+    # mount must not block it.
     replayed = _recorded_outcome(ctx, payload.log_id)
     try:
         if replayed is not None:

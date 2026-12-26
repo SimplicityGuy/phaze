@@ -15,13 +15,12 @@ authorizes deleting a source: replay also requires proposal-specific corroborati
 
 Sibling names (phaze-i2eqh).  The staging copy and the commit marker live in the
 destination directory, so the destination filesystem's NAME_MAX bounds them too.
-They used to be the destination name plus a ~53-byte suffix, so a legal 205-byte
-destination published its copy and then could not create its marker: the source
-was kept, the copy stayed, and every replay refused the copy as a foreign occupant.
-Both names are now built from fixed-length ids only (``SIDECAR_NAME_BYTES``), the
-replay still recognises a marker written under the old naming by a pre-deploy
-attempt, and ``check_destination_name_fits`` refuses a name the destination cannot
-hold before anything is written.
+Both are built from fixed-length ids only (``SIDECAR_NAME_BYTES``): a name derived
+from the destination would let a legal long destination publish its copy and then
+fail to create its marker, so every replay refuses the copy as a foreign occupant.
+The replay still recognises a marker written under the old, name-derived naming,
+and ``check_destination_name_fits`` refuses a name the destination cannot hold
+before anything is written.
 
 Liveness (phaze-3me4j).  An execute job has no wall-clock bound, only a SAQ
 heartbeat, so a multi-hour copy must keep touching its job while it works.  The
@@ -393,7 +392,7 @@ class LocalFilesystemPrimitives:
         Best-effort: a destination filesystem that cannot fsync a directory fd
         (reported by some network and FUSE mounts) must not turn every cross-fs
         move onto it into a failure.  It is logged once per directory, without
-        the path, and the move proceeds with the pre-phaze-ihje6 durability.
+        the path, and the move proceeds without the directory fsync.
         """
         fd = os.open(directory, os.O_RDONLY)
         try:

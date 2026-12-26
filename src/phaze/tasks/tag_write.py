@@ -1,18 +1,14 @@
 """SAQ task: write_file_tags -- mutagen tag write + verify on the agent, reported via HTTP (phaze-6bkk).
 
-DIST-01 gives the application server NO media mount, so the api container could never perform the
-mutagen ``save()`` that ``POST /tags/{file_id}/write`` (and ``/undo``, and the bulk submit) claimed
-to perform: ``current_path`` is a file-server path that simply does not exist inside the api
-container, and every write failed with ``[Errno 2] No such file or directory`` under a toast that
-blamed file permissions. This task is the other half of the fix -- the control plane creates the
-``tag_write_log`` row in the ``queued`` state and enqueues here, onto the OWNING agent's ``meta``
-lane (``services.tag_writer.enqueue_tag_write``), and this task does the disk work where the disk
-actually is and PATCHes the terminal outcome back.
+DIST-01 gives the application server NO media mount: ``current_path`` is a file-server path that
+does not exist inside the api container, so the api can never perform a mutagen ``save()``. The
+control plane creates the ``tag_write_log`` row in the ``queued`` state and enqueues here, onto the
+OWNING agent's ``meta`` lane (``services.tag_writer.enqueue_tag_write``); this task does the disk
+work where the disk actually is and PATCHes the terminal outcome back.
 
-Requires the media mount to be READ-WRITE on the meta lane (docker-compose.agent.yml). That is the
-same second-order constraint tracked by phaze-mwvt / phaze-au0r for ``execute_approved_batch``; the
-compose change ships with this bead, and ``tests/agents/deployment/test_agent_compose.py`` asserts
-it so the mount cannot silently regress to ``:ro`` and re-break every write.
+Requires the media mount to be READ-WRITE on the meta lane (docker-compose.agent.yml);
+``tests/agents/deployment/test_agent_compose.py`` asserts it so the mount cannot silently regress
+to ``:ro`` and break every write.
 
 phaze-2xg8n: ``payload.file_path`` (``FileRecord.current_path``) is agent-supplied -- upserted from
 wire input via ``POST``/``PATCH /agent/files`` -- and this task performs a full mutagen rewrite of
@@ -31,13 +27,13 @@ captured snapshot independent of which attempt's write or callback actually comp
 
 phaze-2zeu0: the write rewrites the file's BYTES, so the file's sha256 changes and
 ``FileRecord.sha256_hash`` -- written once at ingest and never refreshed -- goes stale, permanently
-breaking every consumer that verifies bytes against it. The result callback now carries the
+breaking every consumer that verifies bytes against it. The result callback carries the
 post-write digest (``_write_verify_and_rehash``, computed in the same thread offload as the write)
 so the control plane can refresh that column. ``phaze.services.hashing`` is stdlib-only, so it does
 not disturb the D-25 boundary below.
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy.
-Enforced by tests/shared/core/test_task_split.py (Plan 10 / D-25).
+Enforced by tests/shared/core/test_task_split.py (D-25).
 
 phaze-zjwp4: an admitted executor owns the file's OS lock through its result callback, even
 when SAQ times out its awaiting coroutine. Retry/Undo cannot enter until that owner settles.
@@ -113,10 +109,10 @@ def _write_verify_and_rehash(
 
     Bundled here rather than added inside ``write_and_verify_sync`` for two reasons. It keeps
     ``services.tag_write_disk`` about TAGS -- the re-hash is not a tag concern and that module's
-    four other callers (and its tests) do not want it -- and it preserves the phaze-qfxv discipline
-    the caller depends on: the read-before, the mutagen ``save()``, the verify re-read AND now the
-    sha256 all run in a single ``asyncio.to_thread``, so the agent's event loop (which also runs the
-    Phase-46 liveness heartbeat) is never handed a fifth chance to stall on a slow media mount.
+    other callers (and its tests) do not want it -- and it preserves the phaze-qfxv discipline the
+    caller depends on: the read-before, the mutagen ``save()``, the verify re-read AND the sha256 all
+    run in a single ``asyncio.to_thread``, so the agent's event loop (which also runs the liveness
+    heartbeat) is never handed another chance to stall on a slow media mount.
 
     WHY THE HASH IS TAKEN ON EVERY PATH, NOT ONLY ON ``COMPLETED``. ``write_and_verify_sync``
     decides the status AFTER ``write_tags`` has already called ``audio.save()``, so the status
@@ -284,10 +280,10 @@ def _write_file_tags_owned(
         # file merely because applied=false was mistaken for an existing queued snapshot.
         return {"file_id": str(payload.file_id), "log_id": str(payload.log_id), "status": str(snapshot_ack.status)}
 
-    # phaze-qfxv discipline, carried over from the api: the ENTIRE blocking sequence (read-before,
-    # mutagen save -- which rewrites the whole file when the tag area must grow -- and the verify
-    # re-read) runs in ONE thread offload. The agent's event loop also runs the Phase-46 liveness
-    # heartbeat, whose design premise is 'the event loop is free'; an on-loop stall against a slow
+    # phaze-qfxv: the ENTIRE blocking sequence (read-before, mutagen save -- which rewrites the
+    # whole file when the tag area must grow -- and the verify re-read) runs in ONE thread offload.
+    # The agent's event loop also runs the liveness heartbeat, whose design premise is 'the event
+    # loop is free'; an on-loop stall against a slow
     # media mount risks a false DEAD classification and duplicate-work re-enqueue.
     # phaze-2zeu0: `_write_verify_and_rehash` appends the post-write sha256 to that same offload --
     # see its docstring for why the hash is taken on every terminal path rather than only COMPLETED.

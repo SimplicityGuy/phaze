@@ -1,19 +1,17 @@
-"""SAQ task: scan_directory -- HTTP-only agent-side directory scanning (Phase 27 D-11..D-14).
+"""SAQ task: scan_directory -- HTTP-only agent-side directory scanning (D-11..D-14).
 
-scan_directory (Phase 27 D-11..D-14)
+scan_directory
     Walk a directory on the agent host, SHA-256 each known-extension file, POST
     chunks of FileUpsertRecord via PhazeAgentClient.upsert_files, and PATCH the
     ScanBatch's processed_files after each chunk + a terminal status PATCH at
-    the end. Mid-walk OSError per file -> warning + continue (mirrors the
-    per-file skip pattern of the Phase-89-retired ``services/ingestion.py``, whose
-    directory-walk responsibilities this module absorbed). NFC-normalizes
+    the end. Mid-walk OSError per file -> warning + continue. NFC-normalizes
     original_path, original_filename, and current_path (Pitfall 3). Uses os.walk
     with followlinks disabled (Pitfall 4). Hashes via asyncio.to_thread so the SAQ
     event loop isn't blocked.
 
 This module MUST NOT import phaze.database or phaze.models.* or sqlalchemy. Enforced by
 tests/shared/core/test_task_split.py::test_agent_worker_does_not_import_phaze_database
-(Phase 26 D-25 + Phase 27 D-13 invariant).
+(D-25 + D-13 invariant).
 """
 
 from __future__ import annotations
@@ -50,7 +48,7 @@ logger = structlog.get_logger(__name__)
 _DEFAULT_SCAN_CHUNK_SIZE = 500
 """Fallback chunk size if get_settings() returns a non-AgentSettings (e.g., in pure unit tests).
 
-Mirrors AgentSettings.scan_chunk_size default (Phase 27 Plan 01). The runtime value
+Mirrors AgentSettings.scan_chunk_size default. The runtime value
 is read via get_settings() in scan_directory; this constant is the safety net for
 test contexts that monkeypatch get_settings() or run under PHAZE_ROLE=control.
 """
@@ -60,7 +58,7 @@ _MEDIA_CATEGORIES: frozenset[FileCategory] = frozenset({FileCategory.MUSIC, File
 _INGESTIBLE_EXTENSIONS: frozenset[str] = frozenset(
     extension for extension, category in EXTENSION_MAP.items() if category in _MEDIA_CATEGORIES or extension in INGESTIBLE_COMPANION_EXTENSIONS
 )
-"""Extensions that scan_directory may ingest (Phase 27 CR-01, amended by phaze-j8hjn D6-D8 and phaze-gafl9).
+"""Extensions that scan_directory may ingest (CR-01, amended by phaze-j8hjn D6-D8 and phaze-gafl9).
 
 The scan and watcher accept the same extensions, including the six approved COMPANION
 extensions, and since phaze-gafl9 the same files: a companion is admitted wherever it sits,
@@ -91,15 +89,10 @@ def _walk_ingestible(scan_root: Path) -> tuple[list[Path], list[OSError]]:
     whose extension is ingestible and any directory-read OSError raised by os.walk.
     Returns ``(paths, errors)``; the caller stats/hashes the paths.
 
-    Mirrors ``_count_ingestible`` (phaze-bfd1), which moved the pre-count walk off-loop for
-    exactly this reason but left this, the authoritative hashing walk, iterating os.walk
-    directly on the event loop -- i.e. every directory's os.scandir executed synchronously
-    in the caller. A directory whose files are ALL non-ingestible produced a loop-body iteration
-    with no await at all, so a companion-heavy subtree (or a stalled network mount) could
-    monopolize the loop with zero yields -- the same starvation shape phaze-bfd1 diagnosed,
-    just on the second walk. Dispatched via asyncio.to_thread so the full synchronous os.walk
-    never runs back-to-back on the agent worker's event loop. Only ingestible paths are
-    retained, rather than every file in the tree.
+    Dispatched via asyncio.to_thread for the same reason as ``_count_ingestible``: on the loop,
+    a directory whose files are ALL non-ingestible is a loop-body iteration with no await, so a
+    companion-heavy subtree (or a stalled network mount) monopolizes the loop with zero yields.
+    Only ingestible paths are retained, rather than every file in the tree.
     """
     errors: list[OSError] = []
     paths = list(_walk_files(scan_root, errors))
@@ -120,9 +113,7 @@ def _count_ingestible(scan_root: Path) -> tuple[int, list[OSError]]:
     (no lane split) that loop is the agent's ONLY heartbeat source, and a pre-count walk
     that monopolizes it past the 300s DEAD threshold ages ``last_seen_at`` into the DEAD
     band while the worker is perfectly healthy -- a false DEAD that re-enqueues the
-    agent's in-flight work, the exact cascade Phase 46 restructured the heartbeat to
-    prevent. Mirrors the hashing walk below, which already offloads its per-file stat/
-    sha256 via asyncio.to_thread.
+    agent's in-flight work.
     """
     errors: list[OSError] = []
     count = sum(1 for _path in _walk_files(scan_root, errors))
@@ -135,11 +126,10 @@ def _resolve_chunk_size() -> int:
     Clamped to ``agent_file_chunk_max`` (phaze-flxrz): ``FileUpsertChunk.files`` enforces
     ``max_length=agent_file_chunk_max`` (schemas/agent_files.py) at construction time --
     client-side, before any HTTP call. ``scan_chunk_size`` has no upper bound of its own
-    (config.py), so an operator setting PHAZE_SCAN_CHUNK_SIZE above the server's chunk cap
-    made the very first full ``FileUpsertChunk(...)`` construction below raise an uncaught
-    pydantic ValidationError -- scan_directory's only handler is ``except AgentApiServerError``
-    -- crash-looping the SAQ job without ever sending the terminal 'failed' PATCH, so the
-    ScanBatch was stranded RUNNING. Clamping here at the one place the two knobs meet keeps
+    (config.py), so PHAZE_SCAN_CHUNK_SIZE above the server's chunk cap would make the first
+    full ``FileUpsertChunk(...)`` raise an uncaught pydantic ValidationError (the only handler is
+    ``except AgentApiServerError``), crash-looping the job and stranding the ScanBatch RUNNING
+    with no terminal 'failed' PATCH. Clamping here at the one place the two knobs meet keeps
     every downstream chunk (including the final partial flush, which only ever holds
     ``< chunk_size`` records) at or under the cap regardless of which knob moved.
     ``agent_file_chunk_max`` lives on the shared ``BaseSettings``, so it is available on
@@ -164,12 +154,10 @@ class _ScanProgress:
 
     def __init__(self) -> None:
         self.total = 0
-        # phaze-0p90: count per-FILE read failures too. The zero-access loud-failure guard originally
-        # counted only directory-walk errors (walk_errors), so a tree with LISTABLE directories but
-        # UNREADABLE files (dirs 0755, files 0600 owned by a foreign uid -- the common container-UID
-        # mismatch) walked every filename, skipped every hash with a per-file warning, and terminal-PATCHed
-        # status=completed/0-files -- reproducing the exact 260608 silent-failure mode the guard exists to
-        # prevent. Track the skips so a 0-file scan with unreadable files also fails loudly.
+        # phaze-0p90: count per-FILE read failures too. A tree with LISTABLE directories but UNREADABLE
+        # files (dirs 0755, files 0600 owned by a foreign uid -- the common container-UID mismatch) has no
+        # walk_errors, so without this count it would terminal-PATCH status=completed/0-files: the silent
+        # failure the zero-access guard exists to prevent.
         self.files_skipped = 0
 
 
@@ -178,8 +166,7 @@ async def _publish_precount(api: PhazeAgentClient, payload: ScanDirectoryPayload
     # Pre-count pass (UX denominator): walk the tree once WITHOUT stat or hashing,
     # counting only files whose extension is ingestible. This populates
     # ScanBatch.total_files up front so the Recent Scans "N / Z" progress widget shows a
-    # real denominator during a RUNNING scan instead of "—" (which previously only
-    # filled in at the terminal success PATCH). Counting names is cheap even on a large
+    # real denominator during a RUNNING scan instead of "—". Counting names is cheap even on a large
     # network mount. The hashed `total` from the walk below remains the source of truth
     # and self-corrects any drift via the terminal total_files PATCH.
     #
@@ -190,12 +177,8 @@ async def _publish_precount(api: PhazeAgentClient, payload: ScanDirectoryPayload
     # there. We still collect pre-count read failures so they are logged rather than
     # silently swallowed.
     #
-    # phaze-bfd1: the entire synchronous os.walk runs OFF the event loop via
-    # asyncio.to_thread. On a large network mount (cold cache) this traversal is tens of
-    # thousands of readdir round-trips that would otherwise execute back-to-back on the
-    # loop with zero yields, starving the Phase-46 heartbeat past the 300s DEAD threshold
-    # and getting a healthy agent classified DEAD. The collected errors are logged here on
-    # the loop (structlog stays on the event loop, not the worker thread).
+    # The walk runs OFF the event loop (see _count_ingestible); the collected errors are logged
+    # here on the loop (structlog stays on the event loop, not the worker thread).
     precount, precount_walk_errors = await asyncio.to_thread(_count_ingestible, scan_root)
     for precount_error in precount_walk_errors:
         logger.warning("scan_directory: cannot read directory during pre-count walk: %s", precount_error)
@@ -215,7 +198,7 @@ async def _hash_one_file(full_path: Path) -> FileUpsertRecord:
 
     Both blocking calls stay individually offloaded via ``asyncio.to_thread`` (phaze-j54q), and the
     ``OSError`` deliberately propagates: the caller owns the per-file skip counter that the zero-access
-    guard reads, so swallowing it here would hide the 260608 failure mode all over again.
+    guard reads, so swallowing it here would hide an unreadable tree as an empty one.
     """
     filename = full_path.name
     stat_result = await asyncio.to_thread(full_path.stat)
@@ -309,8 +292,8 @@ async def _finish_scan(
     # Zero-access scan: the walk produced no files AND hit at least one access error -- either an
     # unreadable DIRECTORY (walk_errors) OR an unreadable FILE (files_skipped, phaze-0p90). Surface
     # this as a terminal failure that names the scan_path, the error/skip counts, and the first
-    # error, and points at the likely container-UID/ownership cause. This makes the incident's
-    # silent completed/0-files failure mode impossible to hide again -- for BOTH access-denial shapes.
+    # error, and points at the likely container-UID/ownership cause, so neither access-denial shape
+    # can pass as a silent completed/0-files scan.
     if progress.total == 0 and (walk_errors or progress.files_skipped):
         return await _fail_zero_access(api, payload, walk_errors, progress)
 
@@ -360,7 +343,7 @@ async def _abort_on_controller_error(
 
 
 async def scan_directory(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Walk a directory, SHA-256 known-extension files, POST chunks via HTTP (Phase 27 D-11..D-13).
+    """Walk a directory, SHA-256 known-extension files, POST chunks via HTTP (D-11..D-13).
 
     Per-chunk flow:
       1. Append records until len(batch) == AgentSettings.scan_chunk_size (default 500).
@@ -371,20 +354,17 @@ async def scan_directory(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     On clean walk: terminal PATCH ScanBatchPatch(status='completed', total_files=N, processed_files=N).
     On scan_path-missing: short-circuit PATCH ScanBatchPatch(status='failed', error_message=...).
     On AgentApiServerError after retries (D-12): abort + PATCH 'failed' with the cause.
-    On per-file OSError: log a warning, skip the file, continue the walk (mirrors the
-    Phase-89-retired ``services/ingestion.py``'s per-file skip pattern; D-12).
+    On per-file OSError: log a warning, skip the file, continue the walk (D-12).
 
-    phaze-vu88k.7: the same four phases in the same order as before they were split into helpers
-    (``_publish_precount``, ``_hash_and_post_chunks``, ``_finish_scan``, ``_abort_on_controller_error``)
-    -- a pure decomposition, not a behaviour change. The single ``AgentApiServerError`` handler still
-    spans the chunk loop AND the terminal PATCH, which is why the counters moved onto ``_ScanProgress``.
+    The single ``AgentApiServerError`` handler spans the chunk loop AND the terminal PATCH, which is
+    why the counters live on ``_ScanProgress``.
     """
     payload = ScanDirectoryPayload.model_validate(kwargs)
 
     api: PhazeAgentClient = ctx["api_client"]
     chunk_size = _resolve_chunk_size()
 
-    # Operational logging (PR3): prove a running scan is doing work. agent context is
+    # Operational logging: prove a running scan is doing work. agent context is
     # the resolved agent_id when the worker stashed an identity; omitted in pure unit
     # tests. time.monotonic() drives the duration so a clock change cannot skew it.
     agent_id = getattr(ctx.get("agent_identity"), "agent_id", None)
@@ -409,14 +389,11 @@ async def scan_directory(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # directory unless an onerror callback is supplied. Without it, a fully
     # unreadable tree (e.g. media owned by uid 1000, mode 700, scanned by a
     # container running as a different uid) returns status=completed/0-files --
-    # indistinguishable from a genuinely empty directory. This was the exact
-    # failure mode that hid the 260608 incident. Collect every walk error so we
-    # can fail loudly on a zero-access scan and warn once on partial access.
+    # indistinguishable from a genuinely empty directory. Collect every walk error so
+    # we can fail loudly on a zero-access scan and warn once on partial access.
     #
-    # phaze-j54q: the traversal itself (including every os.scandir readdir inside
-    # os.walk) runs OFF the event loop via asyncio.to_thread, mirroring the pre-count
-    # walk above (phaze-bfd1). Only the per-file stat/hash below still run on the loop,
-    # each individually offloaded via asyncio.to_thread.
+    # phaze-j54q: the traversal runs OFF the event loop via asyncio.to_thread, like the
+    # pre-count walk; the per-file stat/hash below are each offloaded individually.
     candidate_paths, walk_errors = await asyncio.to_thread(_walk_ingestible, scan_root)
     for walk_error in walk_errors:
         logger.warning("scan_directory: cannot read directory during walk: %s", walk_error)

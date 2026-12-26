@@ -1,16 +1,13 @@
-"""SAQ task: process_file -- essentia analysis of a music file, posted via HTTP (Phase 26 D-05).
+"""SAQ task: process_file -- essentia analysis of a music file, posted via HTTP.
 
-Replaces the prior ORM-bound body. Reads the file from local disk via
-payload.original_path, runs essentia in a dedicated child process (Phase 101:
-``python -m phaze.analysis_child`` via the shared ``services.analysis_exec`` driver,
-replacing the pebble ProcessPool + Manager-queue bridge), and posts the result via
-ctx["api_client"].put_analysis (PUT /api/internal/agent/analysis/{file_id}).
-A fresh child per file preserves pebble's ``max_tasks=1`` leak-recycling semantics
-(essentia leaks ~7 GiB/file); the ctx-provided ``analysis_semaphore`` (sized from
-``worker_process_pool_size``) preserves the pool's concurrency bound.
+Reads the file from local disk via payload.original_path, runs essentia in a dedicated child
+process (``python -m phaze.analysis_child`` via the shared ``services.analysis_exec`` driver), and
+posts the result via ctx["api_client"].put_analysis (PUT /api/internal/agent/analysis/{file_id}).
+A fresh child per file is what recycles essentia's leak (~7 GiB/file); the ctx-provided
+``analysis_semaphore`` (sized from ``worker_process_pool_size``) is the concurrency bound.
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy.
-Enforced by tests/shared/core/test_task_split.py (Plan 10).
+Enforced by tests/shared/core/test_task_split.py.
 
 Wire-format conversion (D-26):
 - ``analyze_file`` returns ``mood``/``style`` as strings (dominant label).
@@ -64,7 +61,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-# Phase 43 (T-43-09): cap the worker-side exception text before it crosses the HTTP
+# Cap the worker-side exception text before it crosses the HTTP
 # boundary. The control-side `AnalysisFailurePayload.error` is the authoritative bound
 # (max_length=2000); truncating here avoids shipping a huge traceback string at all.
 _ERROR_DETAIL_MAX = 2000
@@ -77,7 +74,7 @@ _HEARTBEAT_TOUCHES_PER_DEADLINE = 3
 
 
 def _agent_settings() -> AgentSettings:
-    """Return the AgentSettings for this worker process (Phase 43).
+    """Return the AgentSettings for this worker process.
 
     ``process_file`` is registered ONLY on the agent worker (``PHAZE_ROLE=agent``), so
     ``effective_settings(get_settings())`` returns an :class:`AgentSettings`. The module-level ``settings``
@@ -92,28 +89,23 @@ def _agent_settings() -> AgentSettings:
     return cfg
 
 
-# phaze-p0l9: the worker's accepted set MUST agree with the control-plane analyze pending set
-# (services/pipeline.MUSIC_VIDEO_TYPES), which is derived from the SAME EXTENSION_MAP and includes BOTH
-# music AND video. essentia decodes video containers via ffmpeg, so concert videos (the project's core
-# use case) are analyzed like audio. Previously this gate was music-ONLY, so every video was enqueued,
-# skipped without crossing any HTTP boundary, and left its process_file:<id> scheduling-ledger row
-# uncleared -- the analyze stage never converged, recovery re-enqueued it forever, and a cloud-pushed
-# video permanently jammed the bounded cloud window and leaked its scratch copy. Sourcing from
-# EXTENSION_MAP keeps the two sets from ever drifting again.
+# Must equal the control plane's analyze pending set (services/pipeline.MUSIC_VIDEO_TYPES): music AND
+# video, since essentia decodes video containers via ffmpeg. A type enqueued there but skipped here never
+# clears its process_file:<id> scheduling-ledger row, so the analyze stage never converges, recovery
+# re-enqueues the file forever, and a cloud-pushed file jams the bounded cloud window (phaze-p0l9). Both
+# sets derive from EXTENSION_MAP so they cannot drift.
 _ANALYZABLE_FILE_TYPES = frozenset(ext.lstrip(".") for ext, cat in EXTENSION_MAP.items() if cat in (FileCategory.MUSIC, FileCategory.VIDEO))
 
-# The mood/style wire-format converters (_features_to_mood_dict / _features_to_style_dict)
-# now live in phaze.services.analysis_wire (Phase 52, KJOB-02) so the one-shot job_runner
-# (Plan 02) and this SAQ path share one definition. They are imported above and re-exported
-# from this module so existing callers (and tests/shared/tasks/test_functions.py) resolve
-# unchanged.
+# _features_to_mood_dict / _features_to_style_dict live in phaze.services.analysis_wire (shared with
+# the one-shot job_runner) and are re-exported from here for existing callers and
+# tests/shared/tasks/test_functions.py.
 
 
 async def _post_progress_count(api: PhazeAgentClient, file_id: uuid.UUID, count: tuple[int, int, int, int, int, int | None, int | None]) -> None:
-    """Best-effort counter-only POST of a single fine+coarse count tuple (Phase 57.1, D-16; widened phaze-bp9kz).
+    """Best-effort counter-only POST of a single fine+coarse count tuple (D-16).
 
     Swallows ANY error (the ``AgentApiError`` hierarchy from the client's single-attempt,
-    short-timeout progress path (Phase 99 OBS-01), plus anything unexpected) so a dropped
+    short-timeout progress path (OBS-01), plus anything unexpected) so a dropped
     progress POST can never fail the analysis job — the completion ``put_analysis`` writes
     the final count regardless, so the bar still reaches 100% from completion.
     """
@@ -187,18 +179,17 @@ async def _run_analysis_with_progress(
 ) -> object:
     """Run exhaustive analysis in the child subprocess while relaying throttled progress.
 
-    Phase 101: the shared driver (``run_analysis_subprocess``) execs the analysis child
-    and invokes ``_progress`` ON the event loop per fine OR coarse window (phaze-bp9kz
-    widened this from fine-only; WORK-04's original scope cut left the coarse tier -- 50.7
-    to 94.69% of wall clock, duration-dependent, phaze-zaf2l §3b / phaze-bg115 -- invisible
-    on this channel) — the Manager-queue drainer this replaced is gone. Throttling stays
-    parent-side and keeps the drainer's semantics: the FIRST emission always posts
+    The shared driver (``run_analysis_subprocess``) execs the analysis child and invokes
+    ``_progress`` ON the event loop per fine OR coarse window (phaze-bp9kz). Both tiers report
+    because the coarse tier is most of the run (50.7% to 94.69% of wall clock depending on
+    duration, docs/spikes/phaze-zaf2l-where-phaze-spends-time.md §3b). Throttling is
+    parent-side: the FIRST emission always posts
     (``last_post`` starts ``None`` — a ``0.0`` baseline would throttle away the START on a
     freshly-booted host), later emissions post at most every ``interval_sec``, and the last
     seen count is flushed on the way out even when the throttle swallowed it (D-04 final
     flush) — belt-and-suspenders with the completion PUT.
 
-    phaze-w55w1 adds the LIVENESS relay alongside it. The driver's ``heartbeat_cb`` fires on
+    The LIVENESS relay rides alongside it (phaze-w55w1). The driver's ``heartbeat_cb`` fires on
     every unit of analysis progress (both tiers, chunk decodes, model sweeps) and this bridge
     turns it into ``job.update()`` — the SAQ-side touch that keeps ``Job.stuck`` false while
     the analysis is genuinely working. It rides the SAME throttle gate and the same
@@ -214,28 +205,19 @@ async def _run_analysis_with_progress(
     (child crash/nonzero exit — the ``ProcessExpired`` replacement) for ``process_file``'s
     terminal handlers; the progress bridge itself never alters the terminal mapping.
     """
-    # phaze-mvq8z.7: ONE read of the RELOADABLE snapshot for this job -- not `cfg` (the
-    # static, start-time settings) -- so a live `analysis_stall_timeout_sec` /
-    # `analysis_intra_op_threads` / `analysis_omp_threads` reload
-    # (docs/design/0019-runtime-config-hot-reload.md §5/§7) applies to the NEXT job without a
-    # restart. A job already inside `run_analysis_subprocess`'s stall watchdog keeps the
-    # threshold and thread env it was called with; only a job that has not yet started sees
-    # a new value. Read once, by the caller, so the SAQ deadline it stamped and the watchdog
-    # armed here come from the SAME snapshot (phaze-mvq8z.21) -- and passed down as plain
-    # params: `analysis_exec.py` stays config-source-agnostic (its own module docstring) and
-    # never itself triggers the runtime-config store's first-build cost (host topology
-    # detection) on this hot path.
+    # `runtime_cfg` is the RELOADABLE snapshot, read once by the caller (not `cfg`, the start-time
+    # settings), so a live reload of the stall timeout or thread counts applies to the NEXT job
+    # (docs/design/0019-runtime-config-hot-reload.md §5/§7) while a running job keeps what it was
+    # armed with. One read means the SAQ deadline the caller stamped and the watchdog armed here
+    # agree (phaze-mvq8z.21). Passed as plain params so `analysis_exec.py` stays
+    # config-source-agnostic and never pays the store's first-build cost on this hot path.
     interval_sec = cfg.analysis_progress_interval_sec
-    # The SAQ liveness touch gets its OWN cadence, deliberately NOT the UI progress throttle
-    # (phaze-w55w1). `analysis_progress_interval_sec` is a DISPLAY knob -- an operator raising it
-    # to quieten the progress bar has no reason to expect it to affect broker liveness, but under
-    # a shared throttle it would: set it above the job's heartbeat deadline and every healthy
-    # analysis stops touching in time and gets swept. Coupling a correctness bound to a cosmetic
-    # knob is a trap regardless of the default, so the touch cadence is capped at a third of the
-    # deadline (>=3 touches per window, so two may be dropped -- the touch is best-effort -- and
-    # the job still stays live) and only tightened, never loosened, by the display knob. The
-    # deadline is the LIVE one this job's watchdog was armed against (phaze-mvq8z.21): a
-    # start-time cadence would miss a live-cut deadline outright.
+    # The SAQ liveness touch has its own cadence, never the UI progress throttle (phaze-w55w1):
+    # `analysis_progress_interval_sec` is a display knob, and set above the heartbeat deadline it
+    # would stop every healthy analysis touching in time, so SAQ sweeps it. The cadence is a third of
+    # the deadline (>=3 touches, so two may drop) and the display knob may only tighten it. It uses
+    # the LIVE deadline this job's watchdog was armed with, because a cadence fixed at start would
+    # miss a deadline cut later (phaze-mvq8z.21).
     touch_interval_sec = runtime_cfg.analysis_job_heartbeat_sec / _HEARTBEAT_TOUCHES_PER_DEADLINE
     if interval_sec > 0.0:
         touch_interval_sec = min(interval_sec, touch_interval_sec)
@@ -309,13 +291,12 @@ async def _report_terminal_failure(api: PhazeAgentClient, file_id: uuid.UUID, fa
     """Deliver a TERMINAL failure report without letting delivery failure escape (phaze-x3dg).
 
     The inner-timeout and child-crash outcomes are terminal by design (T-43-08: no blind
-    re-run of a >timeout file), but the report POST used to run unprotected inside the
-    outer try: a transient control-plane outage during the POST escaped into the generic
-    ``except Exception`` handler, converting a terminal outcome into a full SAQ retry of a
-    deterministically-doomed multi-hour analysis (and reporting ``reason="error"`` on the
-    final attempt, corrupting the timeout/crashed distinction). On delivery failure we log
-    and move on — the caller still returns the terminal status dict, and queue-loss
-    reconcile/Recover delivers the file's state later.
+    re-run of a >timeout file). A delivery failure that escaped into ``process_file``'s generic
+    ``except Exception`` handler would turn a terminal outcome into a full SAQ retry of a
+    deterministically doomed multi-hour analysis, and report ``reason="error"`` on the final
+    attempt, losing the timeout/crashed distinction. So on delivery failure this logs and moves
+    on: the caller still returns the terminal status dict, and queue-loss reconcile/Recover
+    delivers the file's state later.
     """
     try:
         epoch = (getattr(job, "meta", None) or {}).get("phaze_attempt_enqueued_at")
@@ -340,7 +321,7 @@ async def _verify_scratch_integrity(api: PhazeAgentClient, payload: ProcessFileP
 
     sha256 is computed OFF the event loop (chunked stdlib hash; the scan.py pattern). A
     mismatch means a corrupt/partial transfer -> delete it, report so the control plane
-    re-pushes (50-05 caps attempts), and DO NOT analyze (T-50-corrupt). Gated on both
+    re-pushes (the control plane caps attempts), and DO NOT analyze. Gated on both
     fields being present so the bulk local producer (neither set) takes none of this
     branch.
 
@@ -350,7 +331,7 @@ async def _verify_scratch_integrity(api: PhazeAgentClient, payload: ProcessFileP
     if not payload.scratch_path:
         return None
     if not payload.expected_sha256:
-        # IN-01: scratch copy present but the control plane did not pin an expected sha256.
+        # Scratch copy present but the control plane did not pin an expected sha256.
         # The control plane ALWAYS pins both (report_pushed reads the non-null sha256_hash), so
         # this is only reachable via a malformed payload. Analyze anyway (the documented skip
         # behavior) but WARN -- an unverified pushed copy is a defense-in-depth gap.
@@ -363,14 +344,12 @@ async def _verify_scratch_integrity(api: PhazeAgentClient, payload: ProcessFileP
     try:
         actual_sha256 = await asyncio.to_thread(compute_sha256, Path(payload.scratch_path))
     except FileNotFoundError:
-        # CR-01 defense-in-depth: the scratch copy is gone (a prior attempt raced cleanup,
-        # or the push never landed). Route to a re-pushable mismatch rather than let the
-        # FileNotFoundError escape uncaught and strand the file in PUSHED with no callback.
-        # T-50-scratch-skew diagnostic: a persistent miss here most often means the
-        # control plane's PHAZE_COMPUTE_SCRATCH_DIR (which built this path) does not match
-        # the fileserver/agent PHAZE_CLOUD_SCRATCH_DIR (where push_file rsync'd the file),
-        # which otherwise only surfaces as an endless silent re-push loop. Name the path so
-        # the operator can diagnose a scratch-dir skew instead of guessing.
+        # The scratch copy is gone (a prior attempt raced cleanup, or the push never landed).
+        # Route to a re-pushable mismatch: an uncaught FileNotFoundError would strand the file in
+        # PUSHED with no callback. A miss for every cloud file usually means the control plane's
+        # PHAZE_COMPUTE_SCRATCH_DIR (which built this path) differs from the agent's
+        # PHAZE_CLOUD_SCRATCH_DIR (where push_file wrote it), which otherwise shows only as a
+        # silent endless re-push loop; the log names the path so that skew can be seen.
         logger.warning(
             "process_file: pushed scratch copy not found at the expected path — routing to "
             "push-mismatch for re-push. If this repeats for every cloud file, the control "
@@ -476,23 +455,18 @@ async def _extract_and_analyze(
     with no pushed copy, ``read_path`` IS the operator's archive original.
 
     ``scratch_state["extracted_audio_path"]`` is written the MOMENT extraction produces a
-    cleanup path, before the analysis call that can fail -- an out-parameter rather than a
-    field on the return value, because a caller's ``finally`` must be able to find and remove
-    that scratch file even when this function raises something NONE of the four handlers
-    below catch (the original inline code got this for free from one shared function scope;
-    the caught-terminal-error cases below additionally mirror it onto the return value's
-    ``terminal_response`` path for symmetry, but ``scratch_state`` is the path that also
-    covers an unrecognized exception propagating straight out).
+    cleanup path, before the analysis call that can fail. It is an out-parameter rather than a
+    field on the return value because the caller's ``finally`` must find and remove that scratch
+    file even when this function raises something none of the four handlers below catch.
 
-    The four exception handlers mirror the original inline try/except: each of
-    NoAudioTrackError, AudioExtractionError, TimeoutError (stall kill) and
+    Each of NoAudioTrackError, AudioExtractionError, TimeoutError (stall kill) and
     AnalysisSubprocessError (child crash) is deterministic for the same input bytes, so
     T-43-08 treats every one as TERMINAL -- report once, no blind SAQ re-run. Any OTHER
     exception is left to propagate to the caller's generic handler unchanged.
     """
     semaphore: asyncio.Semaphore | ResizableLimiter | None = ctx.get("analysis_semaphore")
     job = ctx.get("job")
-    # phaze-mvq8z.21: the ONE live snapshot read for this job. The watchdog it arms, the SAQ
+    # The ONE live snapshot read for this job (phaze-mvq8z.21). The watchdog it arms, the SAQ
     # deadline stamped below and both touch cadences all derive from it, so the 2x invariant
     # (`BaseSettings.analysis_job_heartbeat_sec`) holds for this job under any live change.
     runtime_cfg = current_runtime_config()
@@ -501,11 +475,9 @@ async def _extract_and_analyze(
         await _stamp_job_heartbeat_deadline(job, job_heartbeat_sec)
 
     async def _extraction_heartbeat() -> None:
-        # Extraction runs BEFORE run_analysis_subprocess spawns the analysis child, so the
-        # driver's inner stall watchdog isn't armed yet -- only the SAQ job's OWN outer
-        # heartbeat deadline (analysis_job_heartbeat_sec) can expire during a long
-        # extraction, and this keeps it touched exactly like _run_analysis_with_progress's
-        # _heartbeat does for the analysis phase.
+        # Extraction runs before the analysis child exists, so the stall watchdog is not armed
+        # yet and only the SAQ job's own heartbeat deadline can expire during a long extraction.
+        # This keeps it touched, as _run_analysis_with_progress's _heartbeat does for analysis.
         await _touch_job_heartbeat(job)
 
     try:
@@ -513,12 +485,9 @@ async def _extract_and_analyze(
             audio_source = await extract_audio_track(
                 read_path,
                 file_id=str(payload.file_id),
-                # phaze-3ea41 (review correction): thread the agent's configured scratch dir --
-                # a directory provisioned for large landed files (the SAME one push_file rsyncs
-                # pushed containers into) -- rather than leaving the extracted-audio intermediate
-                # to fall back to bare /tmp, which is often a small tmpfs unfit for a
-                # multi-hour set's audio track. None (unset on a pure local-only agent) still
-                # falls back to tempfile.gettempdir() inside extract_audio_track itself.
+                # The agent's scratch dir is provisioned for large files (push_file writes there);
+                # bare /tmp is often a small tmpfs unfit for a multi-hour set's audio track
+                # (phaze-3ea41). None (a local-only agent) falls back to tempfile.gettempdir().
                 scratch_dir=cfg.cloud_scratch_dir,
                 heartbeat_cb=_extraction_heartbeat if job is not None else None,
                 heartbeat_interval_sec=job_heartbeat_sec / _HEARTBEAT_TOUCHES_PER_DEADLINE,
@@ -547,9 +516,9 @@ async def _extract_and_analyze(
         return _ExtractionOutcome(terminal_response={"file_id": str(payload.file_id), "status": "analysis_failed"})
     except TimeoutError as exc:
         # STALL kill (phaze-w55w1): the driver killed a child that reported no progress for
-        # analysis_stall_timeout_sec. RESEARCH §Q5: reason stays "timeout" -- the stored
-        # vocabulary and every consumer of it are unchanged -- while error carries the stall
-        # detail, so the durable marker says "stopped making progress", not merely "ran too long".
+        # analysis_stall_timeout_sec. reason stays "timeout", the stored vocabulary every consumer
+        # reads, while error carries the stall detail, so the durable marker says "stopped making
+        # progress", not merely "ran too long".
         await _report_terminal_failure(api, payload.file_id, AnalysisFailurePayload(reason="timeout", error=str(exc)[:_ERROR_DETAIL_MAX]), job)
         return _ExtractionOutcome(terminal_response={"file_id": str(payload.file_id), "status": "analysis_failed"})
     except AnalysisSubprocessError as exc:
@@ -587,10 +556,9 @@ def _build_analysis_write_payload(analysis: object) -> AnalysisWritePayload:
     duration-weighted score array from coarse windows, with the top-level genre
     features used only when those windows are missing (phaze-z66hq). The separate
     ``dominant_style`` preserves ``analyze_file``'s aggregate category;
-    ``windows`` is built from the plain per-window dicts (Phase 31 ANL-01) -- NO ORM/database
-    import (D-25 import boundary; tests/shared/core/test_task_split.py). ``exclude_unset`` on the
-    resulting model preserves partial-PUT semantics for absent keys (phaze-w55w1 dropped the
-    fifth window-count field, ``sampled``, with the window caps).
+    ``windows`` is built from the plain per-window dicts -- NO ORM/database import (D-25 import
+    boundary; tests/shared/core/test_task_split.py). ``exclude_unset`` on the resulting model
+    preserves partial-PUT semantics for absent keys.
     """
     # Keep the guards: this is a subprocess JSON boundary, so a successfully decoded but
     # non-object value still represents a completed analysis run. Preserve it as an empty
@@ -684,23 +652,15 @@ async def _analyze_and_publish(
 ) -> dict[str, Any]:
     """The analyze -> validate -> PUT sequence, i.e. everything ``process_file``'s try block guards.
 
-    Split out of ``process_file`` (phaze-vu88k.7) with its steps in the same order and its early
-    returns intact: this is the happy path only. Every exception it raises -- ``CancelledError``
-    included -- propagates to ``process_file``, which owns the retry classification, the
-    ``cleanup_scratch`` decision and the terminal-failure ack. Nothing about the SAQ job's timeout,
-    heartbeat or retry semantics is visible from here, and none of it changed.
+    The happy path only. Every exception it raises -- ``CancelledError`` included -- propagates to
+    ``process_file``, which owns the retry classification, the ``cleanup_scratch`` decision and the
+    terminal-failure ack.
     """
-    # CLOUDPIPE-03 integrity gate; see _verify_scratch_integrity's docstring. A push-mismatch
-    # short-circuit returns immediately; ``None`` means the bytes are trusted (or there is no
-    # pushed copy at all) and analysis proceeds.
+    # ``None`` means the bytes are trusted (or there is no pushed copy) and analysis proceeds.
     early_return = await _verify_scratch_integrity(api, payload)
     if early_return is not None:
         return early_return
 
-    # Phase 101 (OBS-03): run extraction + analysis in the exec'd child via the shared driver,
-    # with the parent-side throttled progress bridge posting
-    # ctx["api_client"].post_analysis_progress mid-analysis (best-effort). See
-    # _extract_and_analyze's docstring for the concurrency-semaphore and terminal-error mapping.
     outcome = await _extract_and_analyze(api, cfg, ctx, payload, read_path, scratch_state)
     if outcome.terminal_response is not None:
         return outcome.terminal_response
@@ -720,7 +680,7 @@ async def _analyze_and_publish(
         )
         return {"file_id": str(payload.file_id), "status": "analysis_failed"}
 
-    # PUT result via HTTP (D-26 idempotent upsert; CR-01 partial-PUT semantics preserved by exclude_unset)
+    # D-26 idempotent upsert; exclude_unset keeps partial-PUT semantics (CR-01).
     await api.put_analysis(payload.file_id, _build_analysis_write_payload(analysis))
     return {"file_id": str(payload.file_id), "status": "analyzed"}
 
@@ -729,34 +689,25 @@ async def process_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """Run essentia analysis on a local file and post results via HTTP."""
     payload = ProcessFilePayload.model_validate(kwargs)
 
-    # phaze-p0l9: skip only genuinely non-analyzable types (companion/unknown). Music AND video both
-    # flow to analysis so the worker agrees with the pending set that enqueued them -- otherwise a
-    # skipped video's ledger row never clears (perpetual in-flight + recovery churn + cloud-window jam).
-    # In practice only music/video file_types are ever enqueued for process_file, so this guard is now
-    # a defensive no-op for the real enqueue set rather than a silent video sink.
+    # Skip only non-analyzable types (companion/unknown); see _ANALYZABLE_FILE_TYPES for why it must
+    # match the pending set. Only music/video is enqueued, so for the real enqueue set this is a no-op.
     if payload.file_type not in _ANALYZABLE_FILE_TYPES:
         return {"file_id": str(payload.file_id), "status": "skipped", "reason": "not_analyzable"}
 
     api: PhazeAgentClient = ctx["api_client"]
 
-    # CPU-bound analysis in a killable child process (D-23: original_path is in the payload).
-    # phaze-w55w1: the child is bounded by SILENCE, not by elapsed time -- the driver kills it
-    # only after settings.analysis_stall_timeout_sec with no reported progress, so an exhaustive
-    # multi-hour analysis runs to completion (``docs/design/0007-windowed-analysis.md`` §7). Threaded from settings here so config
-    # drives it. There is no window cap left to thread: every file gets every window.
+    # CPU-bound analysis in a killable child process. The child is bounded by SILENCE, not by
+    # elapsed time (phaze-w55w1): the driver kills it only after analysis_stall_timeout_sec with no
+    # reported progress, so an exhaustive multi-hour analysis runs to completion
+    # (``docs/design/0007-windowed-analysis.md`` §7). Never add a wall-clock bound. There is no
+    # window cap: every file gets every window.
     cfg = _agent_settings()
 
-    # Phase 50 (D-11): when the control plane pinned a scratch_path, the agent reads/cleans that
-    # ephemeral pushed copy instead of original_path -- the analyzer is path-agnostic so this is a
-    # pure read-path swap. ``scratch_path is not None`` is ITSELF the compute-read signal. The
-    # outer ``finally`` guarantees the scratch copy never outlives the job (CLOUDPIPE-04).
-    # phaze-9pg11: the scratch copy is always agent-minted (never resolution-sensitive); only the
-    # media-mount `original_path` branch can hit a stored-NFC-vs-on-disk-NFD mismatch, so only it
-    # is routed through the shared resolver. NOT offloaded via asyncio.to_thread (unlike the
-    # essentia child spawn below): the fast path is a single `Path.exists()`, and the fallback
-    # (one parent `iterdir()`, only on an actual NFC/NFD miss) mirrors the already-unoffloaded
-    # `resolve_and_check_containment` calls in tasks/tag_write.py and tasks/cue_write.py -- this
-    # repo's existing precedent for a bounded, occasional path check.
+    # A pinned scratch_path means the agent reads (and cleans) that pushed copy instead of
+    # original_path (D-11); ``scratch_path is not None`` is itself the compute-read signal. Only the
+    # media-mount `original_path` can hit a stored-NFC vs on-disk-NFD mismatch, so only it goes
+    # through the resolver (phaze-9pg11). Not offloaded to a thread: the fast path is one
+    # `Path.exists()` and the fallback one parent `iterdir()`, like tag_write's and cue_write's checks.
     read_path = payload.scratch_path or resolve_media_path(payload.original_path)
     # CLOUDPIPE-04 / CR-01: the scratch copy is deleted in the ``finally`` ONLY on a TERMINAL
     # outcome (success, sha256 mismatch, inner-timeout/crash, or a non-retryable failure). On a
@@ -765,22 +716,14 @@ async def process_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # FileNotFoundError, and strands the file in PUSHED forever (permanently jamming the bounded
     # cloud window). Default True: every terminal path cleans up.
     cleanup_scratch = True
-    # phaze-3ea41: the video-audio extraction scratch file. Unlike ``payload.scratch_path`` --
-    # preserved across a retryable failure because re-fetching it means a network re-push --
-    # this is ALWAYS deleted in the outer ``finally`` regardless of retry: re-extracting from
-    # the still-present source (``read_path``) is a cheap local operation, so there is no reason
-    # to keep it around, and always deleting bounds extraction scratch disk to one file's audio
-    # track at a time no matter how many attempts a job takes.
+    # The extraction scratch file is ALWAYS deleted in the ``finally``, retry or not: re-extracting
+    # from the still-present source is cheap and local (unlike re-pushing ``scratch_path``), and
+    # this bounds extraction scratch disk to one file's audio track (phaze-3ea41).
     #
-    # phaze-l832u: ``scratch_state["extracted_audio_path"]`` holds ``AudioSource.cleanup_path``
-    # and NOTHING ELSE. It stays None when extraction was skipped (the file was already plain
-    # audio), because the finally below unlinks it unconditionally and the file that would
-    # otherwise be sitting here is the operator's archive original -- ``read_path`` is the
-    # real file on the local lane, not a staged copy. It is written by _extract_and_analyze the
-    # MOMENT extraction produces a scratch file, so the finally below can find and remove it
-    # however the try block exits -- success, a caught terminal error, OR an exception
-    # _extract_and_analyze does not itself catch (see that function's docstring for why this
-    # is an out-parameter rather than a field read only off its return value).
+    # It holds ``AudioSource.cleanup_path`` and NOTHING ELSE (phaze-l832u): it stays None when
+    # extraction was skipped, because the ``finally`` unlinks it unconditionally and on the local
+    # lane ``read_path`` is the operator's archive original. _extract_and_analyze writes it the
+    # moment a scratch file exists, so the ``finally`` removes it however the try block exits.
     scratch_state: dict[str, str | None] = {"extracted_audio_path": None}
     try:
         return await _analyze_and_publish(api, cfg, ctx, payload, read_path, scratch_state)
@@ -793,8 +736,8 @@ async def process_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         raise
     except Exception as exc:
         # Generic / possibly-transient error from the analysis pool OR the put_analysis callback
-        # (the latter sits OUTSIDE the inner pool try, so it MUST be handled here too -- a put_analysis
-        # 5xx was the second CR-01 trap). See _job_is_terminal_attempt's docstring (phaze-ys4d, WR-01).
+        # (the latter sits outside the inner pool try, so a put_analysis 5xx lands here too).
+        # See _job_is_terminal_attempt's docstring (phaze-ys4d).
         if _job_is_terminal_attempt(ctx.get("job")):
             # An unguarded ack POST failure (E2) would propagate INSTEAD of the bare `raise` below,
             # so SAQ's recorded traceback leads with the ack's own error rather than the real

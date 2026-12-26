@@ -18,7 +18,7 @@ symlinks honestly -- ``Path.resolve()`` on the fileless controller normalizes le
 nothing about the real filesystem.
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy.
-Enforced by tests/shared/core/test_task_split.py (Plan 10 / D-25).
+Enforced by tests/shared/core/test_task_split.py (D-25).
 """
 
 from __future__ import annotations
