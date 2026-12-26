@@ -52,16 +52,18 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         await page.keyboard.press("k")
         await page.keyboard.press("k")
         await focused(page, first)
-        undo = page.locator(f"#{first} [data-review-action=undo]")
+        # phaze-mhys1: Z undoes the LAST decision (the rejection of the second row), not the focused row, and focus stays put.
+        undo = page.locator(f"#{second} [data-review-action=undo]")
         values = json.loads(await undo.get_attribute("hx-vals"))
         url = await undo.get_attribute("hx-patch")
         async with swap_settles(page):
             await page.keyboard.press("z")
-        await focused(page, second)
-        assert writes[-1].url.endswith(url)
+        await focused(page, first)
+        assert urlsplit(writes[-1].url).path == urlsplit(url).path
         assert parse_qs(writes[-1].post_data)["expected_updated_at"] == [values["expected_updated_at"]]
         assert len(writes) == 3
-        assert await page.locator(f"#{first} [data-review-action=approve]").is_visible()
+        assert await page.locator(f"#{second} [data-review-action=reject]").is_visible()
+        assert await page.locator(f"#{first} [data-review-action=undo]").is_visible()
         assert await page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth") <= 1
 
 
@@ -134,7 +136,7 @@ async def test_tag_shortcut_preserves_the_tag_review_token_and_post_route(page: 
     assert "QUEUED" in (await page.locator(f"#{first}").inner_text()).upper()
 
 
-@pytest.mark.parametrize("action,key,status", [("approve", "a", "pending"), ("reject", "r", "pending"), ("undo", "z", "approved")])
+@pytest.mark.parametrize("action,key,status", [("approve", "a", "pending"), ("reject", "r", "pending"), ("undo", "z", "pending")])
 async def test_real_stale_versions_keep_row_conflict_and_focus(page: Any, seed: Any, action: str, key: str, status: str) -> None:
     from phaze.models.proposal import ProposalStatus
 
@@ -144,6 +146,12 @@ async def test_real_stale_versions_keep_row_conflict_and_focus(page: Any, seed: 
     row_id = f"rename-row-{proposal.id}"
     row = page.locator(f"#{row_id}")
     await row.focus()
+    if action == "undo":
+        # phaze-mhys1: Z undoes the decision just made, so make one first (the row is then refused as changed since).
+        async with swap_settles(page):
+            await page.keyboard.press("a")
+        await row.focus()
+        await seed.session.refresh(proposal)
     await row.evaluate("el => window.__reviewedRow = el")
     proposal.updated_at += timedelta(seconds=1)
     proposal.proposed_filename = "changed-after-review.mp3"
