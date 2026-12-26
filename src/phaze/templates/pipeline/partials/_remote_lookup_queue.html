@@ -1,12 +1,17 @@
+{% import "ui/primitives.html" as ui %}
+{# phaze-9j0nf: ui/primitives.html has no input or card macro, so these are the shared class strings, copied verbatim:
+   _card from admin/partials/_runtime_config_table.html
+(the settings card). tests/shared/ui/test_provider_queue_cue_form_contract.py fails if a screen drifts from either string. #}
+{% set _card = "rounded-lg border border-gray-200 dark:border-phaze-border p-3 space-y-2" %}
 <section id="remote-lookup-queue" aria-labelledby="remote-queue-heading" class="space-y-3">
-<h2 id="remote-queue-heading" class="font-semibold">Discover candidate tracklists</h2>
+<h2 id="remote-queue-heading" class="text-base font-semibold text-gray-900 dark:text-gray-100">Discover candidate tracklists</h2>
 <p class="text-sm text-muted">Queue the complete active, searchable recording inventory without a reviewed tracklist selection, across all enabled remote providers. Missing recordings, unsupported media, recordings with no usable artist/event/date hint and reviewed selections are excluded. Display pagination does not limit the queue. Discovery holds candidates for review; it never selects a source. Linking stored tracks to Discogs is a separate action.</p>
 <p class="text-sm">{{ providers | selectattr('enabled') | list | length }} enabled provider(s). <a href="/s/runtime-config" class="text-link underline">Manage providers in Settings</a></p>
-<form hx-post="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML"><button type="submit" disabled data-hx-guard class="rounded border px-3 py-2">Queue tracklist lookup</button></form>
-<button type="button" hx-get="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML" class="text-link underline">Refresh batch status</button>
+<form hx-post="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML"><button type="submit" disabled data-hx-guard class="{{ ui.btn('primary', 'md') }}">Queue tracklist lookup</button></form>
+<button type="button" hx-get="/pipeline/remote-lookup-queue" hx-target="#remote-lookup-queue" hx-swap="outerHTML" class="{{ ui.btn('secondary', 'md') }}">Refresh batch status</button>
 {% if message %}<p role="status">{{ message }}</p>{% endif %}
 {% for item in batches if item %}
-<div class="rounded border p-3 space-y-2">
+<div class="{{ _card }}">
 <p class="text-sm">Batch {{ item.batch.created_at }} UTC · {{ 'expanded' if item.batch.expanded else 'expanding recording inventory' }}</p>
 <p class="text-sm">{{ item.batch.selected }} new pairs · {{ item.batch.existing }} existing in-flight pairs · {{ item.batch.excluded }} excluded recordings.</p>
 {% if not item.batch.providers %}<p role="status">No enabled providers. Enable a provider in Settings, then queue a new batch.</p>{% elif item.batch.expanded and not item.work %}<p>No eligible recordings were found.</p>{% endif %}
