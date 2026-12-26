@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+import uuid
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, literal, select
 from sqlalchemy.orm import selectinload
 import structlog
 
@@ -18,7 +20,7 @@ from phaze.services.review_diff import extension_change
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,11 +51,28 @@ class ChangesReviewPage(NamedTuple):
     """One bounded Changes Review page and its corpus-wide status counts.
 
     ``stats`` is ``None`` when the read failed (phaze-3n885): the counts are unknown and render as a dash, never as 0.
+    Grouped by folder (phaze-0dt94), each row also carries ``group_key``, ``group_display`` and ``group_count`` (the whole
+    folder under this tab and search), and the first and last rows say ``group_continued_from_previous`` and
+    ``group_continues_on_next``. They ride on the rows so this tuple keeps the three fields every consumer unpacks.
     """
 
     rows: list[dict[str, Any]]
     pagination: Pagination
     stats: ChangesReviewStats | None
+
+
+class ChangesFilePage(NamedTuple):
+    """What ``/s/rename?file=<id>`` shows (phaze-0dt94): one file's proposal, or the plain reason there is none.
+
+    ``outcome`` is ``found``, ``no_proposal`` (the file exists, nothing was proposed for it), ``unknown_file`` (a
+    well-formed id no file has) or ``malformed`` (not an id at all), ``unreadable`` (the read failed). ``tab`` is the Changes Review tab the shown
+    proposal belongs to; ``others`` is how many OTHER proposals the file has.
+    """
+
+    outcome: str
+    rows: list[dict[str, Any]]
+    tab: str | None = None
+    others: int = 0
 
 
 class ProposalWorkspacePage(NamedTuple):
@@ -86,9 +105,16 @@ class ChangesReviewReader(Protocol):
         threshold: int = 90,
         search: str = "",
         sort: SortOrder | None = None,
+        group_by_folder: bool = False,
     ) -> ChangesReviewPage: ...
 
     async def get_changes_review_stats(self, session: AsyncSession, *, search: str = "") -> ChangesReviewStats | None: ...
+
+    async def get_changes_file_page(self, session: AsyncSession, raw_file_id: str, *, threshold: int = 90) -> ChangesFilePage: ...
+
+    async def get_changes_group_counts(
+        self, session: AsyncSession, *, status: str, search: str, digests: Collection[str]
+    ) -> dict[str, int] | None: ...
 
     async def get_pending_proposal_rows(self, session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows: ...
 
@@ -131,12 +157,30 @@ if set(_REVIEW_STATUS_FOR) != set(ProposalStatus):  # pragma: no cover - an impo
     raise RuntimeError(f"_CHANGES_STATUS_MAP does not map {sorted(set(ProposalStatus) - set(_REVIEW_STATUS_FOR))}")
 
 
+FOLDER_KEY = func.coalesce(RenameProposal.proposed_path, literal(""))
+"""The destination folder a proposal groups under; a rename in place (no folder) is ``""``. The Folder sort orders by it too."""
+GROUP_DIGEST_LENGTH = 12
+_FOLDER_DIGEST = func.substr(func.md5(FOLDER_KEY), 1, GROUP_DIGEST_LENGTH)
+
+
+def group_digest(folder_key: str) -> str:
+    """A short, stable stand-in for a folder: the heading's id and what the live-count refresh sends instead of the name.
+
+    The first 12 hex digits of the key's MD5 (``usedforsecurity=False``: an identifier, not a secret), computed in
+    SQL as ``substr(md5(key), 1, 12)`` too, so the server matches a digest without a folder name ever being in a URL
+    or an access log. Two stored keys that only LOOK alike (a composed and a decomposed accent) are two groups: stored
+    data is not normalized here.
+    """
+    return hashlib.md5(folder_key.encode(), usedforsecurity=False).hexdigest()[:GROUP_DIGEST_LENGTH]
+
+
 def changes_filter(status: str, search: str = "") -> tuple[ColumnElement[bool], ...]:
     """THE WHERE of one Changes Review view (phaze-p0iy7): the tab's statuses AND the search, each part optional.
 
     The list reads it; the tab counts take the same search part (:func:`_changes_review_stats`), and the bulk preview
     and the bulk approve and reject writes take it from the same :func:`changes_search_clause`. One more filter (a
-    destination folder, phaze-0dt94) is one more part here.
+    destination folder) is one more part here. Grouping by folder (phaze-0dt94) is an ORDER BY, not a filter: it never adds a part, so
+    the bulk writes need nothing from it.
     """
     parts: list[ColumnElement[bool]] = []
     if status in _CHANGES_STATUS_MAP:
@@ -167,6 +211,18 @@ async def _changes_review_stats(session: AsyncSession, search: str = "") -> Chan
         blocked=aggregate.blocked,
         rejected=aggregate.rejected,
     )
+
+
+async def _group_counts(session: AsyncSession, status: str, search: str, digests: Collection[str]) -> dict[str, int]:
+    """``{digest: rows}`` of the whole folder under this tab and search, for the given digests: ONE grouped query."""
+    if not digests:
+        return {}
+    stmt = (
+        select(_FOLDER_DIGEST.label("digest"), func.count().label("rows"))
+        .where(*changes_filter(status, search), _FOLDER_DIGEST.in_(tuple(digests)))
+        .group_by(_FOLDER_DIGEST)
+    )
+    return {row.digest: row.rows for row in (await session.execute(stmt)).all()}
 
 
 def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, include_confidence: bool = True) -> list[str]:
@@ -324,12 +380,18 @@ class SqlChangesReviewReader:
         threshold: int = 90,
         search: str = "",
         sort: SortOrder | None = None,
+        group_by_folder: bool = False,
     ) -> ChangesReviewPage:
         """One page of the view: tab, search (phaze-p0iy7) and sort, with the tab counts of the same search.
 
         ``sort`` is a RESOLVED ``CHANGES_SORT`` state (``routers/proposal_sort.py``); ``None`` is the default order,
         lowest confidence first with no confidence before any. The proposal id is always the last key, so a page
         boundary never splits or repeats rows that tie.
+
+        ``group_by_folder`` (phaze-0dt94) makes the folder the FIRST key: folders always A to Z, then the chosen sort
+        inside each folder, then the id. When the sort IS the folder, its direction applies to the folders. The page
+        is read with one row either side, so each end can say whether its group continues across the page break, and
+        the group counts (whole group under this tab and search, not this page's share) come from ONE grouped query.
         """
         active_status = status if status in {"all", *_CHANGES_STATUS_MAP} else "needs_review"
         try:
@@ -349,8 +411,16 @@ class SqlChangesReviewReader:
                     # The old-name key orders by a files column; files.id is the NOT NULL foreign key, so the join keeps every row.
                     query = query.join(FileRecord, FileRecord.id == RenameProposal.file_id)
                     order = sort.order_by()
-                query = query.order_by(*order, RenameProposal.id).offset((current_page - 1) * page_size).limit(page_size)
-                proposals = (await session.execute(query)).scalars().all()
+                if group_by_folder and not (sort is not None and getattr(sort, "key", None) == "folder"):
+                    order = (FOLDER_KEY.asc(), *order)
+                offset = (current_page - 1) * page_size
+                lead = 1 if group_by_folder and offset > 0 else 0
+                fetch = page_size + lead + (1 if group_by_folder else 0)
+                query = query.order_by(*order, RenameProposal.id).offset(offset - lead).limit(fetch)
+                fetched = list((await session.execute(query)).scalars().all())
+                proposals = fetched[lead : lead + page_size]
+                previous = fetched[0] if lead and proposals else None
+                following = fetched[lead + page_size] if len(fetched) > lead + page_size else None
                 collision_ids = await self._get_review_collision_ids(session)
                 roots = await agent_scan_roots(session, {proposal.file.agent_id for proposal in proposals})
                 rows = [
@@ -359,6 +429,18 @@ class SqlChangesReviewReader:
                     )
                     for proposal in proposals
                 ]
+                if group_by_folder:
+                    for row, proposal in zip(rows, proposals, strict=True):
+                        row["group_key"] = proposal.proposed_path or ""
+                        row["group_display"] = display_destination(
+                            proposal.file.current_path, proposal.proposed_path, "", roots.get(proposal.file.agent_id, ())
+                        ).rstrip("/")
+                    counts = await _group_counts(session, active_status, search, {group_digest(row["group_key"]) for row in rows})
+                    for row in rows:
+                        row["group_count"] = counts.get(group_digest(row["group_key"]))
+                    if rows:
+                        rows[0]["group_continued_from_previous"] = previous is not None and (previous.proposed_path or "") == rows[0]["group_key"]
+                        rows[-1]["group_continues_on_next"] = following is not None and (following.proposed_path or "") == rows[-1]["group_key"]
                 return ChangesReviewPage(
                     rows=rows,
                     pagination=Pagination(page=current_page, page_size=page_size, total=filtered_total),
@@ -380,6 +462,57 @@ class SqlChangesReviewReader:
         except Exception:
             logger.warning("changes_review_stats_degraded", exc_info=True)
             return None
+
+    async def get_changes_group_counts(self, session: AsyncSession, *, status: str, search: str, digests: Collection[str]) -> dict[str, int] | None:
+        """Live heading counts for the folders named by ``digests``; ``None`` when the read failed (the headings then keep what they show)."""
+        try:
+            async with session.begin_nested():
+                return await _group_counts(session, status if status in {"all", *_CHANGES_STATUS_MAP} else "needs_review", search, digests)
+        except Exception:
+            logger.warning("changes_group_counts_degraded", exc_info=True)
+            return None
+
+    async def get_changes_file_page(self, session: AsyncSession, raw_file_id: str, *, threshold: int = 90) -> ChangesFilePage:
+        """The proposal for one file, whatever its status (phaze-0dt94): the pending one if there is one, else the newest.
+
+        A malformed id, a well-formed id no file has, and a file with no proposal are three plain outcomes, never an error.
+        With several proposals the order is fixed (pending first, then ``created_at`` newest first, then id), and ``others``
+        counts the others. A read that raised is a fourth outcome, ``unreadable``: said plainly, never a 500.
+        """
+        try:
+            file_id = uuid.UUID(raw_file_id.strip())
+        except ValueError:
+            return ChangesFilePage(outcome="malformed", rows=[])
+        try:
+            return await self._file_page(session, file_id, threshold)
+        except Exception:
+            logger.warning("changes_file_page_degraded", exc_info=True)
+            return ChangesFilePage(outcome="unreadable", rows=[])
+
+    async def _file_page(self, session: AsyncSession, file_id: uuid.UUID, threshold: int) -> ChangesFilePage:
+        async with session.begin_nested():
+            if (await session.execute(select(FileRecord.id).where(FileRecord.id == file_id))).first() is None:
+                return ChangesFilePage(outcome="unknown_file", rows=[])
+            ordered = (
+                select(RenameProposal)
+                .options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
+                .where(RenameProposal.file_id == file_id)
+                .order_by(
+                    case((RenameProposal.status == ProposalStatus.PENDING.value, 0), else_=1),
+                    RenameProposal.created_at.desc(),
+                    RenameProposal.id.desc(),
+                )
+            )
+            found = list((await session.execute(ordered)).scalars().all())
+            if not found:
+                return ChangesFilePage(outcome="no_proposal", rows=[])
+            shown = found[0]
+            collision_ids = await self._get_review_collision_ids(session)
+            roots = await agent_scan_roots(session, {shown.file.agent_id})
+            row = _build_changes_review_row(
+                shown, collision_ids, self._proposal_review_digest, threshold=threshold, scan_roots=roots.get(shown.file.agent_id, ())
+            )
+            return ChangesFilePage(outcome="found", rows=[row], tab=row["status"], others=len(found) - 1)
 
     async def get_pending_proposal_rows(self, session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:
         try:
