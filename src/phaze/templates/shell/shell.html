@@ -69,6 +69,7 @@
     {# phaze-dwevc: the count formatter (window.formatCount) every x-text count binding calls. NOT deferred, and it sits before
        Alpine: a deferred Alpine evaluates its first x-text after this has run, so no binding can see an undefined formatter. #}
     <script src="{{ static_url('js/format_count.js') }}"></script>
+    <script defer src="{{ static_url('js/local_time.js') }}"></script>
     <script defer src="{{ static_url('js/analysis_timeline.js') }}"></script>
 
     <!-- HTMX SSE extension -->

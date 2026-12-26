@@ -21,6 +21,7 @@ the web layer that owns the environments.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from phaze.services.review_diff import changed_segments
@@ -146,6 +147,26 @@ def register_page_name_globals(env: Environment) -> None:
     register_format_filters(env)
 
 
+def utc_text(value: datetime | None) -> str:
+    """``2026-12-26 08:31:25 UTC``: the server-side, zone-labelled text of a timestamp (phaze-sms59).
+
+    A naive value is taken as UTC (every ``DateTime(timezone=True)`` column hands back an aware one, so
+    this only guards a hand-built value). ``None`` renders the dash the app uses for "no value".
+    """
+    if value is None:
+        return "—"
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def utc_iso(value: datetime | None) -> str:
+    """The ``datetime`` attribute of a ``<time>`` element: ISO 8601 in UTC with a ``Z`` suffix."""
+    if value is None:
+        return ""
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def register_format_filters(env: Environment) -> None:
     """Register the display-format Jinja filters on ``env`` (phaze-nwmsu).
 
@@ -156,6 +177,8 @@ def register_format_filters(env: Environment) -> None:
     """
     env.filters["duration"] = format_duration
     env.filters["thousands"] = format_count
+    env.filters["utc_text"] = utc_text
+    env.filters["utc_iso"] = utc_iso
     env.filters["changed_segments"] = changed_segments
 
 
@@ -168,4 +191,6 @@ __all__ = [
     "register_format_filters",
     "register_page_name_globals",
     "register_set_glyph_globals",
+    "utc_iso",
+    "utc_text",
 ]

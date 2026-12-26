@@ -111,4 +111,6 @@ def test_waiting_lane_pill_keeps_its_alert_role() -> None:
 def test_status_badge_keeps_its_default_aria_label_and_glyph_indicator() -> None:
     html = _render("""{% import "ui/primitives.html" as ui %}{{ ui.status_badge('Meta', 'in flight', 'accent', '●', true) }}""")
     assert 'aria-label="Meta: in flight"' in html
-    assert '<span aria-hidden="true">●</span>' in html and "uppercase" in html and "motion-safe:animate-pulse" in html
+    assert (
+        '<span aria-hidden="true" class="motion-safe:animate-pulse">●</span>' in html and "uppercase" in html and "motion-safe:animate-pulse" in html
+    )

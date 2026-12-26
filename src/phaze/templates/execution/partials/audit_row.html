@@ -1,13 +1,14 @@
 {% import "ui/primitives.html" as ui %}
+{% from "execution/partials/_audit_status.html" import audit_status_badge %}
 <tr class="border-b border-gray-100 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-phaze-panel dark:bg-phaze-panel">
     <td class="px-4 py-3">
         {{ ui.status_pill(log.operation|capitalize, 'neutral') }}
     </td>
-    <td class="px-4 py-3 max-w-xs truncate" title="{{ log.source_path }}">
-        {{ log.source_path }}
-    </td>
-    <td class="px-4 py-3 max-w-xs truncate" title="{{ log.destination_path }}">
-        {{ log.destination_path }}
+    {# phaze-sms59: old and new path stacked in ONE cell, in full. Never truncated: the point of an audit row is the
+       exact path that moved, so a long unbroken name wraps (break-all) rather than being cut with an ellipsis. #}
+    <td class="px-4 py-3 min-w-0 font-mono text-xs break-all" data-audit-paths>
+        <div><span class="text-muted font-sans">From</span> <span data-audit-old-path>{{ log.source_path }}</span></div>
+        <div class="mt-1"><span class="text-muted font-sans">To</span> <span data-audit-new-path>{{ log.destination_path }}</span></div>
     </td>
     <td class="px-4 py-3">
         {# phaze-0sv3: gate on the terminal status, not on operation. ``operation`` is only ever
@@ -27,18 +28,10 @@
         {% endif %}
     </td>
     <td class="px-4 py-3">
-        {% if log.status == "completed" %}
-            {{ ui.status_badge('Status', 'Completed', 'success', '✓') }}
-        {% elif log.status == "failed" %}
-            {{ ui.status_badge('Status', 'Failed', 'danger', '✕') }}
-        {% elif log.status == "in_progress" %}
-            {{ ui.status_badge('Status', 'in flight', 'accent', '●', true) }}
-        {% else %}
-            {{ ui.status_badge('Status', 'in flight', 'accent', '●', true) }}
-        {% endif %}
+        {{ audit_status_badge(log.status) }}
     </td>
     <td class="px-4 py-3 text-muted ">
-        {{ log.executed_at.strftime('%Y-%m-%d %H:%M:%S') }}
+        {{ ui.local_time(log.executed_at) }}
     </td>
     <td class="px-4 py-3 text-danger ">
         {% if log.error_message %}
