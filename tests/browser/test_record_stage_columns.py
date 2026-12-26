@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from phaze.models.scheduling_ledger import SchedulingLedger
-from tests.browser.helpers import open_shell, settled, swap_settles
+from tests.browser.helpers import open_shell, record_lookup_loaded, settled, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -34,6 +34,9 @@ async def test_stage_status_columns_align_without_overflow(open_page: Any, seed:
 
     panel = page.locator(f"#record-stage-eligibility-{file.id}")
     await panel.wait_for(state="visible")
+    # The remote look-up slot above this panel swaps in lazily (hx-trigger="load") and changes its height; measuring before it
+    # lands read labels and pills from two different layouts, 224 px apart (seen once phaze-efzqq served the scripts locally).
+    await record_lookup_loaded(page)
     await page.evaluate("document.fonts.ready")
     labels = panel.locator('button[aria-label^="Show "]')
     pills = panel.locator('[id^="stage-pill-"] > span')
