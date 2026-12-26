@@ -230,10 +230,15 @@ async def test_cmdk_grouped_results(client: AsyncClient, seed_distinct_artists) 
     # Selectable rows are role="option"; group headers are role="presentation" (skipped by roving nav).
     assert 'role="option"' in body
     assert 'role="presentation"' in body
-    # Domain results share Files; route links and mutations have distinct groups.
-    for group in ("Navigate", "Files", "Commands"):
-        assert group in body
+    # Domain results share Files. phaze-ga13v: Navigate and Commands only list rows matching the query,
+    # so they are absent for 'bonobo' and present for an empty query.
+    assert "Files" in body
+    for group in ("Navigate", "Commands"):
+        assert group not in body
     assert ">Artists<" not in body
+    empty = (await client.get("/search/", headers={"HX-Request": "true"})).text
+    for group in ("Navigate", "Commands"):
+        assert group in empty
 
 
 @pytest.mark.asyncio
@@ -256,7 +261,7 @@ async def test_distinct_artists_query(session: AsyncSession, seed_distinct_artis
 async def test_cmdk_current_navigation_and_mutation_commands(client: AsyncClient, seed_distinct_artists) -> None:  # type: ignore[no-untyped-def]
     """RECORD-02: current route links and confirmed mutation commands replace the retired command set."""
     await seed_distinct_artists()
-    r = await client.get("/search/", params={"q": "bonobo"}, headers={"HX-Request": "true"})
+    r = await client.get("/search/", headers={"HX-Request": "true"})
     assert r.status_code == 200
     body = r.text
     for row_id in ("cmdk-nav-summary", "cmdk-nav-rename", "cmdk-nav-agents", "cmdk-cmd-analyze", "cmdk-cmd-metadata"):

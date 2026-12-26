@@ -38,7 +38,11 @@
         palette closed. hide(false) skips the focus-return to #cmdk-trigger: the record host is
         moving focus to its own heading on this same tick, and it owns focus from here. #}
      @record:open.window="if (open) hide(false)"
-     @htmx:after-swap="onResults()">
+     @htmx:before-swap="guardStale($event)"
+     @htmx:after-swap="swapped($event)"
+     @htmx:response-error="failed()"
+     @htmx:send-error="failed()"
+     @htmx:send-abort="inflight = false">
 
     <div x-show="open"
          style="display:none"
@@ -75,6 +79,12 @@
                        hx-trigger="load, input changed delay:200ms"
                        hx-target="#cmdk-results"
                        hx-swap="innerHTML"
+                       {# phaze-ga13v: a newer keystroke aborts the older in-flight search (hx-sync replace), and
+                          guardStale() drops any answer that is not for the text now in the box. #}
+                       hx-sync="this:replace"
+                       @input="dirty = true; cancelEnter()"
+                       @htmx:before-request="inflight = true"
+                       @htmx:after-request="inflight = false"
                        @keydown.down.prevent="move(1)"
                        @keydown.up.prevent="move(-1)"
                        @keydown.enter.prevent="activate()"
@@ -134,13 +144,34 @@
     function cmdkPalette() {
         return {
             open: false,
-            activeIndex: 0,
+            activeIndex: -1,
             items: [],
             activeId: null,
+            seeded: false,
+            // dirty: the box holds text whose answer has not been swapped in yet (debounce or in flight).
+            // enterQueued: Enter was pressed while dirty; it fires ONCE on the settled result, and is
+            // dropped when the text changes, the palette closes or the request fails.
+            dirty: false,
+            inflight: false,
+            enterQueued: false,
             show() {
                 this.open = true;
                 this.$nextTick(() => {
-                    if (this.$refs.input) this.$refs.input.focus();
+                    const input = this.$refs.input;
+                    if (input) {
+                        // A search link (/search/?q=X) arrives as ?palette=1&q=X. The text goes in through
+                        // .value only: it is never parsed as markup or script.
+                        const q = new URLSearchParams(window.location.search).get('q');
+                        if (q !== null && !this.seeded) {
+                            this.seeded = true;
+                            input.value = q;
+                            this.dirty = true;
+                            window.htmx.trigger(input, 'input');
+                        }
+                        input.focus();
+                        // Old text stays on reopen, selected, so typing replaces it.
+                        input.select();
+                    }
                     this.onResults();
                 });
             },
@@ -148,6 +179,7 @@
             // @record:open.window handler on the root. Every other caller wants the default.
             hide(returnFocus = true) {
                 this.open = false;
+                this.cancelEnter();
                 if (!returnFocus) return;
                 // Defer focus-return to after Alpine tears the panel down: focusing the
                 // trigger synchronously here is undone when the browser resets focus to
@@ -158,10 +190,41 @@
                     if (trigger) window.setTimeout(() => trigger.focus(), 0);
                 });
             },
+            cancelEnter() {
+                this.enterQueued = false;
+            },
+            // An answer for text that is no longer in the box must not replace a newer one.
+            guardStale(e) {
+                const cfg = e.detail && e.detail.requestConfig;
+                const input = this.$refs.input;
+                if (!cfg || !input || cfg.elt !== input) return;
+                if ((cfg.parameters && cfg.parameters.q) !== undefined && cfg.parameters.q !== input.value) {
+                    e.detail.shouldSwap = false;
+                }
+            },
+            swapped(e) {
+                const cfg = e.detail && e.detail.requestConfig;
+                if (cfg && cfg.elt === this.$refs.input) this.dirty = false;
+                this.onResults();
+                if (this.enterQueued && !this.dirty) {
+                    this.enterQueued = false;
+                    this.activate();
+                }
+            },
+            failed() {
+                this.cancelEnter();
+                this.dirty = false;
+                this.inflight = false;
+                this.items = [];
+                this.activeIndex = -1;
+                this.syncActive();
+            },
+            // The default row is the first SAFE one. A row that changes something (data-unsafe) is never
+            // selected automatically, even when it is the only match: the operator arrows to it (phaze-45uu).
             onResults() {
                 if (!this.$refs.results) return;
                 this.items = Array.from(this.$refs.results.querySelectorAll('[role="option"]'));
-                this.activeIndex = 0;
+                this.activeIndex = this.items.findIndex((el) => !el.hasAttribute('data-unsafe'));
                 this.syncActive();
             },
             syncActive() {
@@ -177,10 +240,15 @@
             },
             move(delta) {
                 if (!this.items.length) return;
-                this.activeIndex = (this.activeIndex + delta + this.items.length) % this.items.length;
+                if (this.activeIndex < 0) this.activeIndex = delta > 0 ? 0 : this.items.length - 1;
+                else this.activeIndex = (this.activeIndex + delta + this.items.length) % this.items.length;
                 this.syncActive();
             },
             activate() {
+                if (this.dirty) {
+                    this.enterQueued = true;
+                    return;
+                }
                 const el = this.items[this.activeIndex];
                 if (el) el.click();
             },

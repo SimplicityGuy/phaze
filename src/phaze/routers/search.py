@@ -2,6 +2,7 @@
 
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -13,7 +14,7 @@ from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_frag
 from phaze.services.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MIN_PAGE_SIZE
 from phaze.services.pg_text import sanitize_pg_text
 from phaze.services.search_queries import SearchFacets, SearchResult, distinct_artists, search
-from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
+from phaze.web.template_globals import palette_pages, register_page_name_globals, register_set_glyph_globals
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -21,6 +22,38 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 register_set_glyph_globals(templates.env)
 register_page_name_globals(templates.env)
 router = APIRouter(prefix="/search", tags=["search"])
+
+
+# The palette's commands, by (id, visible label). Both POST and change state, so neither may ever be the
+# automatically selected row (phaze-45uu); the template marks them ``data-unsafe`` and the palette script
+# skips them when it picks the default.
+PALETTE_COMMANDS: tuple[tuple[str, str], ...] = (("analyze", "Run analysis"), ("metadata", "Extract metadata"))
+
+
+def _label_rank(label: str, needle: str) -> int | None:
+    """0 when the label or one of its words starts with ``needle``, 1 for a plain substring, None for no match."""
+    folded = label.casefold()
+    if folded.startswith(needle) or any(word.startswith(needle) for word in folded.split()):
+        return 0
+    return 1 if needle in folded else None
+
+
+def rank_navigation(query: str | None) -> tuple[list[tuple[str, str, str]], list[tuple[str, str]]]:
+    """The Navigate pages and Commands to show for ``query`` (phaze-ga13v).
+
+    No query: every page and command, in display order, so Summary stays the first row (a safe GET).
+    A query: only the rows whose visible label matches it, case-insensitively, prefix/word-start matches ahead
+    of substring matches, ties in the page table's order. Hiding the rest is what keeps file matches inside the
+    visible box instead of below 15 static rows.
+    """
+    pages = palette_pages()
+    needle = (query or "").strip().casefold()
+    if not needle:
+        return pages, list(PALETTE_COMMANDS)
+    ranked = [(rank, i, page) for i, page in enumerate(pages) if (rank := _label_rank(page[1], needle)) is not None]
+    ranked.sort(key=lambda t: (t[0], t[1]))
+    commands = [c for c in PALETTE_COMMANDS if _label_rank(c[1], needle) is not None]
+    return [page for _r, _i, page in ranked], commands
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -58,7 +91,12 @@ async def search_page(
         # palette-results fragment below depending on request headers alone (guarded against
         # today only because nothing yet pushes a /search/ URL -- see the phaze-64uy note above),
         # so the redirect must be as browser-uncacheable as the fragment is.
-        return RedirectResponse(url="/?palette=1", status_code=302, headers=DUAL_SHAPE_RESPONSE_HEADERS)
+        # phaze-ga13v: a search link keeps its query. ``q`` is untrusted, so it only ever travels
+        # percent-encoded through ``urlencode`` here; the shell puts it in the input with
+        # ``input.value`` (never as markup or script), so nothing in it can be interpreted.
+        cleaned = sanitize_pg_text(q) if q else ""
+        target = "/?" + urlencode({"palette": "1", "q": cleaned}) if cleaned else "/?palette=1"
+        return RedirectResponse(url=target, status_code=302, headers=DUAL_SHAPE_RESPONSE_HEADERS)
 
     # phaze-qiwc: q/artist/genre are predicate operands (tsquery text, ILIKE pattern), never
     # persisted, so silently stripping an unstorable char changes neither meaning nor a stored
@@ -96,8 +134,12 @@ async def search_page(
     if q and len(q) >= 2:
         artists = await distinct_artists(session, q)
 
+    nav_pages, commands = rank_navigation(q)
+
     context = {
         "request": request,
+        "nav_pages": nav_pages,
+        "commands": [c[0] for c in commands],
         "query": q,
         "file_results": [r for r in results if r.result_type == "file"],
         "tracklist_results": [r for r in results if r.result_type == "tracklist"],
