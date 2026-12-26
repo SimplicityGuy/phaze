@@ -12,7 +12,7 @@
 {% import "ui/primitives.html" as ui %}
 {% set _stats = changes_counts.stats %}
 <p id="stage-workspace-subcount" hx-swap-oob="true" class="mt-1 text-sm text-muted ">{{ changes_subcount }}</p>
-{% for status in ("all", "needs_review", "approved", "executed", "blocked", "rejected") %}
+{% for status, _label in changes_tabs %}
 <span id="changes-tab-count-{{ status }}" data-changes-count hx-swap-oob="true">{{ ui.tab_count(_stats[status] if _stats is not none else none) }}</span>
 {% endfor %}
 <p id="dag-seed-reviewPending" hx-swap-oob="true" x-init="$store.pipeline.reviewPending = {{ changes_counts.review_pending if changes_counts.review_pending is not none else 'null' }}" class="hidden"></p>

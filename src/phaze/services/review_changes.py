@@ -104,6 +104,16 @@ _CHANGES_STATUS_MAP: dict[str, tuple[ProposalStatus, ...]] = {
     "blocked": (ProposalStatus.FAILED,),
     "rejected": (ProposalStatus.REJECTED,),
 }
+CHANGES_TABS: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("needs_review", "Needs Review"),
+    ("approved", "Approved"),
+    ("executed", "Moving or moved"),
+    ("blocked", "Blocked"),
+    ("rejected", "Rejected"),
+)
+"""Every Changes Review tab, in order, as ``(status, label)``: the one list the page, the counts refresh and the bulk preview read."""
+CHANGES_TAB_KEYS: tuple[str, ...] = tuple(key for key, _label in CHANGES_TABS)
 _REVIEW_STATUS_FOR: dict[ProposalStatus, str] = {status: label for label, statuses in _CHANGES_STATUS_MAP.items() for status in statuses}
 if set(_REVIEW_STATUS_FOR) != set(ProposalStatus):  # pragma: no cover - an import-time guard; the enum test proves it holds
     raise RuntimeError(f"_CHANGES_STATUS_MAP does not map {sorted(set(ProposalStatus) - set(_REVIEW_STATUS_FOR))}")

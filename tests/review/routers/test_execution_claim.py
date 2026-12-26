@@ -445,3 +445,41 @@ async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review
     row_html = response.text[start : following if following != -1 else len(response.text)]
     assert "executing …" in row_html
     assert 'data-review-action="undo"' not in row_html
+
+
+# phaze-mt925: Changes Review's Approved is the Execute page's Approved metric
+
+
+def test_every_proposal_status_is_under_exactly_one_non_all_tab() -> None:
+    """The enum, not a hand-typed list: a status added without a tab fails here (the import-time guard in review_changes fails first)."""
+    from phaze.services.review_changes import _CHANGES_STATUS_MAP, CHANGES_TAB_KEYS
+
+    homes = [tab for status in ProposalStatus for tab, statuses in _CHANGES_STATUS_MAP.items() if status in statuses]
+    assert len(homes) == len(list(ProposalStatus)), "a status sits under no tab, or under more than one"
+    assert {tab: [s.value for s in statuses] for tab, statuses in _CHANGES_STATUS_MAP.items()}["executed"] == ["executing", "executed"]
+    assert ("all", *_CHANGES_STATUS_MAP) == CHANGES_TAB_KEYS, "the tab list the page, the counts refresh and the bulk preview share"
+
+
+async def test_approved_equals_the_execute_pages_approved_metric_not_its_ready_count(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession
+) -> None:
+    """Execute shows Approved (every persisted ``approved`` row) and a smaller ready count (what a batch would run); Review's Approved is the former."""
+    import re
+
+    client, _enqueue = app_client
+    await _agent(session)
+    await _agent(session, "agent-revoked", revoked=True)
+    await _proposal(session)  # ready
+    await _proposal(session, proposed_filename="bad/name.mp3")  # approved, but breaks a filename rule: Execute will not run it
+    await _proposal(session, agent_id="agent-revoked")  # approved, on a revoked agent: excluded from the batch
+    await _proposal(session, status=ProposalStatus.EXECUTING)
+    await _proposal(session, status=ProposalStatus.EXECUTED)
+
+    apply_html = (await client.get("/s/apply", headers={"HX-Request": "true"})).text
+    metric = re.search(r"<dt[^>]*>\s*Approved\s*</dt>\s*<dd[^>]*>\s*([\d,]+)\s*</dd>", apply_html)
+    assert metric is not None, "Execute's Approved metric did not render"
+    review = await _changes_review_stats(session)
+    assert int(metric.group(1).replace(",", "")) == review.approved == 3
+    assert review.executed == 2
+    ready = re.search(r"Execute ([\d,]+) approved operation", apply_html)
+    assert ready is not None and int(ready.group(1)) < review.approved, "the ready count is a different, smaller number"

@@ -365,15 +365,9 @@
     <nav class="{{ ui.tab_nav_class }} mb-4" aria-label="Changes Review filters">
         {# phaze-3n885: changes_stats is None when the counts could not be read; every chip is then a dash, never 0. #}
         {% set _cs = changes_stats %}
-        {% set tabs = [
-            ("all", "All", _cs.all if _cs is not none else none),
-            ("needs_review", "Needs Review", _cs.needs_review if _cs is not none else none),
-            ("approved", "Approved", _cs.approved if _cs is not none else none),
-            ("executed", "Moving or moved", _cs.executed if _cs is not none else none),
-            ("blocked", "Blocked", _cs.blocked if _cs is not none else none),
-            ("rejected", "Rejected", _cs.rejected if _cs is not none else none),
-        ] %}
-        {% for value, label, count in tabs %}
+        {# changes_tabs is services/review_changes.CHANGES_TABS: the one tab list, shared with the counts refresh. #}
+        {% for value, label in changes_tabs %}
+        {% set count = _cs[value] if _cs is not none else none %}
         <a href="{{ changes_urls[value] }}" data-changes-nav
            hx-get="{{ changes_urls[value] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
            {% if changes_view.status == value %}aria-current="page"{% endif %}
