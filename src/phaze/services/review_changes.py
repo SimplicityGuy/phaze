@@ -13,13 +13,14 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
 from phaze.services.destination_display import display_destination, owning_scan_root
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
-from phaze.services.proposal_queries import Pagination, ProposalStats
+from phaze.services.proposal_queries import Pagination, ProposalStats, changes_search_clause
 from phaze.services.review_diff import extension_change
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
+    from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
@@ -63,6 +64,15 @@ class ProposalWorkspacePage(NamedTuple):
     stats: ProposalStats
 
 
+class SortOrder(Protocol):
+    """A resolved sort, as the reader needs it: the ORDER BY of a whitelisted column (``column_sort.SortState``).
+
+    Stated here as a port so this capability module never imports a router (``test_review_module_boundaries``).
+    """
+
+    def order_by(self) -> tuple[Any, ...]: ...
+
+
 class ChangesReviewReader(Protocol):
     """Consumer-facing port for proposal-backed review workspace reads."""
 
@@ -74,9 +84,11 @@ class ChangesReviewReader(Protocol):
         page: int,
         page_size: int,
         threshold: int = 90,
+        search: str = "",
+        sort: SortOrder | None = None,
     ) -> ChangesReviewPage: ...
 
-    async def get_changes_review_stats(self, session: AsyncSession) -> ChangesReviewStats | None: ...
+    async def get_changes_review_stats(self, session: AsyncSession, *, search: str = "") -> ChangesReviewStats | None: ...
 
     async def get_pending_proposal_rows(self, session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows: ...
 
@@ -119,7 +131,24 @@ if set(_REVIEW_STATUS_FOR) != set(ProposalStatus):  # pragma: no cover - an impo
     raise RuntimeError(f"_CHANGES_STATUS_MAP does not map {sorted(set(ProposalStatus) - set(_REVIEW_STATUS_FOR))}")
 
 
-async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
+def changes_filter(status: str, search: str = "") -> tuple[ColumnElement[bool], ...]:
+    """THE WHERE of one Changes Review view (phaze-p0iy7): the tab's statuses AND the search, each part optional.
+
+    The list reads it; the tab counts take the same search part (:func:`_changes_review_stats`), and the bulk preview
+    and the bulk approve and reject writes take it from the same :func:`changes_search_clause`. One more filter (a
+    destination folder, phaze-0dt94) is one more part here.
+    """
+    parts: list[ColumnElement[bool]] = []
+    if status in _CHANGES_STATUS_MAP:
+        parts.append(RenameProposal.status.in_(tuple(one.value for one in _CHANGES_STATUS_MAP[status])))
+    search_part = changes_search_clause(search)
+    if search_part is not None:
+        parts.append(search_part)
+    return tuple(parts)
+
+
+async def _changes_review_stats(session: AsyncSession, search: str = "") -> ChangesReviewStats:
+    """Each tab's count. With a search, the counts are of the MATCHING rows (phaze-p0iy7), from :func:`changes_filter`."""
     count_stmt = select(
         func.count().label("all"),
         func.count(case((RenameProposal.status == ProposalStatus.PENDING.value, 1))).label("needs_review"),
@@ -128,6 +157,7 @@ async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
         func.count(case((RenameProposal.status == ProposalStatus.FAILED.value, 1))).label("blocked"),
         func.count(case((RenameProposal.status == ProposalStatus.REJECTED.value, 1))).label("rejected"),
     ).select_from(RenameProposal)
+    count_stmt = count_stmt.where(*changes_filter("all", search))
     aggregate = (await session.execute(count_stmt)).one()
     return ChangesReviewStats(
         all=aggregate.all,
@@ -292,22 +322,34 @@ class SqlChangesReviewReader:
         page: int,
         page_size: int,
         threshold: int = 90,
+        search: str = "",
+        sort: SortOrder | None = None,
     ) -> ChangesReviewPage:
+        """One page of the view: tab, search (phaze-p0iy7) and sort, with the tab counts of the same search.
+
+        ``sort`` is a RESOLVED ``CHANGES_SORT`` state (``routers/proposal_sort.py``); ``None`` is the default order,
+        lowest confidence first with no confidence before any. The proposal id is always the last key, so a page
+        boundary never splits or repeats rows that tie.
+        """
         active_status = status if status in {"all", *_CHANGES_STATUS_MAP} else "needs_review"
         try:
             async with session.begin_nested():
-                stats = await _changes_review_stats(session)
-                query = select(RenameProposal).options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
-                if active_status != "all":
-                    query = query.where(RenameProposal.status.in_(tuple(one.value for one in _CHANGES_STATUS_MAP[active_status])))
+                stats = await _changes_review_stats(session, search)
+                query = (
+                    select(RenameProposal)
+                    .options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
+                    .where(*changes_filter(active_status, search))
+                )
                 filtered_total = getattr(stats, active_status) if active_status != "all" else stats.all
                 total_pages = max(1, (filtered_total + page_size - 1) // page_size)
                 current_page = min(max(page, 1), total_pages)
-                query = (
-                    query.order_by(RenameProposal.confidence.asc().nulls_first(), RenameProposal.id)
-                    .offset((current_page - 1) * page_size)
-                    .limit(page_size)
-                )
+                if sort is None:
+                    order: tuple[Any, ...] = (RenameProposal.confidence.asc().nulls_first(),)
+                else:
+                    # The old-name key orders by a files column; files.id is the NOT NULL foreign key, so the join keeps every row.
+                    query = query.join(FileRecord, FileRecord.id == RenameProposal.file_id)
+                    order = sort.order_by()
+                query = query.order_by(*order, RenameProposal.id).offset((current_page - 1) * page_size).limit(page_size)
                 proposals = (await session.execute(query)).scalars().all()
                 collision_ids = await self._get_review_collision_ids(session)
                 roots = await agent_scan_roots(session, {proposal.file.agent_id for proposal in proposals})
@@ -326,14 +368,15 @@ class SqlChangesReviewReader:
             logger.warning("changes_review_page_degraded", exc_info=True)
             return ChangesReviewPage(rows=[], pagination=Pagination(page=1, page_size=page_size, total=0), stats=None)
 
-    async def get_changes_review_stats(self, session: AsyncSession) -> ChangesReviewStats | None:
+    async def get_changes_review_stats(self, session: AsyncSession, *, search: str = "") -> ChangesReviewStats | None:
         """The page's status counts alone, read live, or ``None`` when the read failed.
 
         phaze-3n885: the counts refresh a row action asks for. One aggregate over the proposals (about 5 ms at 12,000).
+        phaze-p0iy7: with ``search``, the counts of the matching rows, the numbers the searched tabs show.
         """
         try:
             async with session.begin_nested():
-                return await _changes_review_stats(session)
+                return await _changes_review_stats(session, search)
         except Exception:
             logger.warning("changes_review_stats_degraded", exc_info=True)
             return None

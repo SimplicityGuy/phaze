@@ -21,11 +21,12 @@
        `hx-sync="this:replace"` aborts a read still in flight when a newer one starts, so an older answer can never land
        over a newer one. hx-swap="none": only the response's out-of-band header line, tab chips and rail seed land, and
        the old numbers stay on screen until the new ones arrive. It sits OUTSIDE the list, so it survives the list swap a
-       tab or a bulk action makes, and it sends the active tab, which decides how many tag decisions the header names.
+       tab or a bulk action makes, and it sends the active tab, which decides how many tag decisions the header names, and
+       the search (phaze-p0iy7), so the tab chips keep counting the matching rows.
        If the refresh itself fails, the numbers are no longer known to be current, so they become dashes. #}
     <div id="changes-counts-refresh" hidden aria-hidden="true"
          hx-get="/proposals/review-counts" hx-trigger="changes-review-changed from:body delay:300ms" hx-sync="this:replace" hx-swap="none"
-         hx-vals='js:{status: new URLSearchParams(location.search).get("status") || ""}'
+         hx-vals='js:{status: new URLSearchParams(location.search).get("status") || "", q: new URLSearchParams(location.search).get("q") || ""}'
          x-data="{
             unknown() {
                 document.querySelectorAll('[data-changes-count] [data-not-status-pill]').forEach((chip) => { chip.textContent = '—'; });

@@ -22,6 +22,14 @@
                       .total_pages .has_prev .has_next .start .end.
      * pager_url    -- path to request (e.g. "/s/propose").
      * pager_target -- css selector of the swap target (e.g. "#propose-workspace-list").
+     Optional, for a list that re-renders its whole container (Changes Review, phaze-p0iy7). The defaults keep the
+     Propose pager exactly as it was:
+     * pager_swap   -- hx-swap of every control; default "innerHTML". Changes Review passes "outerHTML".
+     * pager_links  -- true renders each control as <a href> (reload, Back and open-in-a-new-tab work, and the
+                       control carries `data-changes-nav`, so Changes Review's sync() keeps its selection and
+                       threshold in it). Default false: <button>s, as before.
+     * pager_extra  -- an urlencoded query string appended to every URL (Changes Review: threshold, selection).
+     * pager_label  -- the nav's aria-label; default "Pagination".
 
    POST-ACTION TOTALS (phaze-a6hm.9 acceptance): this partial renders INSIDE the list container, so
    it is re-rendered by the same swap that re-renders the rows and always reports the totals of the
@@ -39,24 +47,36 @@
    Emits NO id of its own: it is re-rendered wholesale on every swap and appears exactly once per
    container, so it adds no id-collision surface (this repo has four duplicate-id OOB bugs on
    record). #}
+{% set _swap = pager_swap | default("innerHTML") %}
+{% set _links = pager_links | default(false) %}
+{% set _extra = ("&" ~ pager_extra) if pager_extra | default("") else "" %}
+{% macro pager_control(target_url, aria_label, classes, current_attr="") %}
+    {%- if _links -%}
+    <a href="{{ target_url }}" data-changes-nav hx-get="{{ target_url }}" hx-target="{{ pager_target }}" hx-swap="{{ _swap }}" hx-push-url="true" {{ current_attr | safe }} aria-label="{{ aria_label }}" class="{{ classes }} inline-flex min-h-11 min-w-11 items-center justify-center sm:min-h-0 sm:min-w-0">{{ caller() }}</a>
+    {%- else -%}
+    <button
+                hx-get="{{ target_url }}"
+                hx-target="{{ pager_target }}"
+                hx-swap="{{ _swap }}"
+                hx-push-url="true"
+                {{ current_attr | safe }}
+                aria-label="{{ aria_label }}"
+                class="{{ classes }}"
+            >{{ caller() }}</button>
+    {%- endif -%}
+{% endmacro %}
 {% if pagination.total_pages > 1 or pagination.total %}
-<div class="flex items-center justify-between mt-4 px-6 pb-4 text-sm">
+<div class="flex flex-wrap items-center justify-between gap-2 mt-4 px-6 pb-4 text-sm">
     <div class="text-muted ">
         Showing {{ pagination.start | thousands }}-{{ pagination.end | thousands }} of {{ pagination.total | thousands }} proposals
     </div>
 
     {% if pagination.total_pages > 1 %}
-    <nav class="flex items-center gap-1" aria-label="Pagination">
+    <nav class="flex flex-wrap items-center gap-1" aria-label="{{ pager_label | default('Pagination') }}">
         {% macro page_link(target_page, label, is_current=false) %}
-            <button
-                hx-get="{{ pager_url }}?{{ view.query(page=target_page) }}"
-                hx-target="{{ pager_target }}"
-                hx-swap="innerHTML"
-                hx-push-url="true"
-                {% if is_current %}aria-current="page"{% endif %}
-                aria-label="{{ 'Page ' ~ target_page if label is none else label }}"
-                class="{% if is_current %}bg-action-brand text-white{% else %}text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel{% endif %} rounded px-3 py-1"
-            >{{ label if label is not none else target_page }}</button>
+            {% call pager_control(pager_url ~ "?" ~ view.query(page=target_page) ~ _extra, 'Page ' ~ target_page if label is none else label,
+                                  ("bg-action-brand text-white" if is_current else "text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel") ~ " rounded px-3 py-1",
+                                  'aria-current="page"' if is_current else "") %}{{ label if label is not none else target_page }}{% endcall %}
         {% endmacro %}
 
         {% set total_pages = pagination.total_pages %}
@@ -91,15 +111,9 @@
     <div class="flex items-center gap-2">
         <span class="text-muted ">Per page:</span>
         {% for size in page_size_choices %}
-            <button
-                hx-get="{{ pager_url }}?{{ view.query(page_size=size, page=1) }}"
-                hx-target="{{ pager_target }}"
-                hx-swap="innerHTML"
-                hx-push-url="true"
-                aria-label="Show {{ size }} per page"
-                {% if pagination.page_size == size %}aria-current="true"{% endif %}
-                class="{% if pagination.page_size == size %}font-semibold text-info {% else %}text-muted hover:text-gray-700 dark:hover:text-gray-300{% endif %} px-1"
-            >{{ size }}</button>
+            {% call pager_control(pager_url ~ "?" ~ view.query(page_size=size, page=1) ~ _extra, "Show " ~ size ~ " per page",
+                                  ("font-semibold text-info " if pagination.page_size == size else "text-muted hover:text-gray-700 dark:hover:text-gray-300") ~ " px-1",
+                                  'aria-current="true"' if pagination.page_size == size else "") %}{{ size }}{% endcall %}
         {% endfor %}
     </div>
 </div>

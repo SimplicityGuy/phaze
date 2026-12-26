@@ -214,14 +214,15 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
     low = await seed.proposal(filename="slider-low.mp3", confidence=0.95)
     async with page_at(viewport="phone", theme=theme) as page:
         await page.emulate_media(reduced_motion="reduce")
-        await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc&page_size=50")
+        # phaze-p0iy7: q now filters the list and the preview, so the carried search is one both rows match.
+        await open_shell(page, "/s/rename?status=all&q=slider&sort=name&order=desc&page_size=50")
         await open_bulk_panel(page)
         preview = page.get_by_role("region", name="Bulk approval preview")
-        await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
+        await preview.get_by_text("2 eligible at 90% matching “slider”", exact=True).wait_for()
         slider = page.get_by_label("Minimum confidence:", exact=False)
         await slider.focus()
         await slider.press("End")
-        await preview.get_by_text("1 eligible at 99%", exact=True).wait_for()
+        await preview.get_by_text("1 eligible at 99% matching “slider”", exact=True).wait_for()
         assert await page.locator('output[for="changes-confidence-threshold"]').inner_text() == "99%"
         assert await slider.evaluate("el => getComputedStyle(el).transitionDuration") == "0s"
         row = preview.locator(f'[data-preview-proposal="{high.id}"]')
@@ -246,8 +247,8 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
         query = parse_qs(requests[0].url.split("?", 1)[1], keep_blank_values=True)
         assert (
             query["status"] == ["all"]
-            and query["q"] == ["retained"]
-            and query["sort"] == ["filename"]
+            and query["q"] == ["slider"]
+            and query["sort"] == ["name"]
             and query["order"] == ["desc"]
             and query["page_size"] == ["50"]
             and query["threshold"] == ["99"]
@@ -362,10 +363,11 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     from urllib.parse import parse_qs
 
     proposal = await seed.proposal(filename="undo-threshold.mp3", confidence=0.99)
-    await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc")
+    # phaze-p0iy7: q now filters the list and the preview, so the carried search is one the row matches.
+    await open_shell(page, "/s/rename?status=all&q=undo-threshold&sort=name&order=desc")
     await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
-    await preview.get_by_text("1 eligible at 90%", exact=True).wait_for()
+    await preview.get_by_text("1 eligible at 90% matching “undo-threshold”", exact=True).wait_for()
     page.once("dialog", lambda dialog: dialog.accept())
     await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
     await page.get_by_text("1 approved, 0 skipped.", exact=True).wait_for()
@@ -382,7 +384,7 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     request = await request_info.value
     assert parse_qs(request.post_data)["threshold"] == ["99"]
     query = parse_qs(request.url.split("?", 1)[1])
-    assert query["threshold"] == ["99"] and query["q"] == ["retained"] and query["sort"] == ["filename"]
+    assert query["threshold"] == ["99"] and query["q"] == ["undo-threshold"] and query["sort"] == ["name"]
     await page.get_by_text("1 reverted, 0 skipped. Edited, executed, or conflicting versions cannot be reverted.", exact=True).wait_for()
     assert await page.locator("#changes-confidence-threshold").input_value() == "99"
     await seed.session.refresh(proposal)

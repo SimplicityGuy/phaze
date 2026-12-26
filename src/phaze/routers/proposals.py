@@ -27,8 +27,7 @@ from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SH
 # Changes Review's container id + list context, so a bulk action re-renders that surface through
 # the SAME builder its GET uses. The edge is one-way -- routers/shell.py does not import this
 # module -- so there is no cycle.
-from phaze.routers.shell import build_changes_counts_context, build_changes_review_context
-from phaze.routers.view_state import ListViewState
+from phaze.routers.shell import build_changes_counts_context, build_changes_review_context, changes_view
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.destination_display import display_destination
@@ -49,6 +48,7 @@ from phaze.services.proposal_queries import (
     bulk_approve_selected_with_tokens,
     bulk_undo_approved,
     bulk_update_status,
+    count_pending_above_confidence,
     get_proposal_with_file,
     preview_bulk_approval_page,
     proposal_review_digest,
@@ -56,7 +56,6 @@ from phaze.services.proposal_queries import (
     update_proposal_status,
 )
 from phaze.services.review_changes import (
-    CHANGES_TAB_KEYS,
     COLLISION_CONFLICT_MESSAGE,
     _changes_review_warnings,
     agent_scan_roots,
@@ -780,7 +779,7 @@ def _parse_bulk_selection(review_tokens: list[str], proposal_ids: list[str]) -> 
 
 
 async def _transition_selected_proposals(
-    session: AsyncSession, action: str, reviewed: list[ProposalReviewToken], uuids: list[uuid.UUID], *, threshold: int = 90
+    session: AsyncSession, action: str, reviewed: list[ProposalReviewToken], uuids: list[uuid.UUID], *, threshold: int = 90, search: str = ""
 ) -> tuple[int, str, list[ProposalReviewToken]]:
     """Apply the operator's chosen bulk action to the parsed selection.
 
@@ -798,11 +797,14 @@ async def _transition_selected_proposals(
     zero rows because those rows are no longer PENDING. The action is idempotent by construction
     rather than by locking or a client-side guard, and the second submission's count is honestly 0
     rather than a repeat of the first answer.
+
+    phaze-p0iy7: ``search`` is the Changes Review search the request was made under. Both writes take it into their
+    own UPDATE's WHERE, so neither approves nor rejects a row that does not match it at the moment of the write.
     """
     if action == "approve_eligible":
-        approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100)
+        approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100, search=search)
         return len(approved), "approve", approved
-    return await bulk_update_status(session, uuids, ProposalStatus.REJECTED, allowed_from=_APPROVE_REJECT_FROM), action, []
+    return await bulk_update_status(session, uuids, ProposalStatus.REJECTED, allowed_from=_APPROVE_REJECT_FROM, search=search), action, []
 
 
 @router.patch("/bulk", response_class=HTMLResponse, description="Bulk approve or reject the selection Changes Review submitted.")
@@ -842,7 +844,10 @@ async def bulk_action(
     if action not in ("approve_eligible", "reject"):
         raise HTTPException(status_code=400, detail="Action must be 'approve_eligible' or 'reject'")
     reviewed, uuids = _parse_bulk_selection(review_tokens, proposal_ids)
-    count, toast_action, undo_tokens = await _transition_selected_proposals(session, action, reviewed, uuids, threshold=threshold)
+    # phaze-p0iy7: the search comes from this request's own URL (the preview builds it from the list's), like the tab.
+    count, toast_action, undo_tokens = await _transition_selected_proposals(
+        session, action, reviewed, uuids, threshold=threshold, search=changes_view(request).q
+    )
 
     changes_context = await build_changes_review_context(request, session, threshold=threshold)
     changes_context |= {
@@ -870,11 +875,14 @@ async def bulk_approval_preview(
 ) -> JSONResponse | HTMLResponse:
     """Inspect the exact eligible selection without changing any proposal or dispatching work."""
     reviewed, selected = _parse_bulk_selection(review_tokens, [])
-    view = ListViewState.from_request(request, status="needs_review", sort="confidence")
-    if view.status not in CHANGES_TAB_KEYS:
-        view = view.with_(status="needs_review")
-    preview = await preview_bulk_approval_page(session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100)
+    view = changes_view(request)
+    preview = await preview_bulk_approval_page(
+        session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100, search=view.q
+    )
     eligible = preview.tokens
+    # phaze-p0iy7: a capped preview says how many pending proposals at the threshold match in all (before the collision and
+    # name-rule checks, which only the listed rows get).
+    matching_total = await count_pending_above_confidence(session, threshold=threshold / 100, search=view.q) if preview.capped else None
     agent_ids = {proposal.file.agent_id for proposal in preview.proposals}
     agent_roots = (
         {
@@ -888,6 +896,8 @@ async def bulk_approval_preview(
         "threshold": threshold,
         "scope": scope,
         "capped": preview.capped,
+        "search": view.q,
+        "matching_total": matching_total,
         "eligible_count": len(eligible),
         "skipped_count": len(set(selected)) - len(eligible) if scope == "selected" else None,
         "eligible_ids": [str(token.proposal_id) for token in eligible],

@@ -29,6 +29,8 @@ async def test_bulk_preview_and_write_threshold_bounds(client: AsyncClient, thre
             "threshold": threshold,
             "scope": "selected",
             "capped": False,
+            "search": "",
+            "matching_total": None,
             "eligible_count": 0,
             "skipped_count": 0,
             "eligible_ids": [],
@@ -311,7 +313,8 @@ async def test_population_preview_lists_exact_bounded_operations_and_preserves_v
         )
         for index in range(501)
     ]
-    query = "status=all&q=retained&sort=filename&order=desc&page=2&page_size=50&selected=" + str(proposals[0].id)
+    # phaze-p0iy7: q now filters the preview, so the carried search is one all 501 rows match.
+    query = "status=all&q=target-&sort=name&order=desc&page=2&page_size=50&selected=" + str(proposals[0].id)
     preview = await client.post("/proposals/bulk/preview?" + query, data={"scope": "filtered", "threshold": 99}, headers={"HX-Request": "true"})
     assert preview.status_code == 200
     document = BeautifulSoup(preview.text, "html.parser")
@@ -327,8 +330,8 @@ async def test_population_preview_lists_exact_bounded_operations_and_preserves_v
     preserved = parse_qs(urlsplit(form["hx-patch"]).query, keep_blank_values=True)
     assert preserved == {
         "status": ["all"],
-        "q": ["retained"],
-        "sort": ["filename"],
+        "q": ["target-"],
+        "sort": ["name"],
         "order": ["desc"],
         "page": ["2"],
         "page_size": ["50"],
