@@ -91,7 +91,8 @@ class _AdapterSession:
     ("factory", "method", "kwargs", "expected"),
     [
         ("_changes_reader", "get_pending_proposal_rows", {}, review.PendingProposalRows([], 0, 0)),
-        ("_tagwrite_reader", "get_tagwrite_review_page", {}, review.TagwriteReviewPage([], False)),
+        # phaze-3n885: a failed tag read is unknown (None), never an empty queue counted as 0.
+        ("_tagwrite_reader", "get_tagwrite_review_page", {}, None),
         ("_dedupe_reader", "get_dedupe_groups", {"limit": review.GROUP_PAGE_SIZE}, []),
         ("_cue_reader", "get_cue_review_cards", {}, []),
     ],

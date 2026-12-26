@@ -1157,7 +1157,11 @@ async def test_no_response_marks_a_diff_row_as_an_out_of_band_swap(client: Async
     )
 
     assert response.status_code == 200
-    assert "hx-swap-oob" not in response.text
+    # phaze-3n885: the row's bulk-selection checkbox, which sits beside the row and outside its swap, is the ONE out-of-band
+    # element the answer carries. The row itself never is.
+    soup = BeautifulSoup(response.text, "html.parser")
+    assert [element.get("id") for element in soup.select("[hx-swap-oob]")] == [f"changes-select-{proposal.id}"]
+    assert soup.select_one(f"#rename-row-{proposal.id}") is not None
 
 
 # GET /proposals/ history-restore response shape (phaze-64uy)

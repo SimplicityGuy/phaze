@@ -22,12 +22,12 @@ from phaze.models.analysis import AnalysisResult, AnalysisWindow
 from phaze.models.file import FileRecord
 from phaze.models.proposal import APPROVE_REJECT_FROM, UNDO_FROM, ProposalStatus, RenameProposal
 from phaze.models.set_profile import SetProfile
-from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
+from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 
 # Changes Review's container id + list context, so a bulk action re-renders that surface through
 # the SAME builder its GET uses. The edge is one-way -- routers/shell.py does not import this
 # module -- so there is no cycle.
-from phaze.routers.shell import build_changes_review_context
+from phaze.routers.shell import build_changes_counts_context, build_changes_review_context
 from phaze.routers.view_state import ListViewState
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids, review_collides
@@ -324,13 +324,20 @@ async def _diff_row_response(
     if collides:
         context["conflicts"] = [COLLISION_CONFLICT_MESSAGE]
         context["show_approve"] = False
+    template = "pipeline/partials/_diff_row.html"
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
         context["live_bulk_eligibility"] = True
         context["bulk_collision"] = collides  # None: a swap that gathered no population collision proof.
         context["bulk_threshold"] = threshold
         context["warnings"] = _changes_review_warnings(proposal, threshold=threshold, include_confidence=False)
+        # phaze-3n885: the row's bulk-selection checkbox sits beside the row, outside this swap, so it comes along out of
+        # band with the row's new review token and the page render's own rule for whether it can be selected.
+        template = "pipeline/partials/_changes_row_response.html"
+        context["select_token"] = f"{proposal.id}|{proposal.updated_at.isoformat()}|{context['content_digest']}"
+        context["select_enabled"] = row_state == "pending" and not context["violations"] and not collides
     context["request"] = request
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_diff_row.html", context=context)
+    # phaze-3n885: the decision is announced, and the page re-reads its header, tab and rail counts and its preview once.
+    return templates.TemplateResponse(request=request, name=template, context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS)
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -359,6 +366,20 @@ async def list_proposals() -> RedirectResponse:
     return RedirectResponse(url="/s/propose", status_code=302)
 
 
+@router.get("/review-counts", response_class=HTMLResponse, description="The live Changes Review header, tab and rail counts, out of band.")
+async def review_counts(request: Request, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+    """phaze-3n885: what a decision on Changes Review changed in the counts, read live, as out-of-band swaps.
+
+    The page asks for this once (debounced) after any decision answers with the
+    ``changes-review-changed`` event, instead of each decision paying the tag read itself. ``status``
+    (the active tab, a query value read by :class:`ListViewState`) decides how many tag decisions
+    the header names. Unknown counts render as dashes and say so; the status is still 200, because
+    the answer is a true statement about what could be read.
+    """
+    context = await build_changes_counts_context(request, session)
+    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_counts.html", context=context)
+
+
 @router.patch("/bulk/undo", response_class=HTMLResponse)
 async def bulk_undo(
     request: Request,
@@ -379,7 +400,9 @@ async def bulk_undo(
     context["changes_toast"] = (
         f"{reverted} reverted, {len(selected) - reverted} skipped. Edited, executed, or conflicting versions cannot be reverted."
     )
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_list.html", context=context)
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
 
 
 @router.patch("/{proposal_id}/approve", response_class=HTMLResponse, description="Approve a proposal and return the updated row.")
@@ -482,7 +505,17 @@ async def undo_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="pending", threshold=threshold)
+    # phaze-3n885: a row back in PENDING reserves its destination again, so its swap says whether that collides, as a reload would.
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state="pending",
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id),
+    )
 
 
 @router.get("/{proposal_id}/detail", response_class=HTMLResponse)
@@ -821,7 +854,9 @@ async def bulk_action(
         "changes_toast": _bulk_toast(toast_action, requested=len(uuids), applied=count),
         "bulk_undo_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in undo_tokens],
     }
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_list.html", context=changes_context)
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=changes_context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
 
 
 @router.post("/bulk/preview", response_model=None)

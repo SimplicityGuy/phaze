@@ -151,5 +151,14 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
     expected = await getattr(baseline_review, reader)(expected_probe, **kwargs)
     actual = await getattr(review, reader)(actual_probe, **kwargs)
 
+    if reader == "get_changes_review_page":
+        # phaze-3n885 changed this on purpose: a failed read's counts are unknown (None, shown as a dash), not zeros.
+        assert expected.stats == review.ChangesReviewStats(all=0, needs_review=0, approved=0, blocked=0, rejected=0)
+        expected = expected._replace(stats=None)
+    if reader == "get_tagwrite_review_page":
+        # phaze-3n885: likewise the tag queue -- unknown, never an empty queue counted as "0 tag decisions".
+        assert expected == review.TagwriteReviewPage(rows=[], partial=False)
+        expected = None
+
     assert actual == expected
     assert expected_probe.begin_nested_calls == actual_probe.begin_nested_calls == 1

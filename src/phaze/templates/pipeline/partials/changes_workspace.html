@@ -1,9 +1,31 @@
 {% import "pipeline/partials/_workspace_scaffold.html" as ws %}
 {% import "ui/primitives.html" as ui %}
-{% set subcount = "'" ~ (changes_stats.needs_review | thousands) ~ " awaiting approval · filename + destination · " ~ ((changes_tag_rows | length) | thousands) ~ ("+" if changes_tag_partial else "") ~ " tag decisions'" %}
-{% call ws.workspace(title=page_name('rename'), subcount=subcount) %}
+{# phaze-3n885: the header line comes from stage_context.changes_subcount_text, the one rule the counts refresh
+   (pipeline/partials/_changes_counts.html) renders too, so a refreshed line reads exactly as a fresh load's. #}
+{% call ws.workspace(title=page_name('rename'), subcount=changes_subcount|tojson|forceescape) %}
     <div class="px-4 pt-4 sm:px-6">
         {{ ui.banner("Approval boundary", "Filename and destination are one atomic proposal approval. Tags are a separate, reversible write after execution; approving a proposal never authorizes tags.") }}
     </div>
+    {# phaze-3n885: the counts refresh. Every decision on this page (a row's Approve, Reject, Undo or Edit, a tag write
+       or undo, a bulk approval or undo) answers with the `changes-review-changed` event, and this element then asks for
+       the live counts ONCE: `delay:300ms` restarts on every event, so A-A-A triage makes one read, and
+       `hx-sync="this:replace"` aborts a read still in flight when a newer one starts, so an older answer can never land
+       over a newer one. hx-swap="none": only the response's out-of-band header line, tab chips and rail seed land, and
+       the old numbers stay on screen until the new ones arrive. It sits OUTSIDE the list, so it survives the list swap a
+       tab or a bulk action makes, and it sends the active tab, which decides how many tag decisions the header names.
+       If the refresh itself fails, the numbers are no longer known to be current, so they become dashes. #}
+    <div id="changes-counts-refresh" hidden aria-hidden="true"
+         hx-get="/proposals/review-counts" hx-trigger="changes-review-changed from:body delay:300ms" hx-sync="this:replace" hx-swap="none"
+         hx-vals='js:{status: new URLSearchParams(location.search).get("status") || ""}'
+         x-data="{
+            unknown() {
+                document.querySelectorAll('[data-changes-count] [data-not-status-pill]').forEach((chip) => { chip.textContent = '—'; });
+                const line = document.getElementById('stage-workspace-subcount');
+                if (line) line.textContent = this.$el.dataset.unknownLine;
+                if (Alpine.store('pipeline')) Alpine.store('pipeline').reviewPending = null;
+            }
+         }"
+         data-unknown-line="— awaiting approval · filename + destination · — tag decisions · the counts could not be refreshed"
+         @htmx:response-error.camel="unknown()" @htmx:send-error.camel="unknown()" @htmx:timeout.camel="unknown()"></div>
     {% include "pipeline/partials/_changes_list.html" %}
 {% endcall %}

@@ -81,6 +81,7 @@ __all__ = [
     "count_cue_review_candidates",
     "dedupe_subcount_text",
     "get_changes_review_page",
+    "get_changes_review_stats",
     "get_cue_review_cards",
     "get_dedupe_groups",
     "get_pending_proposal_rows",
@@ -144,6 +145,11 @@ async def get_changes_review_page(
     return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold)
 
 
+async def get_changes_review_stats(session: AsyncSession) -> ChangesReviewStats | None:
+    """Return the Changes Review status counts, or ``None`` when the read failed (unknown, not zero)."""
+    return await _changes_reader().get_changes_review_stats(session)
+
+
 async def get_pending_proposal_rows(session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:
     """Return bounded rows with the shared ``_proposal_row_base`` six-key shape plus ``updated_at``.
 
@@ -179,14 +185,18 @@ async def get_proposal_workspace_page(
     )
 
 
-async def get_tagwrite_review_page(session: AsyncSession) -> TagwriteReviewPage:
-    """Return the bounded Tag-write review page and its partial-result flag."""
+async def get_tagwrite_review_page(session: AsyncSession) -> TagwriteReviewPage | None:
+    """Return the bounded Tag-write review page and its partial-result flag, or ``None`` when the read failed."""
     return await _tagwrite_reader().get_tagwrite_review_page(session)
 
 
 async def get_tagwrite_review_rows(session: AsyncSession) -> list[dict[str, Any]]:
-    """Rows-only view retained for callers that predate the page honesty flag."""
-    return (await get_tagwrite_review_page(session)).rows
+    """Rows-only view retained for callers that predate the page honesty flag.
+
+    A failed read (``None``, phaze-3n885) is an empty list here: these callers list rows and never claim a count.
+    """
+    page = await get_tagwrite_review_page(session)
+    return [] if page is None else page.rows
 
 
 async def get_dedupe_groups(
