@@ -76,7 +76,8 @@ or run `docker compose down -v` to bypass that refusal.
 
 Keep an existing installation on its PostgreSQL 18 image until a planned migration. Stop all
 writers, including API/controller workers and file-server agents using the SAQ broker, and take a
-verified backup of databases and roles. Rehearse a logical dump/restore using PostgreSQL 19 dump
+verified backup of databases and roles (`just backup-db`, [below](#backups)). Rehearse a logical
+dump/restore using PostgreSQL 19 dump
 tools into a **separate PostgreSQL 19 volume**, or `pg_upgrade --check` with both major versions
 installed, before the cutover. Preserve
 the original volume; verify application migrations, row counts, roles and queue health on 19 before
@@ -87,6 +88,15 @@ accepts writes, reverting to that volume loses the new writes; rollback then nee
 reconciliation/restore plan. `pg_upgrade --link` also invalidates the old cluster when the new server
 starts, so it needs a separate backup rather than relying on the linked old volume. A binary
 downgrade cannot reuse the 19 cluster. This repository update does not perform the migration.
+
+#### Backups
+
+Back up the database before every Execute: `just backup-db` writes a verified, private,
+never-overwritten dump of the database and its cluster roles to `backups/`, and `just restore-db`
+puts one back. Once a file is applied, its original path exists only in Postgres. The procedure, what
+a restore does with the queued jobs, and what to check after one are in
+[runbook.md → Back up before every apply](runbook.md#back-up-before-every-apply) and
+[runbook.md → Restore a backup](runbook.md#restore-a-backup).
 
 #### The `redis` service runs Valkey
 

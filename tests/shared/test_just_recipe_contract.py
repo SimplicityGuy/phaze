@@ -207,3 +207,23 @@ def test_the_inventory_names_every_alias_beside_its_recipe() -> None:
 def test_the_bh_validation_recipes_keep_their_exact_names() -> None:
     # Never renamed, so never aliased either: an alias of one of these would mean it moved.
     assert not {"check", "check-fast", "check-all", "setup"} & (set(_RENAMED.values()) | set(_RENAMED))
+
+
+def test_the_runbook_says_to_back_up_before_every_apply_and_how_to_restore() -> None:
+    """backup-db and restore-db are external contracts because the runbook drives them (phaze-r6tvl).
+
+    The scripts themselves are exercised against real containers in tests/shared/test_backup_restore_db.py.
+    """
+    runbook = (REPO_ROOT / "docs" / "runbook.md").read_text()
+    for heading in ("## Back up before every apply", "## Restore a backup", "## After a restore"):
+        assert heading in runbook, heading
+    assert "**Run a backup before every Execute**" in runbook
+    assert "just backup-db" in runbook
+    assert "just restore-db backups/" in runbook
+    assert "A closed tag or CUE write may already have reached the file." in runbook
+    assert "dropdb -U phaze phaze_pre_restore_" in runbook, "how to remove the kept database"
+    for kind in ("execute_approved_batch", "quarantine_companion", "write_file_tags", "write_cue_sheet"):
+        assert f"| `{kind}` |" in runbook, f"the per-job table names {kind}"
+    deployment = (REPO_ROOT / "docs" / "deployment.md").read_text()
+    assert "(runbook.md#back-up-before-every-apply)" in deployment
+    assert "(runbook.md#restore-a-backup)" in deployment

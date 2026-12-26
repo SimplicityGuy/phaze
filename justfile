@@ -1864,6 +1864,25 @@ validate-compose:
 ps-docker:
     docker compose -f docker-compose.yml ps
 
+# phaze-r6tvl: the step before every Execute (docs/runbook.md, "Back up before every apply"). Runs
+# pg_dump and pg_dumpall INSIDE the compose `postgres` container, so the tools match the server's
+# major version, and writes a new, verified, never-overwritten backups/<db>_<UTC stamp>/ (mode 0700;
+# it holds password hashes and real archive paths). PHAZE_BACKUP_DIR moves it; PHAZE_DB_CONTAINER
+# names a container outside compose. A failed run leaves nothing behind. scripts/backup-db.sh.
+[doc('Back up the database and its roles before an apply')]
+[group('db')]
+backup-db:
+    bash scripts/backup-db.sh
+
+# phaze-r6tvl: replaces the database with BACKUP. CONFIRM must be the database name (an interactive
+# terminal is asked for it instead). Refuses while the api, worker or any agent is connected; keeps
+# the replaced database as <db>_pre_restore_<stamp>; deletes the backup's unfinished archive-changing
+# jobs so none runs again on its own. Read docs/runbook.md, "Restore a backup", first.
+[doc('Restore a backup-db backup over the database')]
+[group('db')]
+restore-db BACKUP CONFIRM='':
+    bash scripts/restore-db.sh "$1" "$2"
+
 [doc('Run Alembic migrations')]
 [group('db')]
 upgrade-db:
