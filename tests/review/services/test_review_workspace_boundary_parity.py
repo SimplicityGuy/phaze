@@ -64,7 +64,11 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
         }
         for row in actual.rows
     ]
-    assert actual._replace(rows=original_rows) == expected
+    # phaze-mt925: the baseline's Approved was approved + executing + executed; those are now two terms.
+    assert actual.stats is not None and expected.stats is not None
+    assert (actual.stats.all, actual.stats.needs_review, actual.stats.approved + actual.stats.executed) == tuple(expected.stats)[:3]
+    assert (actual.stats.blocked, actual.stats.rejected) == tuple(expected.stats)[3:]
+    assert actual._replace(rows=original_rows, stats=None) == expected._replace(stats=None)
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
     absent_page = await review.get_changes_review_page(session, status="needs_review", page=1, page_size=1)
@@ -153,7 +157,7 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
 
     if reader == "get_changes_review_page":
         # phaze-3n885 changed this on purpose: a failed read's counts are unknown (None, shown as a dash), not zeros.
-        assert expected.stats == review.ChangesReviewStats(all=0, needs_review=0, approved=0, blocked=0, rejected=0)
+        assert tuple(expected.stats) == (0, 0, 0, 0, 0)  # the baseline reads zeros in its five-field stats
         expected = expected._replace(stats=None)
     if reader == "get_tagwrite_review_page":
         # phaze-3n885: likewise the tag queue -- unknown, never an empty queue counted as "0 tag decisions".

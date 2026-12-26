@@ -280,12 +280,12 @@ async def test_the_bulk_patch_carries_the_live_selection_and_still_names_its_act
         f"the bulk PATCH dropped the selection on the wire.\n  DOM advertised: {advertised}\n  socket carried: {wire[0]}"
     )
 
-    # Scoped to the list container: the shell renders its own `[role=status]` live regions, and an
-    # unscoped query picks up a stats counter instead of the bulk result.
+    # Read `[data-action-status]`, the bulk result itself: the list holds more than one `[role=status]` element
+    # (the shell's live regions, and the undo announcement phaze-mhys1 added), and the first of them is empty.
     toast = await page.evaluate(
         """() => {
             const list = document.querySelector('#changes-bulk-form').closest('[x-data]');
-            const el = list && list.querySelector('[role=status]');
+            const el = list && list.querySelector('[data-action-status]');
             return el ? el.innerText : '';
         }"""
     )

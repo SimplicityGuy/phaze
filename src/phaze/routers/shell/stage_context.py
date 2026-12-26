@@ -71,6 +71,7 @@ from phaze.services.review import (
     get_proposal_workspace_page,
     get_tagwrite_review_page,
 )
+from phaze.services.review_changes import CHANGES_TAB_KEYS, CHANGES_TABS
 from phaze.services.review_tagwrite import TagwriteReviewPage, get_recent_completed_tagwrite_links
 from phaze.utils.humanize import NO_DATA, format_count
 
@@ -217,7 +218,7 @@ def _parse_selected_ids(raw_value: str, limit: int = 100) -> list[str]:
     return selected
 
 
-_CHANGES_STATUSES = ("all", "needs_review", "approved", "blocked", "rejected")
+_CHANGES_STATUSES = CHANGES_TAB_KEYS
 _TAG_ROW_STATUSES = frozenset({"all", "needs_review", "blocked"})
 """The Changes Review tabs that list tag rows; Approved and Rejected hold filename and destination decisions only."""
 
@@ -259,6 +260,7 @@ def combine_changes_counts(proposal_stats: ChangesReviewStats | None, tag_page: 
         all=proposal_stats.all + len(tag_page.rows),
         needs_review=proposal_stats.needs_review + tag_needs_review,
         approved=proposal_stats.approved,
+        executed=proposal_stats.executed,
         blocked=proposal_stats.blocked + tag_blocked,
         rejected=proposal_stats.rejected,
     )
@@ -306,7 +308,7 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
     counts = combine_changes_counts(proposal_stats, tag_page, view.status)
     if counts.review_pending is not None:
         note_review_pending(counts.review_pending)
-    return {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts)}
+    return {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
 
 
 async def build_changes_review_context(request: Request, session: AsyncSession, *, threshold: int | None = None) -> dict[str, Any]:
@@ -346,6 +348,7 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         "changes_pagination": proposals.pagination,
         "changes_stats": counts.stats,
         "changes_counts": counts,
+        "changes_tabs": CHANGES_TABS,
         "changes_subcount": changes_subcount_text(counts),
         # phaze-3n885: a failed read says so; the list and the tag section never claim "nothing matches" for it.
         "changes_unreadable": proposals.stats is None,
@@ -354,7 +357,7 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         "changes_tag_rows": tag_rows,
         "changes_tag_partial": counts.tag_partial,
         "tagwrite_history_links": await get_recent_completed_tagwrite_links(session),
-        "changes_urls": {one: url_for(status=one, page=1) for one in ("all", "needs_review", "approved", "blocked", "rejected")},
+        "changes_urls": {one: url_for(status=one, page=1) for one in _CHANGES_STATUSES},
         "changes_prev_url": url_for(page=proposals.pagination.page - 1) if proposals.pagination.has_prev else None,
         "changes_next_url": url_for(page=proposals.pagination.page + 1) if proposals.pagination.has_next else None,
         "changes_list_id": CHANGES_LIST_CONTAINER_ID,

@@ -56,6 +56,7 @@ from phaze.services.proposal_queries import (
     update_proposal_status,
 )
 from phaze.services.review_changes import (
+    CHANGES_TAB_KEYS,
     COLLISION_CONFLICT_MESSAGE,
     _changes_review_warnings,
     agent_scan_roots,
@@ -870,7 +871,7 @@ async def bulk_approval_preview(
     """Inspect the exact eligible selection without changing any proposal or dispatching work."""
     reviewed, selected = _parse_bulk_selection(review_tokens, [])
     view = ListViewState.from_request(request, status="needs_review", sort="confidence")
-    if view.status not in {"all", "needs_review", "approved", "blocked", "rejected"}:
+    if view.status not in CHANGES_TAB_KEYS:
         view = view.with_(status="needs_review")
     preview = await preview_bulk_approval_page(session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100)
     eligible = preview.tokens

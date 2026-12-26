@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 
 _ROW = {"HX-Request": "true"}
-_STATUSES = ("all", "needs_review", "approved", "blocked", "rejected")
+_STATUSES = ("all", "needs_review", "approved", "executed", "blocked", "rejected")
 
 
 class _RaisingSession:
@@ -417,3 +417,30 @@ async def test_execute_keeps_rendering_when_the_tag_read_fails(client: AsyncClie
     monkeypatch.setattr("phaze.services.review_tagwrite.SqlTagwriteReviewReader._fetch_batch", refuse)
     response = await client.get("/s/apply")
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_old_approved_links_work_and_the_moving_or_moved_tab_holds_the_rest(
+    client: AsyncClient,
+    session: AsyncSession,
+    seed_pending_proposal: Callable[..., Awaitable[RenameProposal]],
+) -> None:
+    """phaze-mt925: status=approved still renders, now with approved rows only; "Moving or moved" lists executing and executed rows."""
+    waiting = await seed_pending_proposal(0.95, original_filename="waiting.mp3", proposed_filename="Waiting.mp3")
+    moving = await seed_pending_proposal(0.95, original_filename="moving.mp3", proposed_filename="Moving.mp3")
+    moved = await seed_pending_proposal(0.95, original_filename="moved.mp3", proposed_filename="Moved.mp3")
+    waiting.status, moving.status, moved.status = ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value, ProposalStatus.EXECUTED.value
+    await session.commit()
+
+    approved_page = (await client.get("/s/rename?status=approved")).text
+    assert f"rename-row-{waiting.id}" in approved_page
+    assert f"rename-row-{moving.id}" not in approved_page
+    assert f"rename-row-{moved.id}" not in approved_page
+
+    moved_page = (await client.get("/s/rename?status=executed")).text
+    assert f"rename-row-{waiting.id}" not in moved_page
+    assert f"rename-row-{moving.id}" in moved_page
+    assert f"rename-row-{moved.id}" in moved_page
+    assert "Moving or moved" in moved_page
+    counts = _counts(moved_page)
+    assert (counts["approved"], counts["executed"]) == ("1", "2")
