@@ -23,7 +23,7 @@ logger = structlog.get_logger(__name__)
 class DedupeReviewReader(Protocol):
     """Consumer-facing port for paginated duplicate-group review reads."""
 
-    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]]: ...
+    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]] | None: ...
 
 
 def _format_size(num_bytes: int | None) -> str:
@@ -72,8 +72,14 @@ def build_dupe_group_card(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def dedupe_subcount_text(rendered: int, total: int) -> str:
-    """Render the exact workspace subcount, including partial-page disclosure."""
+def dedupe_subcount_text(rendered: int | None, total: int) -> str:
+    """Render the exact workspace subcount, including partial-page disclosure.
+
+    ``rendered`` is ``None`` when the group read failed (phaze-c38fj): the count of what is on screen is
+    then unknown, so it is a dash, never ``0``.
+    """
+    if rendered is None:
+        return f"Showing {format_count(None)} of {format_count(total)} duplicate groups · the group list could not be read"
     if rendered >= total:
         noun = "group" if total == 1 else "groups"
         return f"{format_count(total)} duplicate {noun} · pick the keeper, others archived"
@@ -92,7 +98,12 @@ class SqlDedupeReviewReader:
         self._find_duplicate_groups_with_metadata = find_duplicate_groups_with_metadata
         self._score_group = score_group
 
-    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]]:
+    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]] | None:
+        """One page of scored group cards, or ``None`` when the read failed.
+
+        phaze-c38fj: ``None`` means unknown and renders as a dash. It used to be ``[]``, which the workspace
+        showed as "No duplicates found" -- a claim the failed read never made.
+        """
         try:
             async with session.begin_nested():
                 groups = await self._find_duplicate_groups_with_metadata(session, limit=limit, offset=offset)
@@ -103,4 +114,4 @@ class SqlDedupeReviewReader:
                 return cards
         except Exception:
             logger.warning("dedupe_groups_degraded", exc_info=True)
-            return []
+            return None

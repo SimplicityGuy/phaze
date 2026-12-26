@@ -122,6 +122,9 @@ class _TransactionProbe:
         return _FailingNested()
 
 
+_DEGRADE_RESULT_CHANGED_SINCE_BASELINE: dict[str, object] = {"get_dedupe_groups": None, "get_cue_review_cards": None}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("reader", "kwargs"),
@@ -146,5 +149,10 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
     expected = await getattr(baseline_review, reader)(expected_probe, **kwargs)
     actual = await getattr(review, reader)(actual_probe, **kwargs)
 
+    if reader in _DEGRADE_RESULT_CHANGED_SINCE_BASELINE:
+        # phaze-c38fj changed these two on purpose: a failed read is unknown (None, shown as a dash),
+        # not an empty list the workspace showed as "nothing here". The transaction shape is unchanged.
+        assert expected == []
+        expected = _DEGRADE_RESULT_CHANGED_SINCE_BASELINE[reader]
     assert actual == expected
     assert expected_probe.begin_nested_calls == actual_probe.begin_nested_calls == 1

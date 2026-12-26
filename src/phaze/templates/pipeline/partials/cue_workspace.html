@@ -1,6 +1,8 @@
 {% import "pipeline/partials/_workspace_scaffold.html" as ws %}
 {% import "ui/primitives.html" as ui %}
-{% set subcount = "'" ~ (cue_cards | length | thousands) ~ " legacy tracklists, display only'" %}
+{# phaze-c38fj: cue_cards is None when the read failed -- the count is a dash, never "0". #}
+{% set cards_unknown = cue_cards is none %}
+{% set subcount = "'" ~ ((none if cards_unknown else (cue_cards | length)) | thousands) ~ " legacy tracklists, display only'" %}
 {% call ws.workspace(title=page_name('cue'), subcount=subcount) %}
     <div class="border-b border-gray-200 px-4 py-4 sm:px-6 dark:border-phaze-border">
         <p class="max-w-3xl text-sm text-gray-600 dark:text-gray-300">Cue sheets are generated outputs written beside their source audio, from a recording's reviewed selected CUE source. Preview the exact content from that source, then explicitly queue generation.</p>
@@ -15,7 +17,9 @@
         <h3 class="mt-5 font-semibold">Stored CUE interpretations</h3>
         <div id="local-cue-sources" class="mt-3" hx-get="/pipeline/local-source-sets?kind=cue" hx-trigger="load" hx-swap="innerHTML">Loading stored CUE interpretations…</div>
     </section>
-    {% if cue_cards %}
+    {% if cards_unknown %}
+    {{ ui.state('error', 'Legacy tracklists could not be read', 'Their number is unknown, not zero. Reload the page to try again; if it keeps failing, the server log has the error.') }}
+    {% elif cue_cards %}
     {# phaze-zimli: legacy tracklists are listed for context only -- their timing never qualifies as
        a CUE offset (docs/design/0027-retire-legacy-timestamp-qualification.md). #}
     <section class="p-4 sm:p-6" aria-labelledby="legacy-cue-heading">

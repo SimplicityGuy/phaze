@@ -430,8 +430,9 @@ async def _dedupe_stage_context(session: AsyncSession) -> dict[str, Any]:
     """The Dedupe stage's scored duplicate groups (each keeper == score_group's canonical_id).
 
     get_dedupe_groups is a read-only, SAVEPOINT-wrapped, degrade-safe assembly over the
-    existing dedup reads (NO new query path, NO enqueue, NO backend change) that returns []
-    on any DB error, so no router try/except is needed.
+    existing dedup reads (NO new query path, NO enqueue, NO backend change) that returns None
+    on any DB error, so no router try/except is needed. phaze-c38fj: None, not [] -- the workspace
+    shows a dash and "could not be read", never "No duplicates found" for a read that failed.
 
     phaze-4iq5t: also carries ``dedupe_total_groups`` (one ``count_duplicate_groups`` corpus-wide
     COUNT -- the SAME call the Apply-stage preflight below already pays every render, so this is one
@@ -446,7 +447,7 @@ async def _dedupe_stage_context(session: AsyncSession) -> dict[str, Any]:
         "dedupe_groups": groups,
         "dedupe_total_groups": total,
         "dedupe_page_size": GROUP_PAGE_SIZE,
-        "dedupe_subcount": dedupe_subcount_text(len(groups), total),
+        "dedupe_subcount": dedupe_subcount_text(None if groups is None else len(groups), total),
     }
 
 
@@ -475,8 +476,9 @@ async def _cue_stage_context(session: AsyncSession) -> dict[str, Any]:
     """The Cue stage's legacy tracklist cards -- all gated, display-only (ADR-0027 (retire legacy timestamp qualification)) -- built IN MEMORY.
 
     get_cue_review_cards is a read-only, SAVEPOINT-wrapped, degrade-safe assembly over the
-    existing cue reads (NO write_cue_file, NO enqueue, NO backend change) that returns [] on
-    any DB error, so no router try/except is needed.
+    existing cue reads (NO write_cue_file, NO enqueue, NO backend change) that returns None on
+    any DB error, so no router try/except is needed. phaze-c38fj: None renders as a dash, never as
+    "0 legacy tracklists".
     """
     return {"cue_cards": await get_cue_review_cards(session)}
 
