@@ -735,8 +735,9 @@ alphabetically sorted dependencies.
 `pyproject.toml` is authoritative for versions; this section is for the *reasons*.
 
 **FastAPI** + **Jinja2 / HTMX 2 / Alpine.js / Tailwind 4** — server-rendered admin UI, no JS build
-step (Tailwind compiles at image-build time from a pinned standalone binary; HTMX and Alpine from
-CDN). **SQLAlchemy 2 async + asyncpg + Alembic** on **PostgreSQL 19 for new installs** (existing clusters stay on 18 until migrated; see `docs/deployment.md`). **SAQ** (`saq[postgres]`) for
+step (Tailwind compiles at image-build time from a pinned standalone binary; HTMX, Alpine and the
+Inter/Jura fonts are checked-in files phaze serves itself, never a CDN — see "Vendored UI files"
+below). **SQLAlchemy 2 async + asyncpg + Alembic** on **PostgreSQL 19 for new installs** (existing clusters stay on 18 until migrated; see `docs/deployment.md`). **SAQ** (`saq[postgres]`) for
 the task queue — the broker moved from Redis to Postgres in Phase 36, so **Valkey 9** (the
 Redis-protocol server; clients stay on redis-py) is now cache, LLM rate limiting, execution progress
 and counters only. **mutagen** for tag read *and* write.
