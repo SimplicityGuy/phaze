@@ -33,7 +33,6 @@ import uuid
 import pytest
 
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
-import phaze.tasks.execution as execmod
 from phaze.tasks.execution import execute_approved_batch
 from phaze.tasks.execution_filesystem import (
     COMMIT_MARKER_SUFFIX,
@@ -45,7 +44,7 @@ from phaze.tasks.execution_filesystem import (
     LocalFilesystemPrimitives,
     MoveStep,
 )
-from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings
+from tests.review.tasks._execution_contract_scenarios import _cross_fs_primitives, _make_api_client_mock, _make_job_mock, _patch_settings
 
 
 if TYPE_CHECKING:
@@ -171,14 +170,16 @@ async def test_long_destination_name_moves_cross_fs_in_one_uninterrupted_run(tmp
 
 
 async def test_long_destination_name_completes_through_the_production_job_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real consumer -- ``execute_approved_batch`` with its facade -- moves a 205-byte name cross-fs and reports it executed."""
+    """The real consumer -- ``execute_approved_batch`` on real primitives forced cross-fs -- moves a 205-byte name cross-fs and reports it executed."""
     _patch_settings(monkeypatch, [str(tmp_path)])
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _src, _dst: False)
+    primitives = _cross_fs_primitives(monkeypatch)
     original, proposed, item = _seed(tmp_path, _ascii_name(205))
     api = _make_api_client_mock()
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=[item])
 
-    result = await execute_approved_batch({"api_client": api, "job": _make_job_mock()}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch(
+        {"api_client": api, "job": _make_job_mock(), "filesystem_primitives": primitives}, **payload.model_dump(mode="json")
+    )
 
     assert result["status"] == "completed"
     assert result["error_count"] == 0
@@ -232,16 +233,16 @@ async def test_overlong_name_through_the_job_entry_reports_copy_and_never_hashes
     only to be refused for its name.
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _src, _dst: False)
+    primitives = _cross_fs_primitives(monkeypatch)
     hashed: list[Path] = []
-    monkeypatch.setattr(execmod, "_hash_move_source", lambda source: hashed.append(source) or "unused")
+    monkeypatch.setattr(primitives, "hash_move_source", lambda source: hashed.append(source) or "unused")
     limit = _name_max(tmp_path)
     original, _proposed, item = _seed(tmp_path, _ascii_name(limit + 1))
     api = _make_api_client_mock()
     job = _make_job_mock()
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=[item])
 
-    result = await execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["error_count"] == 1
     state_patch = api.patch_proposal_state.await_args.args[1]

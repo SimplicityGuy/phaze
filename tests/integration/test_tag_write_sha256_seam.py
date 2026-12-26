@@ -21,7 +21,7 @@ mutagen -- the producer's own tooling -- which round-trips perfectly and therefo
 this defect at any fidelity. So nothing below re-reads tags. Each test hands the written file, plus
 the digest the database is holding, to the consumer's OWN function:
 
-  * ``tasks.execution._verify_hash_or_raise``  -- the pre-copy verify, ``execution.py``'s
+  * ``LocalFilesystemPrimitives.verify_hash_or_raise`` -- the pre-copy verify, ``execution.py``'s
     ``if not already_moved:`` branch. Not a replay-only path: it is what a FRESH execution runs
     before it moves the file.
   * ``job_runner._verify_integrity_step``      -- the cloud lane's integrity gate, which
@@ -65,7 +65,7 @@ from phaze.models.tag_write_log import TagWriteLog
 from phaze.routers.agent_tag_writes import router as agent_tag_writes_router
 from phaze.schemas.agent_tag_writes import TagWriteBeforeSnapshotResponse
 from phaze.services.hashing import compute_sha256
-from phaze.tasks.execution import _verify_hash_or_raise
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from phaze.tasks.tag_write import write_file_tags
 
 
@@ -255,7 +255,7 @@ class TestConsumerOneOrdinaryExecution:
         seed_test_agent: tuple[Any, str],
         tmp_path: Path,
     ) -> None:
-        """INGEST -> TAG-WRITE -> FIRST EXECUTION, through ``_verify_hash_or_raise`` itself.
+        """INGEST -> TAG-WRITE -> FIRST EXECUTION, through ``verify_hash_or_raise`` itself.
 
         THIS IS THE TEST THAT MUST FAIL AGAINST THE PRE-FIX CODE, and against it it raised
         ``ValueError: sha256 mismatch for <path>: expected <ingest>, got <post-write>`` -- the exact
@@ -274,7 +274,7 @@ class TestConsumerOneOrdinaryExecution:
         await _run_real_tag_write(session, token, record, log, {"artist": "New Artist"}, path)
 
         # Exactly what services/execution_dispatch.py ships into ExecuteBatchProposalItem.sha256_hash.
-        await _verify_hash_or_raise(path, await _stored_hash(session, file_id), label=str(path))
+        await LocalFilesystemPrimitives().verify_hash_or_raise(path, await _stored_hash(session, file_id), label=str(path))
 
     @pytest.mark.asyncio
     async def test_the_stale_digest_is_what_the_verify_rejects(self, tmp_path: Path) -> None:
@@ -292,7 +292,7 @@ class TestConsumerOneOrdinaryExecution:
         write_and_verify_sync(str(path), {"artist": "New Artist"})
 
         with pytest.raises(ValueError, match="sha256 mismatch"):
-            await _verify_hash_or_raise(path, stale, label=str(path))
+            await LocalFilesystemPrimitives().verify_hash_or_raise(path, stale, label=str(path))
 
 
 class TestConsumerTwoCloudLaneIntegrityGate:

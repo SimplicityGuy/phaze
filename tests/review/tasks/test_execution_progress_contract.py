@@ -9,6 +9,7 @@ import uuid
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.tasks.execution import execute_approved_batch
 from tests.review.tasks._execution_contract_scenarios import (
+    _cross_fs_primitives,
     _fail_only_telemetry_posts,
     _make_api_client_mock,
     _make_job_mock,
@@ -123,7 +124,7 @@ async def test_delete_failure_maps_to_failed_at_delete(
     api = _make_api_client_mock()
     job = _make_job_mock()
     orig_paths, proposed_paths = _seed_files(tmp_path, 1)
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     # Monkeypatch Path.unlink to raise OSError ONLY when the orig file path is targeted.
     from pathlib import Path as _Path
@@ -149,7 +150,7 @@ async def test_delete_failure_maps_to_failed_at_delete(
         ),
     ]
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals)
-    await execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    await execute_approved_batch({"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert api.post_exec_batch_progress.await_count == 1
     sent = _payload_from_call(api.post_exec_batch_progress.await_args)

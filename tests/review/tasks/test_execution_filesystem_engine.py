@@ -1,4 +1,4 @@
-"""Filesystem engine and compatibility-facade move contracts.
+"""Filesystem engine move contracts, through the engine and through the production job entry.
 
 The executor must never load a whole file into RAM: the core use case is
 multi-GB concert videos and ``execute_approved_batch`` runs on the 'meta' lane
@@ -21,7 +21,9 @@ must not call ``Path.read_bytes``) and the helper units.
 
 from __future__ import annotations
 
+import asyncio
 import errno
+import os
 from typing import TYPE_CHECKING
 import unicodedata
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,9 +34,14 @@ import pytest
 from phaze.config import AgentSettings
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.services.media_path_resolve import resolve_media_path
-import phaze.tasks.execution as execmod
-from phaze.tasks.execution import _same_filesystem, _streamed_copy, execute_approved_batch
-from phaze.tasks.execution_filesystem import FilesystemMoveRequest, LocalExecutionFilesystemEngine, LocalFilesystemPrimitives, MoveStep
+from phaze.tasks.execution import execute_approved_batch
+from phaze.tasks.execution_filesystem import (
+    COPY_TMP_SUFFIX,
+    FilesystemMoveRequest,
+    LocalExecutionFilesystemEngine,
+    LocalFilesystemPrimitives,
+    MoveStep,
+)
 from tests._media_path_fakes import byte_exact_exists, substituted_twin_lookup
 
 
@@ -55,6 +62,14 @@ def _patch_settings(monkeypatch: pytest.MonkeyPatch, scan_roots: list[str]) -> N
     fake_cfg = MagicMock(spec=AgentSettings)
     fake_cfg.scan_roots = scan_roots
     monkeypatch.setattr("phaze.tasks.execution.get_settings", lambda: fake_cfg)
+
+
+def _primitives(monkeypatch: pytest.MonkeyPatch, *, same_fs: bool | None = None) -> LocalFilesystemPrimitives:
+    """A fresh primitives object for ``ctx["filesystem_primitives"]``; ``same_fs`` forces the device answer."""
+    primitives = LocalFilesystemPrimitives()
+    if same_fs is not None:
+        monkeypatch.setattr(primitives, "same_filesystem", lambda _s, _d: same_fs)
+    return primitives
 
 
 def _item(orig: Path, proposed_path: str, filename: str) -> ExecuteBatchProposalItem:
@@ -81,13 +96,13 @@ async def test_same_filesystem_move_is_o1_and_never_streams(tmp_path: Path, monk
     orig.write_bytes(content)
 
     calls = {"link": 0, "stream": 0}
-    real_link = execmod.os.link
+    real_link = os.link
 
     def spy_link(src: object, dst: object, *, follow_symlinks: bool = True) -> None:
         calls["link"] += 1
         real_link(src, dst, follow_symlinks=follow_symlinks)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(execmod.os, "link", spy_link)
+    monkeypatch.setattr(os, "link", spy_link)
     primitives = LocalFilesystemPrimitives()
     monkeypatch.setattr(primitives, "streamed_copy", lambda _s, _d: calls.__setitem__("stream", calls["stream"] + 1))
 
@@ -202,7 +217,7 @@ async def test_cross_fs_copy_failure_leaves_no_partial_destination(tmp_path: Pat
     orig.parent.mkdir(parents=True, exist_ok=True)
     orig.write_bytes(b"v" * (4 * 1024 * 1024))
 
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _s, _d: False)
+    primitives = _primitives(monkeypatch, same_fs=False)
 
     def _boom(_fsrc: object, _fdst: object, length: int = 0) -> None:
         # Simulate ENOSPC on a multi-GB video partway through the copy.
@@ -211,7 +226,7 @@ async def test_cross_fs_copy_failure_leaves_no_partial_destination(tmp_path: Pat
     monkeypatch.setattr(_shutil, "copyfileobj", _boom)
 
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "out", "concert.mkv")])
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed_with_errors"
     assert result["error_count"] == 1
@@ -220,7 +235,7 @@ async def test_cross_fs_copy_failure_leaves_no_partial_destination(tmp_path: Pat
     assert not dest.exists()
     # phaze-otoqj: the tmp name is now unique per attempt (pid+uuid4 suffix), so glob for the
     # family of names rather than the single deterministic one.
-    assert not list((tmp_path / "out").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "out").glob(f"*{COPY_TMP_SUFFIX}*"))
     # The source is untouched -- no data loss.
     assert orig.read_bytes() == b"v" * (4 * 1024 * 1024)
     # Reported as a failure at the 'copy' step.
@@ -229,36 +244,30 @@ async def test_cross_fs_copy_failure_leaves_no_partial_destination(tmp_path: Pat
 
 
 def test_is_same_file_true_for_same_path(tmp_path: Path) -> None:
-    from phaze.tasks.execution import _is_same_file
-
     f = tmp_path / "x.mp3"
     f.write_bytes(b"data")
-    assert _is_same_file(f, f) is True
+    assert LocalFilesystemPrimitives().is_same_file(f, f) is True
 
 
 def test_is_same_file_false_for_distinct_files(tmp_path: Path) -> None:
-    from phaze.tasks.execution import _is_same_file
-
     a = tmp_path / "a"
     a.write_bytes(b"1")
     b = tmp_path / "b"
     b.write_bytes(b"2")
-    assert _is_same_file(a, b) is False
+    assert LocalFilesystemPrimitives().is_same_file(a, b) is False
 
 
 def test_is_same_file_false_when_destination_missing(tmp_path: Path) -> None:
-    from phaze.tasks.execution import _is_same_file
-
     a = tmp_path / "a"
     a.write_bytes(b"1")
-    assert _is_same_file(a, tmp_path / "nope") is False
+    assert LocalFilesystemPrimitives().is_same_file(a, tmp_path / "nope") is False
 
 
 def test_same_filesystem_helper_true_within_one_tree(tmp_path: Path) -> None:
     """Two paths under the same tmp dir share a filesystem."""
     a = tmp_path / "a"
     a.write_bytes(b"x")
-    assert _same_filesystem(a, tmp_path) is True
+    assert LocalFilesystemPrimitives().same_filesystem(a, tmp_path) is True
 
 
 # phaze-timy: the blocking streamed copy and sha256 hashing must run OFF the
@@ -290,21 +299,21 @@ async def test_verify_hash_runs_off_loop(tmp_path: Path, monkeypatch: pytest.Mon
     orig.write_bytes(content)
     digest = hashlib.sha256(content).hexdigest()
 
-    real_to_thread = execmod.asyncio.to_thread
+    real_to_thread = asyncio.to_thread
     offloaded: list[str] = []
 
     async def _spy(func: object, *args: object, **kwargs: object) -> object:
         offloaded.append(getattr(func, "__name__", repr(func)))
         return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(execmod.asyncio, "to_thread", _spy)
+    monkeypatch.setattr(asyncio, "to_thread", _spy)
 
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item_with_hash(orig, "moved", "set.mp3", digest)])
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": _primitives(monkeypatch)}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
     # The verify hash of the original was offloaded, not run on the event loop.
-    assert "_sha256_of_file" in offloaded
+    assert "sha256_of_file" in offloaded
 
 
 async def test_cross_fs_copy_runs_off_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -316,26 +325,26 @@ async def test_cross_fs_copy_runs_off_loop(tmp_path: Path, monkeypatch: pytest.M
     content = b"z" * (5 * 1024 * 1024)
     orig.write_bytes(content)
 
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _s, _d: False)
+    primitives = _primitives(monkeypatch, same_fs=False)
 
-    real_to_thread = execmod.asyncio.to_thread
+    real_to_thread = asyncio.to_thread
     offloaded: list[str] = []
 
     async def _spy(func: object, *args: object, **kwargs: object) -> object:
         offloaded.append(getattr(func, "__name__", repr(func)))
         return await real_to_thread(func, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(execmod.asyncio, "to_thread", _spy)
+    monkeypatch.setattr(asyncio, "to_thread", _spy)
 
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "out", "huge.mkv")])
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
     dest = tmp_path / "out" / "huge.mkv"
     assert dest.exists()
     assert not orig.exists()
     # The atomic cross-fs copy primitive was offloaded, not run on the event loop.
-    assert "_atomic_cross_fs_copy" in offloaded
+    assert "atomic_cross_fs_copy" in offloaded
 
 
 def test_streamed_copy_preserves_content_mode_and_mtime(tmp_path: Path) -> None:
@@ -355,7 +364,7 @@ def test_streamed_copy_preserves_content_mode_and_mtime(tmp_path: Path) -> None:
     dst = tmp_path / "nested" / "dst.bin"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    _streamed_copy(src, dst)
+    LocalFilesystemPrimitives().streamed_copy(src, dst)
 
     with dst.open("rb") as fh:
         assert fh.read() == payload
@@ -385,24 +394,25 @@ async def test_cross_fs_copy_refuses_a_destination_occupied_during_the_copy(tmp_
     dst = tmp_path / "dst" / "<track-01>.mp3"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    real_streamed_copy = execmod._streamed_copy
+    primitives = LocalFilesystemPrimitives()
+    real_streamed_copy = primitives.streamed_copy
 
     def _copy_then_someone_else_lands_at_dst(s: Path, d: Path) -> None:
         real_streamed_copy(s, d)
         # Simulate the concurrent actor publishing to `dst` mid-copy.
         dst.write_bytes(b"a DIFFERENT file's bytes, already committed elsewhere")
 
-    monkeypatch.setattr(execmod, "_streamed_copy", _copy_then_someone_else_lands_at_dst)
+    monkeypatch.setattr(primitives, "streamed_copy", _copy_then_someone_else_lands_at_dst)
 
     with pytest.raises(FileExistsError):
-        execmod._atomic_cross_fs_copy(src, dst)
+        primitives.atomic_cross_fs_copy(src, dst)
 
     # The occupant survives untouched -- that is the whole point.
     assert dst.read_bytes() == b"a DIFFERENT file's bytes, already committed elsewhere"
     # ...and this move lost nothing either: the source is intact and the temp file is cleaned up.
     assert src.read_bytes() == b"the file being moved"
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{COPY_TMP_SUFFIX}*"))
 
 
 async def test_cross_fs_copy_publishes_to_a_free_destination(tmp_path: Path) -> None:
@@ -413,11 +423,11 @@ async def test_cross_fs_copy_publishes_to_a_free_destination(tmp_path: Path) -> 
     dst = tmp_path / "dst" / "<track-02>.mp3"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    execmod._atomic_cross_fs_copy(src, dst)
+    LocalFilesystemPrimitives().atomic_cross_fs_copy(src, dst)
 
     assert dst.read_bytes() == b"payload" * 1000
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{COPY_TMP_SUFFIX}*"))
     assert src.exists()  # the caller owns the unlink, not this primitive
 
 
@@ -435,22 +445,22 @@ async def test_cross_fs_copy_refuses_when_the_filesystem_has_no_hard_links(tmp_p
     def _no_links(_s: object, _d: object, *, follow_symlinks: bool = True) -> None:
         raise OSError(link_errno, "operation not supported")
 
-    monkeypatch.setattr(execmod.os, "link", _no_links)
+    monkeypatch.setattr(os, "link", _no_links)
     with pytest.raises(OSError) as exc:
-        execmod._atomic_cross_fs_copy(src, dst)
+        LocalFilesystemPrimitives().atomic_cross_fs_copy(src, dst)
 
     assert exc.value.errno == link_errno
     assert not dst.exists()
     assert src.read_bytes() == b"content"
     # phaze-otoqj: unique-per-attempt tmp name -- glob for the family, not one fixed path.
-    assert not list((tmp_path / "dst").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "dst").glob(f"*{COPY_TMP_SUFFIX}*"))
 
 
 @pytest.mark.parametrize("same_fs", [True, False], ids=["same-fs", "cross-fs"])
-@pytest.mark.parametrize("facade", [False, True], ids=["local", "production-facade"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-primitives", "default-primitives"])
 @pytest.mark.parametrize("link_errno", sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK, errno.EXDEV, errno.EIO}))
 async def test_link_failure_preserves_a_destination_created_after_the_engine_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_fs: bool, facade: bool, link_errno: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_fs: bool, explicit: bool, link_errno: int
 ) -> None:
     """phaze-pc0dr: a pre-check cannot protect publication; injected link failure must fail closed.
 
@@ -460,9 +470,9 @@ async def test_link_failure_preserves_a_destination_created_after_the_engine_che
     source = tmp_path / "source.mp3"
     source.write_bytes(b"approved source")
     destination = tmp_path / "out" / "destination.mp3"
-    primitives = LocalFilesystemPrimitives()
-    monkeypatch.setattr(primitives, "same_filesystem", lambda _s, _d: same_fs)
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _s, _d: same_fs)
+    primitives = _primitives(monkeypatch, same_fs=same_fs) if explicit else None
+    if primitives is None:  # the engine builds its own primitives; only the class can force the device answer
+        monkeypatch.setattr(LocalFilesystemPrimitives, "same_filesystem", lambda _self, _s, _d: same_fs)
 
     def _occupy_then_fail(_src: object, dst: Path, *, follow_symlinks: bool = True) -> None:
         assert dst == destination
@@ -470,8 +480,8 @@ async def test_link_failure_preserves_a_destination_created_after_the_engine_che
         destination.write_bytes(b"foreign occupant")
         raise OSError(link_errno, "injected publication failure")
 
-    monkeypatch.setattr(execmod.os, "link", _occupy_then_fail)
-    engine = execmod._filesystem_engine() if facade else LocalExecutionFilesystemEngine(primitives)
+    monkeypatch.setattr(os, "link", _occupy_then_fail)
+    engine = LocalExecutionFilesystemEngine(primitives)
     step = MoveStep()
     with pytest.raises(OSError) as exc:
         await engine.move(FilesystemMoveRequest(item=_item(source, "out", destination.name), scan_roots=[str(tmp_path)]), step)
@@ -495,7 +505,7 @@ async def test_executor_reports_unsupported_publication_as_copy_failure_without_
 ) -> None:
     """An unsupported claim is a reported failure, never a committed move or a success callback."""
     _patch_settings(monkeypatch, [str(tmp_path)])
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _s, _d: same_fs)
+    primitives = _primitives(monkeypatch, same_fs=same_fs)
     source = tmp_path / "source.mp3"
     source.write_bytes(b"approved source")
     api = _make_api_client_mock()
@@ -503,9 +513,9 @@ async def test_executor_reports_unsupported_publication_as_copy_failure_without_
     def _no_links(_src: object, _dst: object, *, follow_symlinks: bool = True) -> None:
         raise OSError(errno.ENOTSUP, "injected unsupported hard links")
 
-    monkeypatch.setattr(execmod.os, "link", _no_links)
+    monkeypatch.setattr(os, "link", _no_links)
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(source, "out", "destination.mp3")])
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed_with_errors"
     assert result["error_count"] == 1
@@ -527,7 +537,7 @@ async def test_same_fs_move_refuses_an_occupant_rather_than_clobbering_it(tmp_pa
     dst.write_bytes(b"someone else's")
 
     with pytest.raises(FileExistsError):
-        execmod._atomic_same_fs_move(src, dst)
+        LocalFilesystemPrimitives().atomic_same_fs_move(src, dst)
 
     assert dst.read_bytes() == b"someone else's"
     assert src.read_bytes() == b"mine"
@@ -552,7 +562,7 @@ async def test_same_fs_move_completes_a_crashed_link_claim_rather_than_no_op_ren
     dest_dir = tmp_path / "moved"
     dest_dir.mkdir(parents=True, exist_ok=True)
     # The residue of a crashed claim: dst is a hard link to the still-present source.
-    execmod.os.link(orig, dest_dir / "track-05.mp3")
+    os.link(orig, dest_dir / "track-05.mp3")
     assert orig.stat().st_nlink == 2
 
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "moved", "track-05.mp3")])
@@ -572,29 +582,23 @@ async def test_same_fs_move_completes_a_crashed_link_claim_rather_than_no_op_ren
 
 
 def test_is_case_only_same_entry_true_for_case_variants_in_the_same_directory(tmp_path: Path) -> None:
-    from phaze.tasks.execution import _is_case_only_same_entry
-
     original = tmp_path / "dir" / "Track.MP3"
     proposed = tmp_path / "dir" / "track.mp3"
-    assert _is_case_only_same_entry(original, proposed) is True
+    assert LocalFilesystemPrimitives().is_case_only_same_entry(original, proposed) is True
 
 
 def test_is_case_only_same_entry_false_across_different_directories(tmp_path: Path) -> None:
     """A same-name (or same-case-fold-name) file in a DIFFERENT directory is a real distinct entry."""
-    from phaze.tasks.execution import _is_case_only_same_entry
-
     original = tmp_path / "orig" / "Track.MP3"
     proposed = tmp_path / "moved" / "track.mp3"
-    assert _is_case_only_same_entry(original, proposed) is False
+    assert LocalFilesystemPrimitives().is_case_only_same_entry(original, proposed) is False
 
 
 def test_is_case_only_same_entry_false_for_genuinely_different_names(tmp_path: Path) -> None:
     """Names that differ by more than case are never mistaken for a case-only alias."""
-    from phaze.tasks.execution import _is_case_only_same_entry
-
     original = tmp_path / "dir" / "concert.mp4"
     proposed = tmp_path / "dir" / "renamed-concert.mp4"
-    assert _is_case_only_same_entry(original, proposed) is False
+    assert LocalFilesystemPrimitives().is_case_only_same_entry(original, proposed) is False
 
 
 async def test_same_fs_case_only_rename_with_unrelated_hardlink_does_not_delete_the_only_entry(
@@ -611,14 +615,15 @@ async def test_same_fs_case_only_rename_with_unrelated_hardlink_does_not_delete_
     rename to `proposed` never happened, yet the proposal still reported success with a
     `current_path` that resolved to nothing.
 
-    ``_is_same_file`` is forced to report a match here (this is the one thing a genuinely
+    ``is_same_file`` is forced to report a match here (this is the one thing a genuinely
     case-insensitive filesystem gives for free and this repo's test filesystem may not) --
-    this isolates the fix under test (``_is_case_only_same_entry``) from the host
+    this isolates the fix under test (``is_case_only_same_entry``) from the host
     filesystem's actual case-sensitivity, which is otherwise unrelated to it.
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
     api = _make_api_client_mock()
-    monkeypatch.setattr(execmod, "_is_same_file", lambda _a, _b: True)
+    primitives = _primitives(monkeypatch)
+    monkeypatch.setattr(primitives, "is_same_file", lambda _a, _b: True)
 
     orig = tmp_path / "dir" / "Track.MP3"
     orig.parent.mkdir(parents=True, exist_ok=True)
@@ -626,14 +631,14 @@ async def test_same_fs_case_only_rename_with_unrelated_hardlink_does_not_delete_
     # The unrelated pre-existing hard link elsewhere in the archive (not at `proposed`).
     backup_dir = tmp_path / "backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    execmod.os.link(orig, backup_dir / "Track.MP3")
+    os.link(orig, backup_dir / "Track.MP3")
     assert orig.stat().st_nlink == 2
 
     proposed = tmp_path / "dir" / "track.mp3"
     # Empty proposed_path == rename in place, so `proposed` lands in the SAME directory
     # as `original` with only the filename's case changed.
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="a", proposals=[_item(orig, "", "track.mp3")])
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
     assert result["error_count"] == 0
@@ -654,48 +659,50 @@ async def test_same_fs_case_only_rename_with_unrelated_hardlink_does_not_delete_
 
 
 def test_unique_tmp_path_differs_across_attempts_at_the_same_destination(tmp_path: Path) -> None:
-    """`_unique_tmp_path` must not be derivable from `dst` alone (the phaze-otoqj root cause)."""
+    """`unique_tmp_path` must not be derivable from `dst` alone (the phaze-otoqj root cause)."""
     dst = tmp_path / "out" / "dest.bin"
+    primitives = LocalFilesystemPrimitives()
 
-    first = execmod._unique_tmp_path(dst)
-    second = execmod._unique_tmp_path(dst)
+    first = primitives.unique_tmp_path(dst)
+    second = primitives.unique_tmp_path(dst)
 
     assert first != second
     # phaze-i2eqh: the staging name carries no part of the destination name, so its length
     # cannot push it past NAME_MAX -- a fixed-length uuid plus the family suffix.
-    assert first.name.endswith(execmod._COPY_TMP_SUFFIX)
-    assert second.name.endswith(execmod._COPY_TMP_SUFFIX)
+    assert first.name.endswith(COPY_TMP_SUFFIX)
+    assert second.name.endswith(COPY_TMP_SUFFIX)
     assert "dest.bin" not in first.name
-    assert len(first.name) == len(second.name) == len(execmod._unique_tmp_path(dst.with_name("x" * 240)).name)
+    assert len(first.name) == len(second.name) == len(primitives.unique_tmp_path(dst.with_name("x" * 240)).name)
     assert first.parent == dst.parent == second.parent
 
 
 def test_atomic_cross_fs_copy_stages_into_a_fresh_tmp_name_each_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two consecutive `_atomic_cross_fs_copy` calls to the same `dst` never reuse a tmp path."""
+    """Two consecutive `atomic_cross_fs_copy` calls to the same `dst` never reuse a tmp path."""
     src = tmp_path / "src.bin"
     src.write_bytes(b"x" * 1024)
     dst = tmp_path / "out" / "dest.bin"
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     seen: list[Path] = []
-    real_streamed_copy = execmod._streamed_copy
+    primitives = LocalFilesystemPrimitives()
+    real_streamed_copy = primitives.streamed_copy
 
     def _record(s: Path, d: Path) -> None:
         seen.append(d)
         real_streamed_copy(s, d)
 
-    monkeypatch.setattr(execmod, "_streamed_copy", _record)
+    monkeypatch.setattr(primitives, "streamed_copy", _record)
 
-    execmod._atomic_cross_fs_copy(src, dst)
+    primitives.atomic_cross_fs_copy(src, dst)
     dst.unlink()
-    execmod._atomic_cross_fs_copy(src, dst)
+    primitives.atomic_cross_fs_copy(src, dst)
 
     assert len(seen) == 2
     assert seen[0] != seen[1]
 
 
 def test_streamed_copy_refuses_to_write_into_an_existing_path(tmp_path: Path) -> None:
-    """`_streamed_copy` opens O_EXCL -- it must never silently share/truncate an existing inode.
+    """`streamed_copy` opens O_EXCL -- it must never silently share/truncate an existing inode.
 
     phaze-otoqj: this is the belt half of "belt and suspenders" -- even if two attempts
     somehow computed the same staging name, O_EXCL turns that into a loud FileExistsError
@@ -707,13 +714,13 @@ def test_streamed_copy_refuses_to_write_into_an_existing_path(tmp_path: Path) ->
     dst.write_bytes(b"pre-existing, must survive")
 
     with pytest.raises(FileExistsError):
-        _streamed_copy(src, dst)
+        LocalFilesystemPrimitives().streamed_copy(src, dst)
 
     assert dst.read_bytes() == b"pre-existing, must survive"
 
 
 def test_concurrent_cross_fs_copies_to_one_destination_never_share_one_staging_inode(tmp_path: Path) -> None:
-    """Two genuinely concurrent `_atomic_cross_fs_copy` calls at the same `dst` must not interleave.
+    """Two genuinely concurrent `atomic_cross_fs_copy` calls at the same `dst` must not interleave.
 
     phaze-otoqj failure scenario, reproduced directly against the primitive: two real OS
     threads (matching the ``asyncio.to_thread`` offload `_execute_one` uses) race to publish
@@ -734,7 +741,8 @@ def test_concurrent_cross_fs_copies_to_one_destination_never_share_one_staging_i
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     barrier = threading.Barrier(2, timeout=5)
-    real_streamed_copy = execmod._streamed_copy
+    primitives = LocalFilesystemPrimitives()
+    real_streamed_copy = primitives.streamed_copy
 
     def _synced_streamed_copy(src: Path, tmp: Path) -> None:
         # Force genuine temporal overlap between the two threads' writes -- each writes into
@@ -746,13 +754,13 @@ def test_concurrent_cross_fs_copies_to_one_destination_never_share_one_staging_i
 
     def _run(name: str, src: Path) -> None:
         try:
-            execmod._atomic_cross_fs_copy(src, dst)
+            primitives.atomic_cross_fs_copy(src, dst)
             results[name] = "ok"
         except FileExistsError:
             results[name] = "refused"
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(execmod, "_streamed_copy", _synced_streamed_copy)
+        mp.setattr(primitives, "streamed_copy", _synced_streamed_copy)
         t_a = threading.Thread(target=_run, args=("a", src_a))
         t_b = threading.Thread(target=_run, args=("b", src_b))
         t_a.start()
@@ -770,7 +778,7 @@ def test_concurrent_cross_fs_copies_to_one_destination_never_share_one_staging_i
     assert src_a.read_bytes() == content_a
     assert src_b.read_bytes() == content_b
     # No orphaned temp files left behind by either attempt.
-    assert not list((tmp_path / "out").glob(f"*{execmod._COPY_TMP_SUFFIX}*"))
+    assert not list((tmp_path / "out").glob(f"*{COPY_TMP_SUFFIX}*"))
 
 
 async def test_cross_fs_copy_post_publish_hash_mismatch_fails_loudly_without_deleting_source(
@@ -787,7 +795,7 @@ async def test_cross_fs_copy_post_publish_hash_mismatch_fails_loudly_without_del
 
     _patch_settings(monkeypatch, [str(tmp_path)])
     api = _make_api_client_mock()
-    monkeypatch.setattr(execmod, "_same_filesystem", lambda _s, _d: False)
+    primitives = _primitives(monkeypatch, same_fs=False)
 
     orig = tmp_path / "orig" / "set.mp3"
     orig.parent.mkdir(parents=True, exist_ok=True)
@@ -795,20 +803,20 @@ async def test_cross_fs_copy_post_publish_hash_mismatch_fails_loudly_without_del
     orig.write_bytes(content)
     expected_hash = hashlib.sha256(content).hexdigest()
 
-    real_copy = execmod._atomic_cross_fs_copy
+    real_copy = primitives.atomic_cross_fs_copy
 
     def _corrupting_copy(src: Path, dst: Path) -> None:
         real_copy(src, dst)
         dst.write_bytes(b"CORRUPTED BYTES, NOT WHAT WAS COPIED")
 
-    monkeypatch.setattr(execmod, "_atomic_cross_fs_copy", _corrupting_copy)
+    monkeypatch.setattr(primitives, "atomic_cross_fs_copy", _corrupting_copy)
 
     payload = ExecuteApprovedBatchPayload(
         batch_id=uuid.uuid4(),
         agent_id="a",
         proposals=[_item_with_hash(orig, "out", "set.mp3", expected_hash)],
     )
-    result = await execute_approved_batch({"api_client": api}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed_with_errors"
     assert result["error_count"] == 1
@@ -819,8 +827,8 @@ async def test_cross_fs_copy_post_publish_hash_mismatch_fails_loudly_without_del
     assert api.patch_execution_log.await_args.args[1].error_message.startswith("verify:")
 
 
-@pytest.mark.parametrize("facade", [False, True], ids=["local", "production-facade"])
-async def test_move_resolves_nfd_on_disk_file_via_stored_nfc_source_path(tmp_path: Path, facade: bool) -> None:
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-primitives", "default-primitives"])
+async def test_move_resolves_nfd_on_disk_file_via_stored_nfc_source_path(tmp_path: Path, explicit: bool) -> None:
     """phaze-9pg11: ``item.source_path`` (``FileRecord.current_path``) is stored NFC-normalized
     (the identity/dedup key), but the real directory entry can be NFD-decomposed. The executor
     must move the ACTUAL on-disk file, not the never-matching stored path.
@@ -846,7 +854,7 @@ async def test_move_resolves_nfd_on_disk_file_via_stored_nfc_source_path(tmp_pat
     on_disk.write_bytes(content)
     stored_nfc_source = str(orig_dir / nfc_name)
 
-    engine = execmod._filesystem_engine() if facade else LocalExecutionFilesystemEngine()
+    engine = LocalExecutionFilesystemEngine(LocalFilesystemPrimitives()) if explicit else LocalExecutionFilesystemEngine()
     with (
         patch("phaze.services.media_path_resolve.Path.exists", byte_exact_exists),
         patch("phaze.services.containment.resolve_media_path", wraps=resolve_media_path) as lookup,
@@ -855,7 +863,7 @@ async def test_move_resolves_nfd_on_disk_file_via_stored_nfc_source_path(tmp_pat
             FilesystemMoveRequest(item=_item(stored_nfc_source, "moved", nfc_name), scan_roots=[str(tmp_path)]),
             MoveStep(),
         )
-    # The macOS syscall can open NFC directly: a successful move alone would not catch a facade
+    # The macOS syscall can open NFC directly: a successful move alone would not catch primitives
     # that bypassed the resolver. The real lookup must see both the source and destination.
     lookup.assert_any_call(stored_nfc_source)
     lookup.assert_any_call(str(tmp_path / "moved" / nfc_name))
@@ -867,8 +875,8 @@ async def test_move_resolves_nfd_on_disk_file_via_stored_nfc_source_path(tmp_pat
     assert not on_disk.exists()
 
 
-@pytest.mark.parametrize("facade", [False, True], ids=["local", "production-facade"])
-async def test_move_refuses_a_source_twin_reached_through_a_symlinked_directory(tmp_path: Path, facade: bool) -> None:
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-primitives", "default-primitives"])
+async def test_move_refuses_a_source_twin_reached_through_a_symlinked_directory(tmp_path: Path, explicit: bool) -> None:
     """phaze-2tei9: containment covers the NFC/NFD twin that is MOVED, not the stored source string.
 
     The stored source does not exist, so on its own it resolves lexically inside the root; the twin it
@@ -890,7 +898,7 @@ async def test_move_refuses_a_source_twin_reached_through_a_symlinked_directory(
         patch("phaze.services.containment.resolve_media_path", substituted_twin_lookup(stored, root / nfd_dir / "Hör.mp3")),
         pytest.raises(ValueError, match="escapes all scan_roots"),
     ):
-        engine = execmod._filesystem_engine() if facade else LocalExecutionFilesystemEngine()
+        engine = LocalExecutionFilesystemEngine(LocalFilesystemPrimitives()) if explicit else LocalExecutionFilesystemEngine()
         await engine.move(
             FilesystemMoveRequest(item=_item(stored, "moved", "Hör.mp3"), scan_roots=[str(root)]),
             MoveStep(),
@@ -900,7 +908,7 @@ async def test_move_refuses_a_source_twin_reached_through_a_symlinked_directory(
     assert not (root / "moved").exists()
 
 
-async def test_production_facade_refuses_an_existing_nfd_destination(tmp_path: Path) -> None:
+async def test_default_engine_refuses_an_existing_nfd_destination(tmp_path: Path) -> None:
     """The proposed NFC name must find an NFD occupant and retain the no-clobber contract."""
     source = tmp_path / "source.mp3"
     source.write_bytes(b"source")
@@ -912,16 +920,18 @@ async def test_production_facade_refuses_an_existing_nfd_destination(tmp_path: P
         patch("phaze.services.media_path_resolve.Path.exists", byte_exact_exists),
         pytest.raises(FileExistsError, match="refusing to overwrite"),
     ):
-        await execmod._filesystem_engine().move(FilesystemMoveRequest(item=_item(source, "moved", "Hör.mp3"), scan_roots=[str(tmp_path)]), MoveStep())
+        await LocalExecutionFilesystemEngine().move(
+            FilesystemMoveRequest(item=_item(source, "moved", "Hör.mp3"), scan_roots=[str(tmp_path)]), MoveStep()
+        )
     assert source.read_bytes() == b"source"
     assert occupant.read_bytes() == b"occupant"
 
 
-async def test_production_facade_moves_a_byte_exact_source(tmp_path: Path) -> None:
+async def test_default_engine_moves_a_byte_exact_source(tmp_path: Path) -> None:
     """Normal production moves continue to use the checked source and no-clobber destination."""
     source = tmp_path / "source.mp3"
     source.write_bytes(b"source")
-    result = await execmod._filesystem_engine().move(
+    result = await LocalExecutionFilesystemEngine().move(
         FilesystemMoveRequest(item=_item(source, "moved", "normal.mp3"), scan_roots=[str(tmp_path)]), MoveStep()
     )
     assert result.committed_now is True
@@ -930,7 +940,7 @@ async def test_production_facade_moves_a_byte_exact_source(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("operation", ["hash", "copy"])
-def test_production_facade_refuses_to_read_a_final_symlink(tmp_path: Path, operation: str) -> None:
+def test_primitives_refuse_to_read_a_final_symlink(tmp_path: Path, operation: str) -> None:
     """A resolved source swapped for a final symlink must not be followed by either read path."""
     victim = tmp_path / "victim.mp3"
     victim.write_bytes(b"not yours")
@@ -938,20 +948,20 @@ def test_production_facade_refuses_to_read_a_final_symlink(tmp_path: Path, opera
     source.symlink_to(victim)
     with pytest.raises(OSError) as exc:
         if operation == "hash":
-            execmod._sha256_of_file(source)
+            LocalFilesystemPrimitives().sha256_of_file(source)
         else:
-            execmod._streamed_copy(source, tmp_path / "copy.mp3")
+            LocalFilesystemPrimitives().streamed_copy(source, tmp_path / "copy.mp3")
     assert exc.value.errno == errno.ELOOP
     assert not (tmp_path / "copy.mp3").exists()
 
 
-def test_production_facade_link_claim_does_not_follow_a_final_symlink(tmp_path: Path) -> None:
+def test_primitives_link_claim_does_not_follow_a_final_symlink(tmp_path: Path) -> None:
     """The move claim links the resolved entry itself, never a post-check symlink's target."""
     victim = tmp_path / "victim.mp3"
     victim.write_bytes(b"not yours")
     source = tmp_path / "source.mp3"
     source.symlink_to(victim)
     destination = tmp_path / "destination.mp3"
-    assert execmod._claim_destination_by_link(source, destination)
+    assert LocalFilesystemPrimitives().claim_destination_by_link(source, destination)
     assert destination.is_symlink()
     assert victim.read_bytes() == b"not yours"
