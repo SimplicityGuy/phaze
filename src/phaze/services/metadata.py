@@ -26,6 +26,7 @@ from phaze.services.metadata_parsing import (
     parse_format_tags,
 )
 from phaze.services.pg_text import sanitize_pg_text
+from phaze.services.raw_tag_filter import is_picture_tag_key
 
 
 logger = structlog.get_logger(__name__)
@@ -157,7 +158,7 @@ def _serialize_tags(tags: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in items:
         str_key = _sanitize_pg_text(str(key))
-        if str_key.startswith("APIC"):
+        if is_picture_tag_key(str_key):
             continue
         try:
             serialized = _serialize_tag_value(value)

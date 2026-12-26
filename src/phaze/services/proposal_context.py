@@ -17,6 +17,7 @@ from phaze.schemas.agent_tasks import CompanionReadItem, ReadCompanionFilesPaylo
 from phaze.services.date_convention import CONTEXT_KEY as DATE_CONVENTION_CONTEXT_KEY
 from phaze.services.enqueue_router import lane_for_task
 from phaze.services.pg_text import sanitize_pg_text
+from phaze.services.raw_tag_filter import strip_picture_tags
 from phaze.services.text_repair import repair_mojibake
 
 
@@ -189,7 +190,7 @@ def build_file_context(
             "album": metadata.album,
             "year": metadata.year,
             "genre": metadata.genre,
-            "raw_tags": metadata.raw_tags,
+            "raw_tags": strip_picture_tags(metadata.raw_tags),
         }
 
     return {

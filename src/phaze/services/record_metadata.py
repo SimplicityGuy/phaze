@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from phaze.services.analysis_timeline import format_elapsed_time
 from phaze.services.bitrate import bps_to_kbps
+from phaze.services.raw_tag_filter import strip_picture_tags
 
 
 if TYPE_CHECKING:
@@ -93,7 +94,9 @@ def build_metadata_card(file_metadata: FileMetadata | None) -> MetadataCard:
         return MetadataCard(status="missing")
     if file_metadata.failed_at is not None:
         return MetadataCard(status="failed", error_message=file_metadata.error_message)
-    raw_tags_json = json.dumps(file_metadata.raw_tags, indent=2, sort_keys=True) if file_metadata.raw_tags else None
+    # Rows stored before pictures were excluded still hold the encoded image; never render it.
+    raw_tags = strip_picture_tags(file_metadata.raw_tags)
+    raw_tags_json = json.dumps(raw_tags, indent=2, sort_keys=True) if raw_tags else None
     return MetadataCard(status="ok", fields=_formatted_fields(file_metadata), raw_tags_json=raw_tags_json)
 
 

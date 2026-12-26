@@ -576,14 +576,14 @@ the JSON list of files in the batch. Per file:
 | `reviewed_discogs_evidence`, and Discogs `artist`, `title`, `year` merged into `reviewed_source_tags` | The Discogs match **you accepted** for that file | Only when you accepted a Discogs link |
 | `date_convention` | A resolved scene date (`date`, `raw`, `origin`, `source`) and, when it came from a learned release-group convention, the counts behind it | Only when an `NN-NN-YYYY` token resolved and `PHAZE_CONVENTION_DATE_FALLBACK_ENABLED` is on (the default) |
 
-`raw_tags` is a best-effort dump of the file's tags. It leaves out keys that begin with `APIC`
-(ID3 embedded pictures) and any value that is raw bytes, so ID3 and M4A (`covr`) cover art is not
-sent. **Pictures stored as text are sent:** Ogg, Opus and FLAC-style Vorbis comments keep a picture
-as a base64 text value under `metadata_block_picture` (and the older `coverart` key), and the
-filter does not recognise it, so the whole encoded image is included in `raw_tags` (checked with
-synthetic tags: both keys were kept in full). This is a known defect, tracked in its own bead;
-this documentation describes the current behaviour. Everything else is converted to text and sent
-as is.
+`raw_tags` is a best-effort dump of the file's tags. It leaves out every embedded picture, whatever
+the container: ID3 `APIC` (and the ID3v2.2 `PIC`) frames, M4A `covr`, the Vorbis-comment keys
+`metadata_block_picture`, `coverart` and `coverartmime` that Ogg, Opus and FLAC files use, WMA
+`WM/Picture` and APEv2 `Cover Art (...)` items. Keys are matched by name and without regard to letter
+case, never by looking at the value, so a long comment or lyrics tag is never mistaken for a picture.
+Rows stored before pictures were left out are filtered the same way when the prompt is built (and
+when the file record page shows the tags), so no stored image is sent. Everything else is converted
+to text and sent as is, with no size limit.
 
 Not sent: the audio itself, the file's own SHA-256 hash and database id, and your review notes.
 The reviewed-source evidence above does include hashes and agent ids, as listed.
