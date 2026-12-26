@@ -14,7 +14,7 @@ from sqlalchemy import update
 
 from phaze.enums.execution import ExecutionStatus
 from phaze.models.execution import ExecutionLog
-from tests.browser.axe import describe, run_axe
+from tests.browser.axe import WCAG_TAGS, describe, run_axe
 from tests.browser.helpers import click_swap, open_shell, settled
 
 
@@ -102,3 +102,50 @@ async def test_a_highlighted_audit_row_has_no_contrast_violation(open_page: Any,
     await page.locator("#audit-table-container tbody tr").first.hover()
     violations = await run_axe(page, rules=("color-contrast",), include="#audit-content")
     assert violations == [], f"audit log ({theme}) has contrast violations:\n{describe(violations)}"
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_audit_log_has_no_wcag_a_or_aa_violation(open_page: Any, seed: Any, theme: str) -> None:
+    """Acceptance 5 with the full WCAG 2 A/AA tag set the review ran, scoped to the audit surface, every status present."""
+    for status in ExecutionStatus:
+        await seed.execution_log(status=status, error_message="disk full" if status is ExecutionStatus.FAILED else None)
+    page = await open_page("desktop", theme=theme)
+    await open_shell(page, "/s/audit")
+    await page.wait_for_function("t => document.documentElement.classList.contains('dark') === (t === 'dark')", arg=theme)
+    await settled(page)
+    await page.locator("#audit-table-container tbody tr").first.hover()
+    violations = await run_axe(page, tags=WCAG_TAGS, include="#audit-content")
+    assert violations == [], f"audit log ({theme}) has WCAG A/AA violations:\n{describe(violations)}"
+
+
+async def test_the_running_pill_never_fades_its_text_and_stops_for_reduced_motion(open_page: Any, seed: Any) -> None:
+    """The measured 2.01:1 (#7cb2c0 on #d8f3f9, 7 nodes of /s/audit) was this pill at the pulse's faintest point.
+
+    Whole-pill pulsing blended text and background toward the page at opacity ~0.52: the accent pill's #036b85 on
+    #b3e8f3 (4.57:1) becomes exactly that pair (2.01:1). A contrast scan can only catch it if it samples that instant,
+    so this asserts the cause instead: the pill and its label carry no animation and full opacity; only the indicator
+    animates, and under prefers-reduced-motion nothing does.
+    """
+    await seed.execution_log(status=ExecutionStatus.IN_PROGRESS)
+    probe = """() => {
+        const pill = document.querySelector('#audit-table-container [aria-label="Status: Running"]');
+        const parts = [pill, ...pill.querySelectorAll('span')];
+        return {
+            opacities: parts.map(el => getComputedStyle(el).opacity),
+            animated: parts.filter(el => el.getAnimations().length > 0).map(el => el.getAttribute('aria-hidden') === 'true' && el !== pill),
+            pillAnimations: pill.getAnimations().length,
+        };
+    }"""
+    page = await open_page("desktop")
+    await open_shell(page, "/s/audit")
+    await settled(page)
+    moving = await page.evaluate(probe)
+    assert moving["pillAnimations"] == 0
+    assert moving["animated"] == [True], "exactly one part (the aria-hidden indicator) should animate"
+    # The pill and its label are at full opacity at the instant sampled; the indicator is the one allowed to fade.
+    assert moving["opacities"][0] == "1" and moving["opacities"][-1] == "1"
+
+    still = await open_page("desktop", reduced_motion="reduce")
+    await open_shell(still, "/s/audit")
+    await settled(still)
+    assert (await still.evaluate(probe))["animated"] == []
