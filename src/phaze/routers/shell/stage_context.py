@@ -20,7 +20,7 @@ to them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import urlencode
 import uuid
 
@@ -57,18 +57,21 @@ from phaze.services.pipeline import (
     get_stage_activity_snapshot,
     get_stage_progress,
 )
+from phaze.services.pipeline.review_counts import note_review_pending
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review import (
     ChangesReviewStats,
     count_cue_review_candidates,
     dedupe_subcount_text,
     get_changes_review_page,
+    get_changes_review_stats,
     get_cue_review_cards,
     get_dedupe_groups,
     get_proposal_workspace_page,
     get_tagwrite_review_page,
 )
-from phaze.services.review_tagwrite import get_recent_completed_tagwrite_links
+from phaze.services.review_tagwrite import TagwriteReviewPage, get_recent_completed_tagwrite_links
+from phaze.utils.humanize import NO_DATA, format_count
 
 
 if TYPE_CHECKING:
@@ -210,13 +213,101 @@ def _parse_selected_ids(raw_value: str, limit: int = 100) -> list[str]:
     return selected
 
 
+_CHANGES_STATUSES = ("all", "needs_review", "approved", "blocked", "rejected")
+_TAG_ROW_STATUSES = frozenset({"all", "needs_review", "blocked"})
+"""The Changes Review tabs that list tag rows; Approved and Rejected hold filename and destination decisions only."""
+
+
+class ChangesReviewCounts(NamedTuple):
+    """Every number the Changes Review header, tabs and rail show, from one read (phaze-3n885).
+
+    ``None`` is unknown, never 0: a failed proposal or tag read makes every combined count unknown,
+    because a total missing one of its parts is not a smaller true number.
+    """
+
+    stats: ChangesReviewStats | None
+    """Proposal counts plus tag rows, per tab."""
+    review_pending: int | None
+    """Pending proposals alone: the rail's Changes Review count (``reviewPending``)."""
+    tag_decisions: int | None
+    """Tag rows the active tab lists."""
+    tag_partial: bool
+
+
+def _tag_rows_for(tag_page: TagwriteReviewPage | None, status: str) -> list[dict[str, Any]]:
+    if tag_page is None or status not in _TAG_ROW_STATUSES:
+        return []
+    return [row for row in tag_page.rows if status == "all" or row["status"] == status]
+
+
+def combine_changes_counts(proposal_stats: ChangesReviewStats | None, tag_page: TagwriteReviewPage | None, status: str) -> ChangesReviewCounts:
+    """Combine the proposal counts and the tag rows into what the tabs and header show."""
+    if proposal_stats is None or tag_page is None:
+        return ChangesReviewCounts(
+            stats=None,
+            review_pending=None if proposal_stats is None else proposal_stats.needs_review,
+            tag_decisions=None,
+            tag_partial=False,
+        )
+    tag_needs_review = sum(row["status"] == "needs_review" for row in tag_page.rows)
+    tag_blocked = sum(row["status"] == "blocked" for row in tag_page.rows)
+    stats = ChangesReviewStats(
+        all=proposal_stats.all + len(tag_page.rows),
+        needs_review=proposal_stats.needs_review + tag_needs_review,
+        approved=proposal_stats.approved,
+        blocked=proposal_stats.blocked + tag_blocked,
+        rejected=proposal_stats.rejected,
+    )
+    return ChangesReviewCounts(
+        stats=stats,
+        review_pending=proposal_stats.needs_review,
+        tag_decisions=len(_tag_rows_for(tag_page, status)),
+        tag_partial=tag_page.partial,
+    )
+
+
+def changes_subcount_text(counts: ChangesReviewCounts) -> str:
+    """The Changes Review header line. A dash and "could not be read" when the counts are unknown, never 0."""
+    if counts.stats is None or counts.tag_decisions is None:
+        return f"{NO_DATA} awaiting approval · filename + destination · {NO_DATA} tag decisions · the counts could not be read from the database"
+    tags = f"{format_count(counts.tag_decisions)}{'+' if counts.tag_partial else ''}"
+    return f"{format_count(counts.stats.needs_review)} awaiting approval · filename + destination · {tags} tag decisions"
+
+
+def _changes_view(request: Request) -> ListViewState:
+    view = ListViewState.from_request(request, status="needs_review", sort="confidence")
+    return view if view.status in _CHANGES_STATUSES else view.with_(status="needs_review")
+
+
+async def build_changes_counts_context(request: Request, session: AsyncSession) -> dict[str, Any]:
+    """The live counts a Changes Review decision changes: header, tab chips and rail (phaze-3n885).
+
+    Every decision on the page (a row's Approve, Reject, Undo or Edit, a tag write or undo, a bulk
+    approval) answers with its own swap plus the ``changes-review-changed`` event, and the page then
+    asks for this once (debounced). It reads the proposal counts AND the tag rows live, the same two
+    reads a fresh page load makes, so the numbers it returns are the ones a reload would show.
+
+    The tag read is the expensive half (912 ms median at 2,500 executed files, measured for
+    phaze-3n885) and it cannot become a cheap COUNT without restating its rules in SQL: a tag row
+    exists only where ``compute_proposed_tags`` finds a change, a Python predicate over each file's
+    metadata, tracklist and Discogs link. That is why it runs here, after the decision's own swap,
+    and not inside the decision's request.
+
+    The rail's cached ``reviewPending`` takes the pending count read here, so the next 5 s poll
+    agrees with what the page now shows.
+    """
+    view = _changes_view(request)
+    proposal_stats = await get_changes_review_stats(session)
+    tag_page = await get_tagwrite_review_page(session)
+    counts = combine_changes_counts(proposal_stats, tag_page, view.status)
+    if counts.review_pending is not None:
+        note_review_pending(counts.review_pending)
+    return {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts)}
+
+
 async def build_changes_review_context(request: Request, session: AsyncSession, *, threshold: int | None = None) -> dict[str, Any]:
     """Build the canonical review list from URL-borne filter, page, and selection state."""
-    view = ListViewState.from_request(request, status="needs_review", sort="confidence")
-    allowed_statuses = {"all", "needs_review", "approved", "blocked", "rejected"}
-    if view.status not in allowed_statuses:
-        view = view.with_(status="needs_review")
-
+    view = _changes_view(request)
     selected = _parse_selected_ids(request.query_params.get("selected", ""), limit=500)
     try:
         threshold = int(request.query_params.get("threshold", "90")) if threshold is None else threshold
@@ -233,20 +324,8 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         threshold=threshold,
     )
     tag_page = await get_tagwrite_review_page(session)
-    tag_rows = (
-        [row for row in tag_page.rows if view.status == "all" or row["status"] == view.status]
-        if view.status in {"all", "needs_review", "blocked"}
-        else []
-    )
-    tag_needs_review = sum(row["status"] == "needs_review" for row in tag_page.rows)
-    tag_blocked = sum(row["status"] == "blocked" for row in tag_page.rows)
-    changes_stats = ChangesReviewStats(
-        all=proposals.stats.all + len(tag_page.rows),
-        needs_review=proposals.stats.needs_review + tag_needs_review,
-        approved=proposals.stats.approved,
-        blocked=proposals.stats.blocked + tag_blocked,
-        rejected=proposals.stats.rejected,
-    )
+    tag_rows = _tag_rows_for(tag_page, view.status)
+    counts = combine_changes_counts(proposals.stats, tag_page, view.status)
 
     def url_for(*, status: str | None = None, page: int | None = None, selected_ids: list[str] | None = None) -> str:
         params = view.params(status=status or view.status, page=page or view.page)
@@ -261,10 +340,15 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         "changes_bulk_query": urlencode(view.params() | {"selected": ",".join(selected), "threshold": str(threshold)}),
         "changes_proposals": proposals.rows,
         "changes_pagination": proposals.pagination,
-        "changes_stats": changes_stats,
+        "changes_stats": counts.stats,
+        "changes_counts": counts,
+        "changes_subcount": changes_subcount_text(counts),
+        # phaze-3n885: a failed read says so; the list and the tag section never claim "nothing matches" for it.
+        "changes_unreadable": proposals.stats is None,
+        "changes_tag_unreadable": tag_page is None,
         "changes_selected": selected,
         "changes_tag_rows": tag_rows,
-        "changes_tag_partial": tag_page.partial,
+        "changes_tag_partial": counts.tag_partial,
         "tagwrite_history_links": await get_recent_completed_tagwrite_links(session),
         "changes_urls": {one: url_for(status=one, page=1) for one in ("all", "needs_review", "approved", "blocked", "rejected")},
         "changes_prev_url": url_for(page=proposals.pagination.page - 1) if proposals.pagination.has_prev else None,
@@ -496,7 +580,9 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
     means "row cap hit with the candidate set not provably exhausted" (phaze-a2ytu).
     """
     stats = await get_proposal_stats(session)
-    tagwrite_page = await get_tagwrite_review_page(session)
+    # phaze-3n885: a failed tag read is now None (unknown). Execute keeps its earlier reading of it (no tag rows)
+    # until it learns to show unknown itself -- a known gap, recorded on phaze-jl62i, not a measured zero.
+    tagwrite_page = await get_tagwrite_review_page(session) or TagwriteReviewPage(rows=[], partial=False)
     preflight = await get_execution_preflight(
         session,
         pending=stats.pending,

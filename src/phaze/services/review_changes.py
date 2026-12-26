@@ -44,11 +44,14 @@ class ChangesReviewStats(NamedTuple):
 
 
 class ChangesReviewPage(NamedTuple):
-    """One bounded Changes Review page and its corpus-wide status counts."""
+    """One bounded Changes Review page and its corpus-wide status counts.
+
+    ``stats`` is ``None`` when the read failed (phaze-3n885): the counts are unknown and render as a dash, never as 0.
+    """
 
     rows: list[dict[str, Any]]
     pagination: Pagination
-    stats: ChangesReviewStats
+    stats: ChangesReviewStats | None
 
 
 class ProposalWorkspacePage(NamedTuple):
@@ -71,6 +74,8 @@ class ChangesReviewReader(Protocol):
         page_size: int,
         threshold: int = 90,
     ) -> ChangesReviewPage: ...
+
+    async def get_changes_review_stats(self, session: AsyncSession) -> ChangesReviewStats | None: ...
 
     async def get_pending_proposal_rows(self, session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows: ...
 
@@ -304,11 +309,19 @@ class SqlChangesReviewReader:
                 )
         except Exception:
             logger.warning("changes_review_page_degraded", exc_info=True)
-            return ChangesReviewPage(
-                rows=[],
-                pagination=Pagination(page=1, page_size=page_size, total=0),
-                stats=ChangesReviewStats(all=0, needs_review=0, approved=0, blocked=0, rejected=0),
-            )
+            return ChangesReviewPage(rows=[], pagination=Pagination(page=1, page_size=page_size, total=0), stats=None)
+
+    async def get_changes_review_stats(self, session: AsyncSession) -> ChangesReviewStats | None:
+        """The page's status counts alone, read live, or ``None`` when the read failed.
+
+        phaze-3n885: the counts refresh a row action asks for. One aggregate over the proposals (about 5 ms at 12,000).
+        """
+        try:
+            async with session.begin_nested():
+                return await _changes_review_stats(session)
+        except Exception:
+            logger.warning("changes_review_stats_degraded", exc_info=True)
+            return None
 
     async def get_pending_proposal_rows(self, session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:
         try:

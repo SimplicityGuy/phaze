@@ -67,13 +67,15 @@
         previewReady: false,
         previewLoading: true,
         previewFailed: false,
+        previewQuiet: false,
         invalidatePreview() {
+            this.previewQuiet = false;
             this.previewGeneration++;
             this.previewReady = false;
             this.previewLoading = false;
             this.previewFailed = false;
             const result = this.$root.querySelector("#changes-approval-preview");
-            if (result) result.replaceChildren();
+            if (result) { result.replaceChildren(); result.style.minHeight = ""; }
         },
         isPreview(event) {
             return event.detail.elt && event.detail.elt.closest("[data-bulk-preview-request]");
@@ -93,10 +95,17 @@
         previewStarted(event) {
             if (!this.isPreview(event)) return;
             this.previewReady = false;
-            this.previewLoading = true;
             this.previewFailed = false;
+            // phaze-3n885: a re-read after a decision keeps the old list on screen (approval stays disabled) until the
+            // new one lands, so the rows below do not jump while the operator triages.
+            this.previewLoading = !this.previewQuiet;
             const result = this.$root.querySelector("#changes-approval-preview");
-            if (result) result.replaceChildren();
+            if (!result) return;
+            // The box also keeps its height through a quiet re-read: a row leaving the preview must not pull the list up
+            // under the focus of the operator. A preview the operator asks for (threshold, selection, Refresh) lets it go again.
+            if (this.previewQuiet) { result.style.minHeight = result.offsetHeight + "px"; return; }
+            result.style.minHeight = "";
+            result.replaceChildren();
         },
         previewBeforeSwap(event) {
             if (!event.detail.target || event.detail.target.id !== "changes-approval-preview") return;
@@ -113,11 +122,35 @@
             if (Number(parameters.preview_generation) !== this.previewGeneration || Number(parameters.threshold) !== this.threshold) return;
             this.previewLoading = false;
             this.previewFailed = !event.detail.successful;
-            if (this.previewFailed) this.previewReady = false;
+            if (this.previewFailed) {
+                this.previewReady = false;
+                const result = this.$root.querySelector("#changes-approval-preview");
+                if (result) result.replaceChildren();
+            }
+            this.previewQuiet = false;
         },
         thresholdChanged() {
             this.invalidatePreview();
             this.sync();
+        },
+        previewRefreshTimer: null,
+        decisionChanged() {
+            // phaze-3n885: the list on screen may now offer a row that is no longer eligible, so it stops being approvable
+            // AT ONCE, not after the debounce and the request. Quiet: the old list stays visible, with no "changed" hint,
+            // until the re-read lands (previewFinished turns quiet off again).
+            this.previewReady = false;
+            this.previewQuiet = true;
+            clearTimeout(this.previewRefreshTimer);
+            this.previewRefreshTimer = setTimeout(() => {
+                if (document.getElementById(this.$root.id) !== this.$root) return;
+                const trigger = this.previewScope === "selected"
+                    ? this.$root.querySelector("[data-selected-preview]")
+                    : this.$root.querySelector("form[data-bulk-preview-request]");
+                const usable = window.htmx && trigger && !(this.previewScope === "selected" && (!this.selected.length || trigger.matches(":disabled")));
+                // Nothing left to re-read (an emptied selection): drop the stale list and say the preview needs refreshing.
+                if (!usable) return this.invalidatePreview();
+                window.htmx.trigger(trigger, this.previewScope === "selected" ? "click" : "submit");
+            }, 300);
         },
         focusedRow: null,
         shortcut: null,
@@ -222,6 +255,7 @@
      }'
       x-init="selected = selected.filter(id => visible.includes(id)); $watch('selected', () => sync()); $nextTick(() => { sync(); markRow(reviewRows()[0]); })"
       @keydown.window="triage($event)"
+      @changes-review-changed.window="decisionChanged()"
       @focusin="markRow($event.target.closest('[data-review-row]'))"
       @htmx:config-request.camel="previewConfig($event)"
       @htmx:before-request.camel="triageStarted($event); previewStarted($event)"
@@ -241,19 +275,22 @@
     {% endif %}
     {% endif %}
     <nav class="{{ ui.tab_nav_class }} mb-4" aria-label="Changes Review filters">
+        {# phaze-3n885: changes_stats is None when the counts could not be read; every chip is then a dash, never 0. #}
+        {% set _cs = changes_stats %}
         {% set tabs = [
-            ("all", "All", changes_stats.all),
-            ("needs_review", "Needs Review", changes_stats.needs_review),
-            ("approved", "Approved", changes_stats.approved),
-            ("blocked", "Blocked", changes_stats.blocked),
-            ("rejected", "Rejected", changes_stats.rejected),
+            ("all", "All", _cs.all if _cs is not none else none),
+            ("needs_review", "Needs Review", _cs.needs_review if _cs is not none else none),
+            ("approved", "Approved", _cs.approved if _cs is not none else none),
+            ("blocked", "Blocked", _cs.blocked if _cs is not none else none),
+            ("rejected", "Rejected", _cs.rejected if _cs is not none else none),
         ] %}
         {% for value, label, count in tabs %}
         <a href="{{ changes_urls[value] }}" data-changes-nav
            hx-get="{{ changes_urls[value] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
            {% if changes_view.status == value %}aria-current="page"{% endif %}
            class="{{ ui.tab_class(changes_view.status == value) }}">
-            {{ label }} {{ ui.tab_count(count) }}
+            {# phaze-3n885: the chip's wrapper id is what GET /proposals/review-counts swaps (_changes_counts.html). #}
+            {{ label }} <span id="changes-tab-count-{{ value }}" data-changes-count>{{ ui.tab_count(count) }}</span>
         </a>
         {% endfor %}
     </nav>
@@ -271,8 +308,8 @@
         </form>
         <p role="status" aria-live="polite" x-show="previewLoading" class="mt-2 text-xs text-muted">Updating preview… Approval waits for the current threshold.</p>
         <p role="alert" x-show="previewFailed" x-cloak class="mt-2 text-sm">Preview unavailable. Refresh the preview or reload to review current proposals; approval remains unavailable.</p>
-        <p x-show="!previewReady && !previewLoading && !previewFailed" x-cloak class="mt-2 text-xs text-muted">Selection or threshold changed. Refresh the preview to review current eligibility.</p>
-        <div id="changes-approval-preview" aria-live="polite"></div>
+        <p x-show="!previewReady && !previewLoading && !previewFailed && !previewQuiet" x-cloak class="mt-2 text-xs text-muted">Selection or threshold changed. Refresh the preview to review current eligibility.</p>
+        <div id="changes-approval-preview" aria-live="polite" :aria-live="previewQuiet ? 'off' : 'polite'"></div>
     </section>
 
     <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_view.query() }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
@@ -320,11 +357,7 @@
             {% if changes_proposals %}
                 {% for p in changes_proposals %}
                 <div class="flex items-start gap-3 border-b border-gray-200 px-4 pt-3 dark:border-phaze-border">
-                    <input type="checkbox" value="{{ p.review_token }}" name="review_tokens"
-                           :checked="selected.includes('{{ p.id }}')" @change="$event.target.checked ? selected.push('{{ p.id }}') : selected = selected.filter(id => id !== '{{ p.id }}'); sync()"
-                           {% if p.status != "needs_review" or p.conflicts or p.violations %}disabled{% endif %}
-                           class="mt-1 rounded border-gray-300 focus:ring-2 focus:ring-blue-500 disabled:opacity-40 dark:border-phaze-border"
-                           aria-label="Select {{ p.filename }}" aria-describedby="changes-eligibility-{{ p.id }}">
+                    {% with oob=false, pid=p.id, review_token=p.review_token, selectable=(p.status == "needs_review" and not p.conflicts and not p.violations), filename=p.filename %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}
                     <div class="min-w-0 flex-1 -mx-4 -mt-3">
                     {% with row_id_prefix="rename-row", pid=p.id, file=p.filename,
                             profile=p.set_profile,
@@ -343,6 +376,8 @@
                     </div>
                 </div>
                 {% endfor %}
+            {% elif changes_unreadable | default(false) %}
+                {{ ui.state('error', 'Decisions could not be read', 'The filename and destination decisions could not be read from the database, so this list and its counts are unknown, not empty. Reload to try again.') }}
             {% else %}
                 {{ ui.state('empty', 'No decisions match this filter', 'No filename or destination decisions match this filter. Pick another tab above.') }}
             {% endif %}
@@ -401,6 +436,8 @@
                     {% include "pipeline/partials/_diff_row.html" %}
                 {% endwith %}
             {% endfor %}
+        {% elif changes_tag_unreadable | default(false) %}
+            {{ ui.state('error', 'Tag decisions could not be read', 'The tag decisions could not be read from the database, so this list and its counts are unknown, not empty. Reload to try again.') }}
         {% else %}
             {{ ui.state('empty', 'No tag decisions match this filter', "Completed tag writes are outside this decision queue. Open the file's History using the links below.") }}
         {% endif %}
