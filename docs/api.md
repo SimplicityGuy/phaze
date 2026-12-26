@@ -235,6 +235,20 @@ concurrent resolve that already claimed the canonical, a group member deleted mi
 the group's current state with an honest "nothing changed" response rather than an error, because
 `resolved_count` is the single honest signal for all four.
 
+**Resolving moves and deletes nothing.** It writes one `dedup_resolution` row per other copy. Those
+rows take the copies off the Duplicates list and out of the tag-extraction and analysis queues; they
+do not take them out of Propose, so a copy whose tags and analysis were already done can still be
+proposed. Undo deletes the rows. The page states this from `services/dedupe_wording.py`, and
+`tests/review/capabilities/dedupe/test_effect_sentence.py` checks it against the queries.
+
+**Resolved groups and their Undo survive a reload.** `/s/dedupe?view=resolved&page=N` lists them
+from the `dedup_resolution` rows, newest first, `RESOLVED_PAGE_SIZE` keepers per page, and each
+row's Undo posts the same `file_states` payload to `POST /{group_hash}/undo`. Both undo endpoints
+refuse, deleting nothing and naming each file, when a copy's sha256 no longer equals its keeper's,
+a file record is gone, or phaze knows a file is missing on disk. A changed path does not refuse
+it: renaming the keeper through Execute is the normal flow. The check runs under the same locks
+`resolve_group` takes.
+
 `GET /duplicates/groups` is the Dedupe workspace's paging seam. `services/review.get_dedupe_groups`
 renders `GROUP_PAGE_SIZE` groups at a time; this endpoint supplies the offset override, swapping the
 next page's cards in via `hx-swap-oob="beforeend:"` alongside the refreshed subcount. It is the only
