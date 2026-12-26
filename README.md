@@ -36,7 +36,14 @@ service, player, or unattended library mutator.
   PCM and process peak RSS are bounded at the chunk/process boundary, and long-running work stays
   live through progress heartbeats rather than a wall-clock timeout.
 - Reads stored tracklists and local cue companions, supports deliberately enabled remote-provider lookup batches, and matches reviewed source facts to Discogs data. See [Global tracklist providers](docs/global-tracklist-providers.md).
-- Generates structured rename and destination proposals through LiteLLM.
+- Generates structured rename and destination proposals through LiteLLM. When you press Generate,
+  file names, **full paths**, embedded tags, analysis results and companion-file text are sent to the
+  LLM provider you configure; nothing is sent until you start it. The complete list of fields, when
+  each is sent and what can cause a resend is in
+  [What is sent to the LLM provider](docs/configuration.md#what-is-sent-to-the-llm-provider). Using a
+  local model is not supported.
+- Proposes companion files to quarantine in **Junk review**: approving a group only marks it, and
+  a separate run step queues the quarantine, so nothing moves on approval alone.
 - Presents filename and destination decisions together in **Changes Review**. Tags remain a
   separate, reversible authorization after execution.
 - Applies only approved work through agent-owned guarded filesystem publication, verification and source unlink, with replay-aware outcome reporting.
@@ -52,7 +59,7 @@ navigation groups:
 | --- | --- |
 | Overview | Summary, Files |
 | Pipeline | Discover, Metadata, Analyze, Tracklists, Propose changes |
-| Review | Changes Review, Duplicates, Cue sheets, Execute approved |
+| Review | Changes Review, Duplicates, Junk review, Cue sheets, Execute approved |
 | Operations | Audit log, Agents & compute lanes |
 
 `GET /` opens the actionable Summary. Native links work normally; HTMX enhances `/s/<stage>`
@@ -113,7 +120,7 @@ licence, not under phaze's MIT licence; see [Third-party licences](#third-party-
 
 `just install` synchronizes the Python environment and builds the Tailwind CSS bundle with the
 pinned standalone binary; no Node toolchain is required. `just up` starts the application-server
-stack: API, controller worker, PostgreSQL, and Redis. The API auto-migrates by default and serves
+stack: API, controller worker, PostgreSQL, and Valkey (Redis-protocol). The API auto-migrates by default and serves
 HTTPS on <https://localhost:8000>; trust `certs/phaze-ca.crt` or verify it explicitly:
 
 ```bash
@@ -137,7 +144,7 @@ uv run pytest tests/shared/core/test_shell_routes.py
 uv run pre-commit run --all-files
 ```
 
-The manual full gate starts the shared PostgreSQL/Redis harness and carves an isolated seat when
+The manual full gate starts the shared PostgreSQL/Valkey harness and carves an isolated seat when
 the three test-resource exports are not already set:
 
 ```bash
@@ -150,7 +157,7 @@ a database on port 5433 and says the session holds the exclusive lock. An unreac
 Beadhive uses `just check-fast` for a bead's `check` and `submit` boundary and `just check-all` for
 the assembled molecule; see the [Agentic Git Flow guide](docs/AGF.md) for the complete mapping.
 
-For concurrent worktrees, never share PostgreSQL or Redis. Allocate a seat and copy all three
+For concurrent worktrees, never share PostgreSQL or Valkey. Allocate a seat and copy all three
 exports printed by the recipe:
 
 ```bash
@@ -158,10 +165,10 @@ just provision-test-db-seat my-seat
 # Copy all three exports printed by the command before running tests.
 ```
 
-The seat name is normalized and hashed, and Redis receives a dedicated logical database. Do not
+The seat name is normalized and hashed, and Valkey receives a dedicated logical database. Do not
 hand-construct these values. One database also supports only one pytest process; the session lock
 refuses a competing process before collection.
-When the worktree is finished, `just release-test-db-seat my-seat` returns only that seat's Redis index.
+When the worktree is finished, `just release-test-db-seat my-seat` returns only that seat's Valkey index.
 Never use `just down-test-db` for seat cleanup: the containers are shared by every active seat.
 
 Browser contracts are a separate real-application Playwright suite:
@@ -171,7 +178,7 @@ just install-test-browser  # once per machine
 just test-browser
 ```
 
-The suite is excluded from default pytest, boots the real app against PostgreSQL and Redis, and
+The suite is excluded from default pytest, boots the real app against PostgreSQL and Valkey, and
 requires the compiled Tailwind bundle. CI runs it as a blocking job (promoted 2026-08-21,
 browser acceptance checks) and uploads traces, screenshots, and logs on failure.
 
@@ -187,8 +194,8 @@ Production uses separate Compose files:
 
 | File | Placement | Services |
 | --- | --- | --- |
-| `docker-compose.yml` | Application server | `api`, controller `worker`, `postgres`, `redis` |
-| `docker-compose.agent.yml` | Each file server | `worker-analyze`, `worker-meta`, `worker-io`, `watcher` |
+| `docker-compose.yml` | Application server | `api`, controller `worker`, `postgres`, `redis` (the Valkey service) |
+| `docker-compose.agent.yml` | Each file server | `worker-analyze`, `worker-meta`, `worker-io`, `watcher`; plus `worker-drain` (compose profile `drain`: off by default, read-write archive mount, transitional legacy-queue consumer) |
 | `docker-compose.cloud-agent.yml` | Optional compute host | One analysis-only compute worker |
 | `docker-compose.dev.yml` | Local development overlay | Reloading API/worker overrides |
 
