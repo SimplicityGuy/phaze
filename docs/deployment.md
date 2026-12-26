@@ -749,10 +749,10 @@ tag, confirm the app server is already running it. A rollback runs the other way
 ### Execute sends file moves only to agents that re-check each claim
 
 Since PR #860 an agent asks the server, before moving each file, whether that proposal is still claimed for the
-batch (phaze-hbfms), so a proposal the operator released or re-reviewed after dispatch is never moved. An agent
+batch, so a proposal the operator released or re-reviewed after dispatch is never moved. An agent
 image older than that check moves whatever its queued job names. The server therefore sends an
 `execute_approved_batch` job only to an agent whose execute lane (`worker-meta`, the lane that runs execute jobs)
-reported the `execute_claim_v1` capability in a heartbeat within the last 90 seconds (phaze-xxmru). Every other
+reported the `execute_claim_v1` capability in a heartbeat within the last 90 seconds. Every other
 agent's approved proposals stay **Approved** and unclaimed, and the Execute page lists them under **Agent must be
 upgraded**, naming each agent and the package version its lanes last reported. The Agents page shows that package
 version for every agent.
@@ -773,7 +773,7 @@ Proposals approved in the meantime wait as Approved; nothing is lost and nothing
 agent past this release stops Execute for that agent again, which is the intended result.
 
 Tag writes, CUE writes and companion quarantine are not gated by `execute_claim_v1`. CUE writes already need the
-`selected_cue_v1` and `cue_write_log_v1` capabilities from the same lane (phaze-bujj6). Tag writes and quarantine
+`selected_cue_v1` and `cue_write_log_v1` capabilities from the same lane. Tag writes and quarantine
 did not change agent-side in PR #860, so an older agent runs them exactly as a newer one does.
 
 ## Rollback Procedure

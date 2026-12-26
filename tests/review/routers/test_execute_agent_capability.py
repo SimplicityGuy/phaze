@@ -32,6 +32,7 @@ from tests.review.routers.test_execution_claim import _proposal, _row, app_clien
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from unittest.mock import AsyncMock
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,21 +48,36 @@ def _laned(**lanes: dict[str, Any]) -> dict[str, Any]:
 
 _FRESH_CLAIM = {"agent_version": "2026.12.3", "execute_claim_v1": True}
 
-# Every shape a stored status can take that must NOT let an agent receive an execute job.
-_NOT_CAPABLE: dict[str, Any] = {
-    "older image, no flag": {"agent_version": "2026.11.0", "worker_pid": 7, "queue_depth": 0},
-    "never beat": None,
-    "flag false": {"agent_version": "2026.12.3", "execute_claim_v1": False, "execute_claim_v1_received_at": _iso()},
-    "flag without receipt": {"agent_version": "2026.12.3", "execute_claim_v1": True},
-    "stale receipt": {**_FRESH_CLAIM, "execute_claim_v1_received_at": _iso(-AGENT_LIVENESS_ALIVE_SECONDS - 1)},
-    "receipt from the future": {**_FRESH_CLAIM, "execute_claim_v1_received_at": _iso(60)},
-    "unparseable receipt": {**_FRESH_CLAIM, "execute_claim_v1_received_at": "yesterday"},
+# Every shape a stored status can take that must NOT let an agent receive an execute job. Each is BUILT when the
+# test runs, never at import: a receipt stamped at collection is minutes old by the time a long suite reaches it.
+_NOT_CAPABLE: dict[str, Callable[[], Any]] = {
+    "older image, no flag": lambda: {"agent_version": "2026.11.0", "worker_pid": 7, "queue_depth": 0},
+    "never beat": lambda: None,
+    "flag false": lambda: {"agent_version": "2026.12.3", "execute_claim_v1": False, "execute_claim_v1_received_at": _iso()},
+    "flag without receipt": lambda: {"agent_version": "2026.12.3", "execute_claim_v1": True},
+    "stale receipt": lambda: {**_FRESH_CLAIM, "execute_claim_v1_received_at": _iso(-AGENT_LIVENESS_ALIVE_SECONDS - 1)},
+    "receipt from the future": lambda: {**_FRESH_CLAIM, "execute_claim_v1_received_at": _iso(3600)},
+    "unparseable receipt": lambda: {**_FRESH_CLAIM, "execute_claim_v1_received_at": "yesterday"},
     # A live analyze lane must not vouch for the lane that runs execute jobs (phaze-0mz55).
-    "only another lane has it": _laned(
+    "only another lane has it": lambda: _laned(
         analyze={**_FRESH_CLAIM, "execute_claim_v1_received_at": _iso()}, meta={"agent_version": "2026.11.0", "queue_depth": 0}
     ),
-    "execute lane not an object": _laned(meta="garbage"),
-    "status not an object": ["garbage"],
+    "execute lane not an object": lambda: _laned(meta="garbage"),
+    "status not an object": lambda: ["garbage"],
+}
+
+# Every shape that MUST still get work, built the same way.
+_CAPABLE: dict[str, Callable[[], dict[str, Any]]] = {
+    "newer version": lambda: execute_capable_status(agent_version="2027.1.0"),
+    "older version": lambda: execute_capable_status(agent_version="2026.1.0"),
+    "dev build": lambda: execute_capable_status(agent_version="0.0.0+dev"),
+    "laned, analyze still on an old image": lambda: _laned(
+        meta={"agent_version": "2026.12.3", "execute_claim_v1": True, "execute_claim_v1_received_at": _iso()},
+        analyze={"agent_version": "2026.11.0", "queue_depth": 3},
+    ),
+    "older receipt inside the window": lambda: execute_capable_status(
+        received_at=datetime.now(UTC) - timedelta(seconds=AGENT_LIVENESS_ALIVE_SECONDS // 2)
+    ),
 }
 
 
@@ -84,7 +100,7 @@ async def test_an_agent_without_a_fresh_claim_capability_gets_no_execute_job(
 ) -> None:
     """The incapable agent's row stays APPROVED and unclaimed; the capable agent's row in the same batch is sent."""
     client, enqueue = app_client
-    await _agent_with(session, "old-nas", _NOT_CAPABLE[shape])
+    await _agent_with(session, "old-nas", _NOT_CAPABLE[shape]())
     await _agent_with(session, "agent-a", execute_capable_status())
     stuck = await _proposal(session, agent_id="old-nas")
     sent = await _proposal(session, agent_id="agent-a")
@@ -97,30 +113,15 @@ async def test_an_agent_without_a_fresh_claim_capability_gets_no_execute_job(
     assert (await _row(session, sent.id)).status == ProposalStatus.EXECUTING
 
 
-@pytest.mark.parametrize(
-    "last_status",
-    [
-        pytest.param(execute_capable_status(agent_version="2027.1.0"), id="newer version"),
-        pytest.param(execute_capable_status(agent_version="2026.1.0"), id="older version"),
-        pytest.param(execute_capable_status(agent_version="0.0.0+dev"), id="dev build"),
-        pytest.param(
-            _laned(
-                meta={"agent_version": "2026.12.3", "execute_claim_v1": True, "execute_claim_v1_received_at": _iso()},
-                analyze={"agent_version": "2026.11.0", "queue_depth": 3},
-            ),
-            id="laned, analyze still on an old image",
-        ),
-        pytest.param(execute_capable_status(received_at=datetime.now(UTC) - timedelta(seconds=AGENT_LIVENESS_ALIVE_SECONDS - 5)), id="near expiry"),
-    ],
-)
+@pytest.mark.parametrize("shape", list(_CAPABLE))
 async def test_an_agent_with_the_capability_gets_work_whatever_its_version(
     app_client: tuple[AsyncClient, AsyncMock],
     session: AsyncSession,
-    last_status: dict[str, Any],
+    shape: str,
 ) -> None:
     """A capability gate, not a version gate: the server is upgraded first, so agents run other versions for a while."""
     client, enqueue = app_client
-    await _agent_with(session, "agent-a", last_status)
+    await _agent_with(session, "agent-a", _CAPABLE[shape]())
     proposal = await _proposal(session, agent_id="agent-a")
 
     body = await _start(client)

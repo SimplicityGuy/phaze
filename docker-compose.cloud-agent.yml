@@ -38,7 +38,7 @@
 # PHAZE_CLOUD_AGENT_IMAGE names a full image, `docker compose` refuses to start
 # until `.env` sets `PHAZE_IMAGE_TAG` to a published release, e.g.
 # `PHAZE_IMAGE_TAG=2026.12.3` (pulls `2026.12.3-arm64`), so the agent runs a
-# release the operator chose rather than whatever `latest-arm64` pointed at.
+# pinned release rather than whatever `latest-arm64` pointed at.
 # The docker-publish.yml build-arm64 job tags both `:latest-arm64` and
 # `:<version>-arm64` (verified by test_docker_publish_arm64_job_tags_latest_and_version).
 #

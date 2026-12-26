@@ -71,8 +71,8 @@
 # Image tag pinning (D-16, phaze-xxmru): there is NO default. `docker compose`
 # refuses to start until `.env` sets `PHAZE_IMAGE_TAG` to a published release,
 # e.g. `PHAZE_IMAGE_TAG=2026.12.3`. These containers move archive files, so the
-# code that does it must be a release the operator chose, not whatever `latest`
-# pointed at when the host last pulled. Pin the same release the server runs:
+# code that does it must be a pinned release, not whatever `latest` pointed at
+# when the host last pulled. Pin the same release the server runs:
 # the controller sends Execute work only to an agent whose execute lane reports
 # the pre-move claim check, and an older image never reports it. The
 # docker-publish.yml workflow tags both `:latest` and `:<version>` on tagged
