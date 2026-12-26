@@ -4,9 +4,9 @@ The page and the confirm dialog render ONE ``ExecutionPreflight`` in one request
 approved rows through ``get_approved_dispatch_selection``, the same read and the same rule check the claim
 uses, so what is listed and what is claimed cannot be two different sets.
 
-Limit, stated plainly: the list is what was approved when the page loaded. A proposal approved or rejected
-between that render and the click on Execute changes what the claim takes. Closing that gap needs a token
-on the Execute POST and is its own bead.
+The list is what was approved when the page loaded. The confirm dialog posts that list's version, and a
+click after the approved set changed claims nothing and shows the new list (phaze-np6nr,
+``test_execute_listed_claim.py``).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus
 from phaze.services.execution_dispatch import claim_approved_proposals
 from phaze.services.execution_preflight import LISTING_CAP, _resolve_agent_scan_roots, _resolved_destination, get_execution_preflight
+from tests._execute_start import post_execute_start
 from tests.review.routers.test_execution_claim import _agent, _proposal, app_client, redis_client  # noqa: F401  (fixtures)
 
 
@@ -265,7 +266,7 @@ async def test_a_running_batch_does_not_say_will_move_over_newly_approved_rows(
     client, _enqueue = app_client
     await _agent(session)
     await _proposal(session, name="alpha-take", proposed_filename="Alpha Renamed.mp3")
-    assert (await client.post("/execution/start")).status_code == 200
+    assert (await post_execute_start(client, session)).status_code == 200
     await _proposal(session, name="later-take", proposed_filename="Later Renamed.mp3")
 
     soup = _page((await client.get("/s/apply", headers={"HX-Request": "true"})).text)

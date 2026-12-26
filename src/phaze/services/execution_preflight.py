@@ -183,6 +183,9 @@ class ExecutionPreflight:
     files_more: int = 0
     skipped_files: list[PreflightFile] = field(default_factory=list)
     skipped_invalid: int = 0
+    # phaze-np6nr: the version of the selection ``files`` was built from. The confirm dialog posts it, and the claim refuses when the
+    # selection no longer has it (services/execution_dispatch.claim_listed_selection).
+    selection_version: str = ""
 
     @property
     def excluded_total(self) -> int:
@@ -223,8 +226,9 @@ async def get_execution_preflight(
     row is kept, marked ``unknown``, and rendered as a dash with "could not be read". Neither count decides what moves (both are adjacent
     work this control does not dispatch), so Execute stays available; the page just never says "nothing excluded" over a failed read.
 
-    The listing (``files``) is the set approved when this was built. A proposal approved or rejected before the operator clicks Execute
-    changes what the claim takes, because the claim re-reads. A token on the Execute POST would close that; it is its own bead.
+    The listing (``files``) is the set approved when this was built. ``selection_version`` is that set's version: the confirm dialog
+    posts it, and a click after any approval, edit, undo or agent change that alters the set claims nothing and shows the new list
+    (phaze-np6nr).
 
     ``tagwrite_pending_at_least`` extends that same honesty rule to the other end of the range
     (phaze-tzy6s.17). A caller whose count is a saturated cap rather than a total passes True, and the
@@ -234,7 +238,8 @@ async def get_execution_preflight(
     """
     # Ordered to match start_execution: collisions gate everything, so they are read first.
     conflicts = await detect_collisions(session)
-    groups, invalid_rows = await get_approved_dispatch_selection(session)
+    selection = await get_approved_dispatch_selection(session)
+    groups, invalid_rows = selection.groups, selection.invalid
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     agent_names = await _resolve_agent_names(session, list(groups))
@@ -332,6 +337,7 @@ async def get_execution_preflight(
         files_more=max(len(listed) - LISTING_CAP, 0),
         skipped_files=skipped_files,
         skipped_invalid=len(invalid_rows),
+        selection_version=selection.version,
     )
 
 

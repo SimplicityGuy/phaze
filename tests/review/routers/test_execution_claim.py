@@ -38,6 +38,7 @@ from phaze.services.execution_dispatch import claim_approved_proposals, release_
 from phaze.services.pipeline import get_stage_progress
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review_changes import _REVIEW_STATUS_FOR, _build_changes_review_row, _changes_review_stats
+from tests._execute_start import post_execute_start
 from tests._queue_fakes import install_fake_queues
 from tests._same_origin import SAME_ORIGIN_HEADERS
 
@@ -161,8 +162,8 @@ def test_the_operator_from_sets_are_unchanged_and_exclude_executing() -> None:
 # Acceptance: after a dispatch, undo / edit / reject are refused and the row is unchanged
 
 
-async def _dispatch(client: AsyncClient) -> str:
-    response = await client.post("/execution/start")
+async def _dispatch(client: AsyncClient, session: AsyncSession) -> str:
+    response = await post_execute_start(client, session)
     assert response.status_code == 200, response.text
     return response.text
 
@@ -174,7 +175,7 @@ async def test_undo_edit_and_reject_are_refused_on_a_dispatched_proposal_and_lea
     await _agent(session)
     proposal = await _proposal(session)
 
-    body = await _dispatch(client)
+    body = await _dispatch(client, session)
     assert "Dispatched 1 proposal" in body
     assert enqueue.await_count == 1
     claimed = await _row(session, proposal.id)
@@ -204,7 +205,7 @@ async def test_bulk_undo_skips_a_claimed_row_and_still_reverts_an_unclaimed_one(
     client, _enqueue = app_client
     await _agent(session)
     claimed = await _proposal(session)
-    await _dispatch(client)
+    await _dispatch(client, session)
     # Approved AFTER the dispatch, so this one is not in the batch: the control that bulk undo still works.
     unclaimed = await _proposal(session)
     # Read each row's fields before the next _row() expires it.
@@ -230,10 +231,10 @@ async def test_a_refused_start_releases_every_row_it_claimed(app_client: tuple[A
     client, enqueue = app_client
     await _agent(session)
     first = await _proposal(session)
-    await _dispatch(client)  # holds the single-dispatch sentinel; its job never reports
+    await _dispatch(client, session)  # holds the single-dispatch sentinel; its job never reports
     later = [await _proposal(session), await _proposal(session)]
 
-    body = await _dispatch(client)
+    body = await _dispatch(client, session)
 
     assert enqueue.await_count == 1, "the refused start enqueued nothing"
     assert "/execution/progress/" in body, "the refusal re-attaches to the running batch (phaze-2tsw9)"
@@ -250,7 +251,7 @@ async def test_a_start_whose_chunk_never_enqueues_releases_every_row(app_client:
     proposals = [await _proposal(session), await _proposal(session), await _proposal(session, agent_id="agent-b")]
     enqueue.side_effect = RuntimeError("broker refused before the connection was live")
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     assert enqueue.await_count == 2
     for proposal in proposals:
@@ -271,7 +272,7 @@ async def test_a_partial_start_releases_only_the_chunk_that_never_enqueued(app_c
 
     enqueue.side_effect = _enqueue
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     assert (await _row(session, sent.id)).status == ProposalStatus.EXECUTING
     row = await _row(session, unsent.id)
@@ -285,7 +286,7 @@ async def test_an_ambiguous_enqueue_leaves_its_rows_claimed(app_client: tuple[As
     proposal = await _proposal(session)
     enqueue.side_effect = AmbiguousEnqueueError("connection dropped after the INSERT was sent")
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     row = await _row(session, proposal.id)
     assert row.status == ProposalStatus.EXECUTING
@@ -435,7 +436,7 @@ async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review
     client, _enqueue = app_client
     await _agent(session)
     proposal = await _proposal(session)
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     response = await client.get("/s/rename?status=executed", headers={"HX-Request": "true"})
 
