@@ -1,5 +1,6 @@
 """Proposal review UI router -- serves the approval workflow pages."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -51,7 +52,13 @@ from phaze.services.proposal_queries import (
     update_proposal_fields,
     update_proposal_status,
 )
-from phaze.services.review_changes import _changes_review_warnings, destination_violation_messages
+from phaze.services.review_changes import (
+    _changes_review_warnings,
+    agent_scan_roots,
+    destination_violation_messages,
+    extension_change_for,
+    proposal_reason,
+)
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
@@ -175,7 +182,9 @@ def _row_target(request: Request, proposal_id: uuid.UUID) -> tuple[str, str]:
     return "rename-row", "filename"
 
 
-def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet: str) -> tuple[str, str, str, dict[str, object]]:
+def _diff_facet_fields(
+    proposal: RenameProposal, file_record: FileRecord, facet: str, scan_roots: Sequence[str] = ()
+) -> tuple[str, str, str, dict[str, object]]:
     """The facet-dependent half of a diff row: ``(before, after, edit_facet, extra_context)``.
 
     The two facets are mirror images -- whichever one the row is diffing becomes ``before``/
@@ -198,11 +207,9 @@ def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet:
         before = file_record.original_filename
         after = proposal.proposed_filename
         edit_facet = "filename"
-        destination = (
-            str(Path(proposal.proposed_path) / proposal.proposed_filename)
-            if proposal.proposed_path
-            else str(Path(file_record.current_path).parent / proposal.proposed_filename)
-        )
+        # phaze-5xnfk: the same display rule as the page render, the bulk preview and the Execute dialog,
+        # so a row swap names the scan root exactly as the page did.
+        destination = display_destination(file_record.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
         extra_context = {
             "diff_label": "Filename",
             "secondary_label": "Destination",
@@ -212,7 +219,9 @@ def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet:
     return before, after, edit_facet, extra_context
 
 
-def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90) -> dict[str, object]:
+def _diff_row_context(
+    proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90, scan_roots: Sequence[str] = ()
+) -> dict[str, object]:
     """Build the render context _diff_row.html expects for one proposal (phaze-3a2j).
 
     phaze-7tiqp: the builder used to take an ``oob`` keyword for a second consumer, the
@@ -223,7 +232,7 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
     consumer now is :func:`_diff_row_response`, which swaps the row it was targeted at.
     """
     file_record = proposal.file
-    before, after, edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet)
+    before, after, edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet, scan_roots)
     pid = proposal.id
     threshold_query = f"?threshold={threshold}" if threshold != 90 else ""
     violations = destination_violation_messages(proposal)
@@ -241,15 +250,12 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
         "row_state": row_state,
         "confidence": proposal.confidence,
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
+        "reason": proposal_reason(proposal),
+        "extension_change": extension_change_for(proposal),
         # phaze-vecbf: a row breaking a name or folder rule shows why and offers Edit, not Approve.
         "violations": violations,
         "bulk_invalid": bool(violations),
         "show_approve": not violations,
-        "consequences": (
-            "Rename in place on the owning file server."
-            if proposal.proposed_path is None
-            else "Rename and move on the owning file server; execution remains separately gated."
-        ),
         "eligibility_reason": (
             "Excluded: the proposed name or folder breaks a rule; edit it before approving."
             if violations and ProposalStatus(proposal.status) == ProposalStatus.PENDING
@@ -274,11 +280,16 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
     }
 
 
-def _diff_row_response(
-    request: Request, proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90
+async def _diff_row_response(
+    request: Request, session: AsyncSession, proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90
 ) -> HTMLResponse:
-    """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j)."""
-    context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold)
+    """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
+
+    phaze-5xnfk: the owning agent's scan roots are read here so the swapped row names its destination's root
+    the way the page render does.
+    """
+    roots = await agent_scan_roots(session, {proposal.file.agent_id})
+    context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()))
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
         context["live_bulk_eligibility"] = True
         context["bulk_collision"] = None  # A row swap has no current population collision proof.
@@ -382,7 +393,7 @@ async def approve_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="approved", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="approved", threshold=threshold)
 
 
 @router.patch("/{proposal_id}/reject", response_class=HTMLResponse, description="Reject a proposal and return the updated row.")
@@ -400,7 +411,7 @@ async def reject_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="skipped", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="skipped", threshold=threshold)
 
 
 @router.patch("/{proposal_id}/undo", response_class=HTMLResponse, description="Revert a proposal to pending status and return the updated row.")
@@ -418,7 +429,7 @@ async def undo_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="pending", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="pending", threshold=threshold)
 
 
 @router.get("/{proposal_id}/detail", response_class=HTMLResponse)
@@ -585,8 +596,8 @@ async def edit_proposal(
     # phaze-3tj4: derive row_state from the real status rather than hardcoding "pending" so a row is
     # never re-rendered with pending affordances it no longer has.
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(
-        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
+    return await _diff_row_response(
+        request, session, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
     )
 
 

@@ -79,8 +79,9 @@ def test_removed_and_added_segments_have_non_colour_marks_in_both_facets() -> No
     after = _select_all(soup, 'code[data-diff-side="after"]')
     assert len(before) == len(after) == 2
     for code in before:
-        assert "text-danger" in code["class"] and "line-through" in code["class"]
-        assert code.select_one("del[data-diff-changed].font-semibold") is not None
+        assert "text-danger" not in code["class"] and "line-through" not in code["class"], "the old name is plain, readable text"
+        assert code.select_one("del") is None
+        assert code.select_one("[data-diff-changed].font-semibold.underline") is not None
     for code in after:
         assert "text-ok" in code["class"]
         assert code.select_one("ins[data-diff-changed].underline.font-semibold") is not None

@@ -30,9 +30,10 @@ async def test_paired_review_rows_mark_changes_confidence_and_preserve_keyboard_
         await new.wait_for(state="visible")
         assert await old.inner_text() == "old-song.mp3"
         assert await new.inner_text() == "new-song.mp3"
-        assert await old.locator("del[data-diff-changed]").inner_text() == "old"
+        assert await old.locator("[data-diff-changed]").inner_text() == "old"
         assert await new.locator("ins[data-diff-changed]").inner_text() == "new"
-        assert "line-through" in await old.evaluate("node => getComputedStyle(node).textDecorationLine")
+        assert "line-through" not in await old.evaluate("node => getComputedStyle(node).textDecorationLine"), "the old name stays readable"
+        assert "underline" in await old.locator("[data-diff-changed]").evaluate("node => getComputedStyle(node).textDecorationLine")
         assert "underline" in await new.locator("ins").evaluate("node => getComputedStyle(node).textDecorationLine")
         assert await row.locator('code[data-diff-side="after"]').count() == 2, "Destination must use the same marked diff"
         meter = row.get_by_role("meter", name="Confidence")

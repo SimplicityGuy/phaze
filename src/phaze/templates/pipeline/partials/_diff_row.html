@@ -75,7 +75,7 @@
    weight/decorative channel, so the diff remains legible without colour. #}
 {% macro diff_value(value, segments, removed=false) -%}
 <code title="{{ value }}" data-diff-side="{{ 'before' if removed else 'after' }}"
-      class="block whitespace-pre-wrap break-all rounded px-2 py-1 font-mono {{ 'bg-rose-50 text-danger line-through dark:bg-rose-500/10' if removed else 'bg-emerald-50 text-ok dark:bg-emerald-500/10' }}">{%- for segment in segments -%}{%- if segment.changed -%}{% if removed %}<del class="font-semibold decoration-2" data-diff-changed>{{ segment.text }}</del>{% else %}<ins class="font-semibold underline decoration-2" data-diff-changed>{{ segment.text }}</ins>{% endif %}{%- else -%}{{ segment.text }}{%- endif -%}{%- endfor -%}</code>
+      class="block whitespace-pre-wrap break-all rounded px-2 py-1 font-mono {{ 'bg-gray-50 text-gray-900 dark:bg-white/5 dark:text-gray-200' if removed else 'bg-emerald-50 text-ok dark:bg-emerald-500/10' }}">{%- for segment in segments -%}{%- if segment.changed -%}{% if removed %}<span class="font-semibold underline decoration-dotted decoration-2 underline-offset-2" data-diff-changed>{{ segment.text }}</span>{% else %}<ins class="font-semibold underline decoration-2" data-diff-changed>{{ segment.text }}</ins>{% endif %}{%- else -%}{{ segment.text }}{%- endif -%}{%- endfor -%}</code>
 {%- endmacro %}
 {% set _segments = before | changed_segments(after) %}
 {% set _primary = ui.btn('primary', 'sm') %}
@@ -197,7 +197,7 @@
     </p>
     {% if diff_label is defined and diff_label %}<p class="mt-2 font-jura text-[10px] uppercase tracking-[0.18em] text-muted ">{{ diff_label }}</p>{% endif %}
     <div class="{% if not diff_label %}mt-2 {% endif %}grid grid-cols-1 gap-2 text-xs sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-3 sm:items-center">
-        {# BEFORE -- current value, struck rose (removed/old = rose status tint + line-through, WCAG 1.4.1). #}
+        {# BEFORE -- current value as plain readable text; a changed word is bold with a dotted underline (a non-colour cue, WCAG 1.4.1). #}
         {{ diff_value(before, _segments.before, removed=true) }}
         <span class="text-muted " aria-hidden="true">&rarr;</span>
         {# AFTER -- proposed value (emerald); swapped for the inline edit input while editing. #}
@@ -230,6 +230,13 @@
         {% for warning in warnings %}<p>Warning: {{ warning }}</p>{% endfor %}
     </div>
     {% endif %}
+    {% if reason is defined and reason %}
+    {# phaze-5xnfk: the proposer's reason is evidence FOR the change, so it is plain text labelled Why, never a Warning. #}
+    <p data-row-reason class="mt-2 text-xs text-gray-700 dark:text-gray-300"><span class="font-semibold">Why:</span> {{ reason }}</p>
+    {% endif %}
+    {% if extension_change is defined and extension_change %}
+    <p data-extension-change class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"><span class="font-semibold">Extension changes:</span> <code>{{ extension_change[0] or "none" }}</code> &rarr; <code>{{ extension_change[1] or "none" }}</code></p>
+    {% endif %}
     {% if violations is defined and violations %}
     {# phaze-vecbf: the name or folder rules this proposal breaks. Approval refuses it until it is edited. #}
     <div data-destination-violations class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
@@ -245,10 +252,12 @@
     <p class="mt-2 text-xs text-muted "><span class="font-semibold">Operation:</span> {{ consequences }}</p>
     {% endif %}
     {% if live_bulk_eligibility | default(false) %}
-    <p class="mt-1 text-xs text-muted"><span class="font-semibold">Bulk eligibility:</span>
+    {# phaze-5xnfk: the cue is spoken (aria-describedby) for every row, but SHOWN only when a row is excluded: "eligible" repeated on every row is noise. #}
+    {% set _routine = row_state == "pending" and not bulk_invalid | default(false) and bulk_collision is not sameas true and confidence is not none and confidence >= bulk_threshold / 100 %}
+    <p class="mt-1 text-xs text-muted"{% if _routine %} style="display:none"{% endif %} x-show="!/^(Eligible|Confidence meets)/.test(bulkCue())"><span class="font-semibold">Bulk eligibility:</span>
         <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
     </p>
-    {% elif eligibility_reason is defined and eligibility_reason %}
+    {% elif eligibility_reason is defined and eligibility_reason and not eligibility_reason.startswith("Eligible") %}
     <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>
     {% endif %}
     {% if show_edit|default(true) %}
