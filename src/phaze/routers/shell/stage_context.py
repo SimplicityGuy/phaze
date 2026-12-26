@@ -57,6 +57,7 @@ from phaze.services.pipeline import (
     get_stage_activity_snapshot,
     get_stage_progress,
 )
+from phaze.services.proposal_context import SENT_FIELD_GROUPS, llm_provider_name
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review import (
     ChangesReviewStats,
@@ -115,8 +116,8 @@ async def build_propose_list_context(request: Request, session: AsyncSession) ->
     """Build every context key ``_propose_list.html`` needs, from ``request.query_params`` alone.
 
     Phase 60 (60-03, D-01): the Propose generation view over the shared RenameProposal source (NOT a
-    diff). The Model column renders the CONFIGURED settings.llm_model (A1 -- one model per run, not a
-    per-row value); a plain str off ``effective_settings(get_settings())``'s process-wide ``ControlSettings`` instance (no
+    diff). The Model column renders the model RECORDED on each row (phaze-qe6dp), not the setting; ``llm_model`` is the
+    configured one, named in the "what is sent" notice; a plain str off ``effective_settings(get_settings())``'s process-wide ``ControlSettings`` instance (no
     DB, no enqueue). oob_counts stays False (Pitfall 5); the live sub-count rides the single chrome
     poll's OOB seeds.
 
@@ -189,6 +190,8 @@ async def build_propose_list_context(request: Request, session: AsyncSession) ->
         "pager_target": f"#{PROPOSE_LIST_CONTAINER_ID}",
         "page_size_choices": PAGE_SIZE_CHOICES,
         "llm_model": settings.llm_model,
+        "llm_provider": llm_provider_name(settings.llm_model),
+        "llm_sent_fields": [label for label, _keys in SENT_FIELD_GROUPS],
     }
 
 

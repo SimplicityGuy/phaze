@@ -294,8 +294,7 @@ async def test_propose_workspace_generate_and_model(
 
     Propose is a thin generation view over the SAME pending ``RenameProposal`` source (NOT a diff): the
     header GENERATE ALL button POSTs the EXISTING batch trigger ``/pipeline/proposals`` and the table's
-    Model column renders the CONFIGURED ``settings.llm_model`` (A1 -- one model per run, not a per-row
-    field). It carries NO per-row Approve/Edit/Skip (approval lives on Rename/Move).
+    Model column renders each row's RECORDED model (phaze-qe6dp), and the configured one is named in the notice. It carries NO per-row Approve/Edit/Skip (approval lives on Rename/Move).
     """
     from phaze.config import get_settings
 
@@ -313,7 +312,9 @@ async def test_propose_workspace_generate_and_model(
     assert ':disabled="$store.pipeline.controllerBusy > 0"' in body, "busy-gate binds the seeded controllerBusy key"
     assert "proposalsBusy" not in body, "the never-seeded proposalsBusy key must not gate GENERATE ALL"
     assert 'hx-disabled-elt="this"' in body, "GENERATE ALL disables itself in-flight like its bulk-enqueue siblings"
-    assert get_settings().llm_model in body, "the Model column renders the configured llm_model (A1)"
+    assert get_settings().llm_model in body, (
+        "the configured model is named in the what-is-sent notice (phaze-qe6dp); rows show their own recorded model"
+    )
     # The generation view lists the proposal + is not a per-row diff-approve surface.
     assert "messy.mp3" in body and "Renamed.mp3" in body
     assert f"/proposals/{p.id}/approve" not in body, "Propose is a generation view -- no per-row approve here"
