@@ -197,7 +197,7 @@ class ExecuteBatchProposalItem(WirePayload):
     address the file where it actually is. Everything the executor derives from this
     field is therefore current rather than stale -- the move SOURCE, the owning
     scan_root, AND the in-place-rename parent directory
-    (``tasks.execution._resolve_destination``), which are all computed from this one
+    (``LocalFilesystemPrimitives.resolve_destination``), which are all computed from this one
     value and so were all poisoned by the same staleness.
 
     THE FIELD WAS CALLED ``original_path`` UNTIL phaze-xzjrr, and the rename is a

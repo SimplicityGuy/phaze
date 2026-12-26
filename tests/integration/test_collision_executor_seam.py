@@ -4,7 +4,7 @@
 comparison over ``(agent_id, owning_root, proposed_path || '/' || proposed_filename)`` -- no
 ``lower()``, ``casefold()`` or Unicode normalization anywhere in the module (see its
 ``_dest_key_columns``). The real consumer of its "no collision" verdict is
-``tasks/execution.py::_resolve_destination`` -> ``execution_filesystem.LocalFilesystemPrimitives
+``tasks/execution_filesystem.py::LocalFilesystemPrimitives
 .resolve_destination`` -> ``Path.resolve()``, and ultimately the filesystem itself. ``Path.resolve()``
 and the OS both collapse symlinks, and on a case-insensitive and/or normalization-insensitive volume
 also collapse case and NFC/NFD form -- identities the SQL byte comparison treats as distinct. Pre-fix

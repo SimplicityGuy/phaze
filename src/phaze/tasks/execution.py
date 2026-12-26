@@ -1,9 +1,12 @@
-"""SAQ orchestration and compatibility facade for approved file execution.
+"""SAQ orchestration for approved file execution.
 
 The local filesystem capability lives in :mod:`phaze.tasks.execution_filesystem`.
-This adapter deliberately retains the established import and patch surface while
-owning SAQ job metadata, API audit/report ordering, per-proposal isolation, and
-the terminal progress token whose loss must make SAQ replay the job.
+This module owns SAQ job metadata, API audit/report ordering, per-proposal
+isolation, and the terminal progress token whose loss must make SAQ replay the
+job. Every filesystem operation goes through one ``FilesystemPrimitives`` object:
+a plain ``LocalFilesystemPrimitives``, unless a test hands in its own as
+``ctx["filesystem_primitives"]``. Nothing in production sets that key. The private
+wrappers that used to be this module's supported patch points are gone (phaze-fobb2).
 
 The task reads paths from its payload and never imports application ORM models,
 the database layer, or SQLAlchemy (D-23 and the agent import-boundary guard).
@@ -35,7 +38,6 @@ from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
 from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.services.agent_client import AgentApiClientError
-from phaze.services.containment import resolve_contained_twin as _resolve_and_check_containment
 from phaze.tasks import execution_filesystem as _filesystem
 
 
@@ -48,16 +50,8 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger(__name__)
 
-# Historical tests patch these module objects directly.  Both aliases reference
-# the same stdlib module singletons used by the concrete filesystem adapter.
-asyncio = _filesystem.asyncio
-os = _filesystem.os
-
 FailedAtStep = _filesystem.FailedAtStep
 _MoveStep = _filesystem.MoveStep
-_COPY_CHUNK_BYTES = _filesystem.COPY_CHUNK_BYTES
-_COPY_TMP_SUFFIX = _filesystem.COPY_TMP_SUFFIX
-_COMMIT_MARKER_SUFFIX = _filesystem.COMMIT_MARKER_SUFFIX
 
 _MOVED_FLAG_PREFIX = "moved:"
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
@@ -95,170 +89,13 @@ class ExecClaimUnavailableError(RuntimeError):
     """
 
 
-class _FacadeFilesystemPrimitives(_filesystem.LocalFilesystemPrimitives):
-    """Resolve historical facade patch points at call time.
-
-    Tests and downstream diagnostics have long patched private names on
-    ``phaze.tasks.execution``.  The engine receives this adapter instead of
-    capturing implementation functions at import time, so those supported patch
-    points continue to intercept the exact operation they intercepted before the
-    extraction.
-    """
-
-    def resolve_containment(self, candidate: str, roots: list[str]) -> tuple[Path, Path]:
-        return _resolve_and_check_containment(candidate, roots)
-
-    def resolve_destination(
-        self,
-        item: ExecuteBatchProposalItem,
-        original: Path,
-        owning_root: Path,
-        scan_roots: list[str],
-    ) -> Path:
-        return _resolve_destination(item, original, owning_root, scan_roots)
-
-    def sha256_of_file(self, path: Path) -> str:
-        return _sha256_of_file(path)
-
-    def committed_copy_marker_path(self, proposed: Path, proposal_id: uuid.UUID) -> Path:
-        return _committed_copy_marker_path(proposed, proposal_id)
-
-    def unique_tmp_path(self, dst: Path) -> Path:
-        return _unique_tmp_path(dst)
-
-    def check_destination_name_fits(self, proposed: Path) -> None:
-        _check_destination_name_fits(proposed)
-
-    def same_filesystem(self, src: Path, dst_dir: Path) -> bool:
-        return _same_filesystem(src, dst_dir)
-
-    def is_same_file(self, a: Path, b: Path) -> bool:
-        return _is_same_file(a, b)
-
-    def is_case_only_same_entry(self, original: Path, proposed: Path) -> bool:
-        return _is_case_only_same_entry(original, proposed)
-
-    def destination_is_committed_copy(self, original: Path, proposed: Path, expected_hash: str | None) -> bool:
-        return _destination_is_committed_copy(original, proposed, expected_hash)
-
-    def streamed_copy(self, src: Path, dst: Path) -> None:
-        _streamed_copy(src, dst)
-
-    def claim_destination_by_link(self, src: Path, dst: Path) -> bool:
-        return _claim_destination_by_link(src, dst)
-
-    def atomic_cross_fs_copy(self, src: Path, dst: Path) -> None:
-        _atomic_cross_fs_copy(src, dst)
-
-    def atomic_same_fs_move(self, src: Path, dst: Path) -> None:
-        _atomic_same_fs_move(src, dst)
-
-    async def verify_hash_or_raise(self, path: Path, expected_hash: str, *, label: str, suffix: str = "") -> None:
-        await _verify_hash_or_raise(path, expected_hash, label=label, suffix=suffix)
-
-    @property
-    def hash_file_for_offload(self) -> Callable[[Path], str]:
-        return _sha256_of_file
-
-    @property
-    def cross_fs_copy_for_offload(self) -> Callable[[Path, Path], None]:
-        return _atomic_cross_fs_copy
-
-
-_FACADE_FILESYSTEM_PRIMITIVES = _FacadeFilesystemPrimitives()
-_DEFAULT_FILESYSTEM_PRIMITIVES: _filesystem.FilesystemPrimitives = _FACADE_FILESYSTEM_PRIMITIVES
-
-
-def _filesystem_engine() -> _filesystem.ExecutionFilesystemEngine:
-    return _filesystem.LocalExecutionFilesystemEngine(_FACADE_FILESYSTEM_PRIMITIVES)
-
-
-# Compatibility facade.  Each wrapper delegates to the concrete engine adapter;
-# the unbound calls deliberately preserve late-bound sibling patch points.
-def _resolve_destination(
-    item: ExecuteBatchProposalItem,
-    original: Path,
-    owning_root: Path,
-    scan_roots: list[str],
-) -> Path:
-    return _filesystem.LocalFilesystemPrimitives.resolve_destination(
-        _FACADE_FILESYSTEM_PRIMITIVES,
-        item,
-        original,
-        owning_root,
-        scan_roots,
-    )
-
-
-def _sha256_of_file(path: Path) -> str:
-    return _filesystem.LocalFilesystemPrimitives.sha256_of_file(_FACADE_FILESYSTEM_PRIMITIVES, path)
-
-
-def _committed_copy_marker_path(proposed: Path, proposal_id: uuid.UUID) -> Path:
-    return _filesystem.LocalFilesystemPrimitives.committed_copy_marker_path(_FACADE_FILESYSTEM_PRIMITIVES, proposed, proposal_id)
-
-
-def _unique_tmp_path(dst: Path) -> Path:
-    return _filesystem.LocalFilesystemPrimitives.unique_tmp_path(_FACADE_FILESYSTEM_PRIMITIVES, dst)
-
-
-def _commit_marker_present(proposed: Path, proposal_id: uuid.UUID) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.commit_marker_present(_FACADE_FILESYSTEM_PRIMITIVES, proposed, proposal_id)
-
-
-def _check_destination_name_fits(proposed: Path) -> None:
-    _filesystem.LocalFilesystemPrimitives.check_destination_name_fits(_FACADE_FILESYSTEM_PRIMITIVES, proposed)
+# One process-wide instance, as the engine has always had: ``fsync_directory`` warns once per
+# directory for the life of the process. A test hands in its own as ``ctx["filesystem_primitives"]``.
+_DEFAULT_FILESYSTEM_PRIMITIVES: _filesystem.FilesystemPrimitives = _filesystem.LocalFilesystemPrimitives()
 
 
 def _moved_flag_key(proposal_id: uuid.UUID) -> str:
     return f"{_MOVED_FLAG_PREFIX}{proposal_id}"
-
-
-def _same_filesystem(src: Path, dst_dir: Path) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.same_filesystem(_FACADE_FILESYSTEM_PRIMITIVES, src, dst_dir)
-
-
-def _is_same_file(a: Path, b: Path) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.is_same_file(_FACADE_FILESYSTEM_PRIMITIVES, a, b)
-
-
-def _is_case_only_same_entry(original: Path, proposed: Path) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.is_case_only_same_entry(_FACADE_FILESYSTEM_PRIMITIVES, original, proposed)
-
-
-def _destination_is_committed_copy(original: Path, proposed: Path, expected_hash: str | None) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.destination_is_committed_copy(
-        _FACADE_FILESYSTEM_PRIMITIVES,
-        original,
-        proposed,
-        expected_hash,
-    )
-
-
-def _streamed_copy(src: Path, dst: Path) -> None:
-    _filesystem.LocalFilesystemPrimitives.streamed_copy(_FACADE_FILESYSTEM_PRIMITIVES, src, dst)
-
-
-def _claim_destination_by_link(src: Path, dst: Path) -> bool:
-    return _filesystem.LocalFilesystemPrimitives.claim_destination_by_link(_FACADE_FILESYSTEM_PRIMITIVES, src, dst)
-
-
-def _atomic_cross_fs_copy(src: Path, dst: Path) -> None:
-    _filesystem.LocalFilesystemPrimitives.atomic_cross_fs_copy(_FACADE_FILESYSTEM_PRIMITIVES, src, dst)
-
-
-def _atomic_same_fs_move(src: Path, dst: Path) -> None:
-    _filesystem.LocalFilesystemPrimitives.atomic_same_fs_move(_FACADE_FILESYSTEM_PRIMITIVES, src, dst)
-
-
-async def _verify_hash_or_raise(path: Path, expected_hash: str, *, label: str, suffix: str = "") -> None:
-    await _filesystem.LocalFilesystemPrimitives.verify_hash_or_raise(
-        _FACADE_FILESYSTEM_PRIMITIVES,
-        path,
-        expected_hash,
-        label=label,
-        suffix=suffix,
-    )
 
 
 def _classify_failure_step(current_step: FailedAtStep, exc: BaseException) -> FailedAtStep:

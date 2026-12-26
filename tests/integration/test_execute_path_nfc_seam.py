@@ -165,7 +165,7 @@ async def _run_execute_path_report(
     """Drive ``tasks.execution._report_success`` -- the execute path's own writer -- unmodified.
 
     Returns the destination ``Path`` the executor would have moved to, built by the same
-    ``owning_root / proposed_path / proposed_filename`` join ``_resolve_destination`` performs.
+    ``owning_root / proposed_path / proposed_filename`` join ``resolve_destination`` performs.
 
     ``is_last=False`` keeps the sub-batch completion token out of play (phaze-j7u8 re-raises that
     one deliberately), and ``start_logged=True`` skips the write-ahead audit POST. The

@@ -27,7 +27,7 @@ _REVIEW_RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.PENDING.value, *_R
 def _owning_root_expr() -> ScalarSelect[str]:
     """Scalar subquery: the owning scan_root of a file's ``original_path``.
 
-    Mirrors the executor's ``_resolve_and_check_containment`` (tasks/execution.py):
+    Mirrors the executor's ``resolve_containment`` (tasks/execution_filesystem.py):
     a file's destination is resolved under whichever of its agent's ``scan_roots``
     contains its ``original_path``. ``Agent.scan_roots`` is a JSONB array, so we
     unnest it and pick the entry that is a prefix of ``original_path``. When

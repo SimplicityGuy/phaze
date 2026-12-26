@@ -677,7 +677,7 @@ restored = await undo_resolve(session, parsed_states)                       # dr
 | `extract_file_metadata` | `metadata_extraction.py` | mutagen tag extraction → PUT via HTTP (operator-triggered) |
 | `recover_orphaned_work` | `reenqueue.py`, `recovery_policy.py`, `recovery_queries.py`, `recovery_replay.py`, `recovery_backfill.py` | Stable task facade over pure orphan/replay planning, database inputs, queue/regeneration effects, and startup ledger backfill. `process_file` is always re-normalized to `timeout=0`, `retries<=2`, and the current derived heartbeat |
 | `reconcile_cloud_jobs` | `reconcile_cloud_jobs.py`, `cloud_reconcile_observation.py` | Controller cron facade: observation/classification is read-only; the facade retains advisory-lock, commit, cleanup, redrive, and Kueue `_reconcile_one` ownership |
-| `execute_approved_batch` | `execution.py`, `execution_filesystem.py` | Per-chunk agent orchestration over the guarded destructive filesystem engine (`_resolve_and_check_containment` remains a compatibility patch point) |
+| `execute_approved_batch` | `execution.py`, `execution_filesystem.py` | Per-chunk agent orchestration over the guarded destructive filesystem engine (one injected `FilesystemPrimitives` object does every filesystem operation) |
 | `_heartbeat_loop` / `send_heartbeat` | `heartbeat.py` | 30s heartbeat POST run as a startup asyncio background task, not a SAQ cron; `heartbeat_tick` retained as a thin back-compat shim |
 
 ## 🖥️ User Interface / Information Architecture (v7.0)

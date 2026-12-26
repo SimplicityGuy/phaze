@@ -21,7 +21,7 @@ mutagen -- the producer's own tooling -- which round-trips perfectly and therefo
 this defect at any fidelity. So nothing below re-reads tags. Each test hands the written file, plus
 the digest the database is holding, to the consumer's OWN function:
 
-  * ``tasks.execution._verify_hash_or_raise``  -- the pre-copy verify, ``execution.py``'s
+  * ``LocalFilesystemPrimitives.verify_hash_or_raise`` -- the pre-copy verify, ``execution.py``'s
     ``if not already_moved:`` branch. Not a replay-only path: it is what a FRESH execution runs
     before it moves the file.
   * ``job_runner._verify_integrity_step``      -- the cloud lane's integrity gate, which
@@ -255,7 +255,7 @@ class TestConsumerOneOrdinaryExecution:
         seed_test_agent: tuple[Any, str],
         tmp_path: Path,
     ) -> None:
-        """INGEST -> TAG-WRITE -> FIRST EXECUTION, through ``_verify_hash_or_raise`` itself.
+        """INGEST -> TAG-WRITE -> FIRST EXECUTION, through ``verify_hash_or_raise`` itself.
 
         THIS IS THE TEST THAT MUST FAIL AGAINST THE PRE-FIX CODE, and against it it raised
         ``ValueError: sha256 mismatch for <path>: expected <ingest>, got <post-write>`` -- the exact

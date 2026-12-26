@@ -81,7 +81,7 @@ runtime configuration, and maintained documentation, so it removed none.
 | `phaze.config` | `config_base.py`, `config_control.py`, `config_agent.py`; existing `config_backends.py`, `config_registry_policies.py`, `config_secrets.py`, and `config_redis.py` collaborators | Role dispatch, cached construction, LLM-key export, `Settings` alias, and the import-time control singleton |
 | `phaze.services.review` | `review_changes.py`, `review_tagwrite.py`, `review_dedupe.py`, `review_cue.py` | Router entry points, collaborator injection, bounded-scan patch points, and degrade-safe reader composition |
 | `phaze.services.proposal` | `proposal_context.py`, `proposal_parsing.py`, `proposal_persistence.py`, `proposal_provider.py` | `ProposalService`, provider/persistence injection, supported response models, and literal patch points |
-| `phaze.tasks.execution` | `execution_filesystem.py` | SAQ task identity, API reporting/progress/terminal ordering, and historical filesystem patch points |
+| `phaze.tasks.execution` | `execution_filesystem.py` | SAQ task identity, API reporting/progress/terminal ordering, and the one filesystem-primitives object it hands the engine |
 | `phaze.tasks.reenqueue` | `recovery_backfill.py`, `recovery_policy.py`, `recovery_queries.py`, `recovery_replay.py` | Recovery task identity, transaction sequencing, queue ownership, and service-private query/classification imports |
 | `phaze.tasks.reconcile_cloud_jobs` | `cloud_reconcile_observation.py` | Reconciliation effects, commit/cleanup/redrive ordering, Kueue's `_reconcile_one` import, and the deferred backend cycle break |
 

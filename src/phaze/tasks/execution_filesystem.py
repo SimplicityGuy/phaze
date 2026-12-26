@@ -4,8 +4,8 @@ This module owns the destructive half of execution: containment-safe destination
 resolution, no-clobber claims, same- and cross-filesystem movement, bounded
 streaming copies, hashes, commit markers, and crash/replay recovery.  It has no
 SAQ, HTTP-client, reporting, or application-persistence dependency.  The
-``phaze.tasks.execution`` adapter owns those concerns and injects its compatibility
-facade as ``FilesystemPrimitives`` so historical patch points continue to resolve.
+``phaze.tasks.execution`` task owns those concerns and hands the engine one
+``FilesystemPrimitives`` object; a test overrides a primitive on that object.
 
 The crash model is intentionally asymmetric.  A same-filesystem move is claimed
 with a hard link before the source is removed.  A cross-filesystem move is copied
