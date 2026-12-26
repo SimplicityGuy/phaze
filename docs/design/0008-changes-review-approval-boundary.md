@@ -23,11 +23,12 @@ The canonical operator vocabulary is:
 | UI state | Persisted proposal state | Tag-write meaning |
 | --- | --- | --- |
 | Needs Review | `pending` | computed change has not been dispatched |
-| Approved | `approved` or `executed` | completed writes are retained in the audit log |
+| Approved | `approved` | files waiting to be moved; the count the Execute page shows (amended, phaze-mt925) |
+| Moving or moved | `executing` or `executed` | files a running batch has claimed, or already moved; completed writes are retained in the audit log (phaze-mt925) |
 | Blocked | `failed` | failed, verification-failed, or discrepant write |
 | Rejected | `rejected` | not applicable; tags have no persisted rejection state |
 
-`All` is the union of those states. The UI mapping does not migrate or collapse persisted statuses;
+`All` is the union of those states. Every persisted status sits under exactly one non-All tab. The UI mapping does not migrate or collapse persisted statuses;
 `approved` and `executed` must remain distinct for dispatch and audit.
 
 ### Amendment (phaze-te2g3): presentation may carry `executed` as its own count
@@ -41,7 +42,7 @@ So a count set built from proposal statuses may present `executed` as its OWN nu
 `approved`, rather than summing the two into Approved. `ProposalStats`
 (`services/proposal_queries.py`) does this: `approved` counts persisted `approved` only, and
 `executed` is a separate term in the same aggregate. `ChangesReviewStats`
-(`services/review.py`) keeps the union, because it renders the vocabulary table directly.
+(`services/review.py`) kept the union when this was written; the phaze-mt925 amendment below superseded that.
 
 This is not a divergence from the decision, it is the reason the decision insists the two statuses
 stay distinct. The defect that prompted the amendment was the opposite of a collapse: `executed`
@@ -52,6 +53,22 @@ set must show every term of it.
 
 Presentation only. No status is migrated, collapsed, or rewritten; `approved` and `executed` remain
 distinct in the persisted data for dispatch and audit exactly as stated above.
+
+### Amendment (phaze-mt925, 2026-12-26): Approved holds only approved; Moving or moved is its own tab
+
+The 2026-12-14 judge review found Changes Review's Approved tab reading 65 while the Execute page read 58,
+because the union above counted `executing` and `executed` rows into Approved. Operator decision, asked in
+the dispatch session on 2026-12-25 (epic phaze-id72r), question as put: "On Changes Review, the 'Approved'
+tab also counts files being moved and files already moved, so it disagrees with the Execute page (65 against
+58 in the review). A design decision (ADR 0008 [docs/design/0008-changes-review-approval-boundary.md]) defines it that way on purpose. Change it?" Answer as
+given (selected option label): "Split into two tabs (Recommended)". Durable record: the epic phaze-id72r
+description.
+
+So Approved now counts persisted `approved` only, equal to Execute's approved count, and a second tab,
+"Moving or moved" (`status=executed` in the address), holds `executing` and `executed` rows, which gives a
+running batch's rows a visible home. The phaze-te2g3 amendment above still stands: `ChangesReviewStats`
+now carries `executed` as its own term, so the tab counts sum to All. A link with `status=approved` still
+works; it now shows only the files waiting to be moved. No status is migrated or rewritten.
 
 ## Consequences
 

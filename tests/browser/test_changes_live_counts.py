@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from tests.browser.seed import Seeder
 
 
-_STATUSES = ("all", "needs_review", "approved", "blocked", "rejected")
+_STATUSES = ("all", "needs_review", "approved", "executed", "blocked", "rejected")
 
 _READ = """() => {
     const text = (el) => el ? el.textContent.replace(/\\s+/g, ' ').trim() : null;

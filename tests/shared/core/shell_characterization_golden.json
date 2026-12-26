@@ -1992,6 +1992,11 @@
       [
         "a",
         "",
+        "{\"hx-get\": \"/s/rename?status=executed&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "a",
+        "",
         "{\"hx-get\": \"/s/rename?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
       ],
       [
@@ -2282,6 +2287,11 @@
         "a",
         "",
         "{\"hx-get\": \"/s/rename?status=blocked&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "a",
+        "",
+        "{\"hx-get\": \"/s/rename?status=executed&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
       ],
       [
         "a",
@@ -2878,6 +2888,11 @@
         "a",
         "",
         "{\"hx-get\": \"/s/rename?status=blocked&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
+      ],
+      [
+        "a",
+        "",
+        "{\"hx-get\": \"/s/rename?status=executed&q=&page=1&page_size=25&sort=confidence&order=asc&selected=\", \"hx-push-url\": \"true\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"#changes-workspace-list\"}"
       ],
       [
         "a",

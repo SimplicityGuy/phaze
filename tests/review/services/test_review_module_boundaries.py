@@ -61,7 +61,7 @@ async def test_facade_can_substitute_changes_review_port(monkeypatch: pytest.Mon
     result = review.ChangesReviewPage(
         rows=[],
         pagination=Pagination(page=1, page_size=25, total=0),
-        stats=review.ChangesReviewStats(all=0, needs_review=0, approved=0, blocked=0, rejected=0),
+        stats=review.ChangesReviewStats(all=0, needs_review=0, approved=0, executed=0, blocked=0, rejected=0),
     )
     fake = _FakeChangesReader(result)
     session = object()

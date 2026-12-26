@@ -39,6 +39,7 @@ class ChangesReviewStats(NamedTuple):
     all: int
     needs_review: int
     approved: int
+    executed: int
     blocked: int
     rejected: int
 
@@ -91,13 +92,15 @@ class ChangesReviewReader(Protocol):
     ) -> ProposalWorkspacePage: ...
 
 
-# ADR-0008 (changes review approval boundary): the operator's *Approved* covers every row whose move
-# was authorized -- still to dispatch, claimed by a running batch (EXECUTING, phaze-jm3z5), or done.
+# ADR-0008 (changes review approval boundary), as amended by phaze-mt925: *Approved* is only the rows still
+# waiting to be moved, the count the Execute page shows. A row a running batch has claimed (EXECUTING,
+# phaze-jm3z5) or that is done (EXECUTED) sits under its own tab, "executed", labelled "Moving or moved".
 # Every ProposalStatus member is mapped here; _REVIEW_STATUS_FOR is total over the enum, so a status
 # added later fails loudly at import rather than falling through to a default bucket.
 _CHANGES_STATUS_MAP: dict[str, tuple[ProposalStatus, ...]] = {
     "needs_review": (ProposalStatus.PENDING,),
-    "approved": (ProposalStatus.APPROVED, ProposalStatus.EXECUTING, ProposalStatus.EXECUTED),
+    "approved": (ProposalStatus.APPROVED,),
+    "executed": (ProposalStatus.EXECUTING, ProposalStatus.EXECUTED),
     "blocked": (ProposalStatus.FAILED,),
     "rejected": (ProposalStatus.REJECTED,),
 }
@@ -111,6 +114,7 @@ async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
         func.count().label("all"),
         func.count(case((RenameProposal.status == ProposalStatus.PENDING.value, 1))).label("needs_review"),
         func.count(case((RenameProposal.status.in_([status.value for status in _CHANGES_STATUS_MAP["approved"]]), 1))).label("approved"),
+        func.count(case((RenameProposal.status.in_([status.value for status in _CHANGES_STATUS_MAP["executed"]]), 1))).label("executed"),
         func.count(case((RenameProposal.status == ProposalStatus.FAILED.value, 1))).label("blocked"),
         func.count(case((RenameProposal.status == ProposalStatus.REJECTED.value, 1))).label("rejected"),
     ).select_from(RenameProposal)
@@ -119,6 +123,7 @@ async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
         all=aggregate.all,
         needs_review=aggregate.needs_review,
         approved=aggregate.approved,
+        executed=aggregate.executed,
         blocked=aggregate.blocked,
         rejected=aggregate.rejected,
     )

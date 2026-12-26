@@ -393,8 +393,9 @@ async def test_proposal_stats_sum_to_total_and_the_execute_total_counts_executin
     assert stats.pending + stats.approved + stats.executing + stats.executed + stats.rejected + stats.failed == stats.total == 7
     assert stats.approved == 1, "approved stays 'still to dispatch': a claimed row has left it"
     assert progress["execute"]["total"] == 3, "one approved file + two executing files"
-    assert review.needs_review + review.approved + review.blocked + review.rejected == review.all == 7
-    assert review.approved == 4, "Changes Review's Approved covers approved, executing and executed"
+    assert review.needs_review + review.approved + review.executed + review.blocked + review.rejected == review.all == 7
+    assert review.approved == stats.approved == 1, "Changes Review's Approved is the Execute page's approved count (phaze-mt925)"
+    assert review.executed == stats.executing + stats.executed == 3, "executing and executed rows have their own tab"
 
 
 # Acceptance: no status falls through to a default mapping
@@ -407,8 +408,8 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
     expected_bucket = {
         ProposalStatus.PENDING: "needs_review",
         ProposalStatus.APPROVED: "approved",
-        ProposalStatus.EXECUTING: "approved",
-        ProposalStatus.EXECUTED: "approved",
+        ProposalStatus.EXECUTING: "executed",
+        ProposalStatus.EXECUTED: "executed",
         ProposalStatus.FAILED: "blocked",
         ProposalStatus.REJECTED: "rejected",
     }[status]
@@ -436,7 +437,7 @@ async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review
     proposal = await _proposal(session)
     await _dispatch(client)
 
-    response = await client.get("/s/rename?status=approved", headers={"HX-Request": "true"})
+    response = await client.get("/s/rename?status=executed", headers={"HX-Request": "true"})
 
     assert response.status_code == 200, response.text
     start = response.text.index(f'id="rename-row-{proposal.id}"')

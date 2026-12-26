@@ -232,7 +232,15 @@ async def test_changes_review_page_parity(
     old_page = await old_review.get_changes_review_page(session, status="all", page=1, page_size=25)
     new_page = await new_review.get_changes_review_page(session, status="all", page=1, page_size=25)
 
-    assert old_page.stats == new_page.stats
+    # phaze-mt925: the pre-refactor Approved was approved + executing + executed; those are now two terms.
+    assert new_page.stats is not None
+    assert tuple(old_page.stats) == (
+        new_page.stats.all,
+        new_page.stats.needs_review,
+        new_page.stats.approved + new_page.stats.executed,
+        new_page.stats.blocked,
+        new_page.stats.rejected,
+    )
     assert old_page.pagination == new_page.pagination
     # phaze-x1qr3.9: the new side carries `set_profile` -- none of these seeded proposals' files
     # have one, so it must be None on every row, never silently dropped.
@@ -240,7 +248,9 @@ async def test_changes_review_page_parity(
     assert all(row["other_warnings"] == ["No destination change; the file will be renamed in its current directory."] for row in new_page.rows)
     # phaze-vecbf: every seeded destination is valid, so no row carries a violation.
     assert all(row["violations"] == [] for row in new_page.rows)
-    assert _rekey(old_page.rows) == _strip_added(new_page.rows)
+    # phaze-mt925: an executed row's bucket is now "executed", where the pre-refactor module filed it under "approved".
+    new_rows = [{**row, "status": "approved" if row["status"] == "executed" else row["status"]} for row in _strip_added(new_page.rows)]
+    assert _rekey(old_page.rows) == new_rows
 
 
 @pytest.mark.asyncio
