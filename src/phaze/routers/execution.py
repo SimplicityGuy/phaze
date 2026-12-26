@@ -33,10 +33,10 @@ import asyncio
 import json
 from operator import itemgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 import uuid  # used at runtime: uuid.uuid4() mints the batch id, and FastAPI resolves ``batch_id: uuid.UUID`` path params
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from redis.exceptions import RedisError, ResponseError
@@ -60,8 +60,9 @@ from phaze.services.collision import detect_collisions
 from phaze.services.cue_writer import get_recent_cue_writes
 from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, cancel_batch
 from phaze.services.execution_dispatch import (
-    claim_approved_proposals,
+    claim_listed_selection,
     count_revoked_skipped_proposals,
+    has_just_claimed_proposals,
     list_batch_proposals,
     release_unsent_proposals,
 )
@@ -297,8 +298,53 @@ def _render_dispatch_progress(
     )
 
 
+# phaze-np6nr: where a refused Execute lands the operator -- the Apply workspace, re-rendered from a fresh preflight, with the reason.
+# ``push`` is off so a reload of the page does not show the notice again.
+_REFUSED_LOCATION = {"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML", "push": "false"}
+_REFUSED_TEXT = {
+    "changed": "The approved moves changed after this list was shown. Nothing was moved. Open Execute, check the list and press Execute again.",
+    "started": "These moves have already been started by another Execute. This request started nothing new.",
+}
+_LISTED_TOTAL_DIGITS = 9
+
+
+def _listed_total(raw: str | None) -> int | None:
+    """The count the confirm button showed, for display only. Anything but a plain number of at most nine digits is dropped."""
+    if raw is None or not raw.isascii() or not raw.isdigit() or len(raw) > _LISTED_TOTAL_DIGITS:
+        return None
+    return int(raw)
+
+
+async def _refuse_unlisted_claim(request: Request, session: AsyncSession, listed_total: str | None) -> HTMLResponse:
+    """Answer an Execute whose selection is no longer the listed one (phaze-np6nr). The claim is already rolled back.
+
+    A batch already running comes first: a repeat click, or a second tab, puts the operator back on its
+    card (phaze-2tsw9), never on a "nothing was moved" message over moves that are under way. With no
+    batch in Redis but a claim made just now (``has_just_claimed_proposals``), another click has claimed
+    the rows and not seeded its batch yet, so the answer says they have started. Otherwise the list
+    changed: the Apply workspace is re-rendered from a fresh preflight with the old and new counts, and
+    the operator confirms again. A caller that is not htmx gets 409 and the same sentence for its kind.
+    """
+    reattached = await _reattach_active_progress(request, request.app.state.redis, session=session, refused=True)
+    if reattached is not None:
+        return reattached
+    kind = "started" if await has_just_claimed_proposals(session) else "changed"
+    if not wants_fragment(request):
+        return HTMLResponse(_REFUSED_TEXT[kind], status_code=409)
+    values = {"execute_refused": kind}
+    was = _listed_total(listed_total)
+    if was is not None:
+        values["was"] = str(was)
+    return HTMLResponse("", headers={"HX-Location": json.dumps({**_REFUSED_LOCATION, "values": values})})
+
+
 @router.post("/execution/start", response_class=HTMLResponse, description="Dispatch approved proposals as per-agent SAQ sub-jobs.")
-async def start_execution(request: Request, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+async def start_execution(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    selection_version: Annotated[str | None, Form()] = None,
+    listed_total: Annotated[str | None, Form()] = None,
+) -> HTMLResponse:
     """Dispatch approved proposals as per-agent SAQ sub-jobs (Phase 28 D-09).
 
     This handler owns the DATABASE and TRANSPORT halves only: the collision pre-check, the
@@ -317,6 +363,10 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
          returning the claimed rows grouped by ``FileRecord.agent_id``
          (services/execution_dispatch.py). Undo, edit and reject refuse an EXECUTING row, so the
          payload frozen into the queued job can no longer diverge from the row (review R1 F1).
+         phaze-np6nr: only while the selection still has the ``selection_version`` the confirm
+         dialog posted (``claim_listed_selection``), checked and claimed in one transaction. Any
+         other version, or none, rolls back with nothing claimed and before any Redis I/O, and
+         the operator is shown the current list (``_refuse_unlisted_claim``).
       3. Resolve per-agent display names (so the table + dispatch_summary render the
          human-readable name, not just the slug). We re-query Agent rows because the
          grouping service returns wire-format items only.
@@ -340,7 +390,10 @@ async def start_execution(request: Request, session: AsyncSession = Depends(get_
 
     # 2. Claim + group (revoked agents are not claimed), and count what the revoked filter left behind.
     batch_id = uuid.uuid4()
-    groups = await claim_approved_proposals(session, batch_id)
+    groups = await claim_listed_selection(session, batch_id, selection_version)
+    if groups is None:
+        await session.rollback()
+        return await _refuse_unlisted_claim(request, session, listed_total)
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     # 3. Per-agent display names.

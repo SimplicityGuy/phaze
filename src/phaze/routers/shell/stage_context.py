@@ -612,7 +612,26 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
     # Its claimed rows are EXECUTING, so the preflight above reads "nothing approved" while it runs.
     redis_client = getattr(request.app.state, "redis", None)
     active_batch = await load_active_batch_context(redis_client, session) if redis_client is not None else None
-    return {"stats": stats, "preflight": preflight, "active_batch": active_batch}
+    return {"stats": stats, "preflight": preflight, "active_batch": active_batch, "execute_refused": _execute_refused_notice(request)}
+
+
+_EXECUTE_REFUSED_KINDS = frozenset({"changed", "started"})
+_WAS_DIGITS = 9
+
+
+def _execute_refused_notice(request: Request) -> dict[str, Any] | None:
+    """Why the last Execute claimed nothing, from the one-shot values a refused POST /execution/start sends here (phaze-np6nr).
+
+    ``execute_refused`` is ``changed`` (the approved list is no longer the one the dialog showed) or
+    ``started`` (another Execute claimed these rows first). ``was`` is the count the confirm button
+    showed, for display only: anything but a plain number of at most nine digits is dropped.
+    """
+    kind = request.query_params.get("execute_refused")
+    if kind not in _EXECUTE_REFUSED_KINDS:
+        return None
+    raw_was = request.query_params.get("was", "")
+    was = int(raw_was) if raw_was.isascii() and raw_was.isdigit() and len(raw_was) <= _WAS_DIGITS else None
+    return {"kind": kind, "was": was}
 
 
 async def _audit_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
