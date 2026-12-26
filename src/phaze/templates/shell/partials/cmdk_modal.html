@@ -41,8 +41,7 @@
      @htmx:before-swap="guardStale($event)"
      @htmx:after-swap="swapped($event)"
      @htmx:response-error="failed()"
-     @htmx:send-error="failed()"
-     @htmx:send-abort="inflight = false">
+     @htmx:send-error="failed()">
 
     <div x-show="open"
          style="display:none"
@@ -82,9 +81,7 @@
                        {# phaze-ga13v: a newer keystroke aborts the older in-flight search (hx-sync replace), and
                           guardStale() drops any answer that is not for the text now in the box. #}
                        hx-sync="this:replace"
-                       @input="dirty = true; cancelEnter()"
-                       @htmx:before-request="inflight = true"
-                       @htmx:after-request="inflight = false"
+                       @input="textChanged()"
                        @keydown.down.prevent="move(1)"
                        @keydown.up.prevent="move(-1)"
                        @keydown.enter.prevent="activate()"
@@ -152,7 +149,10 @@
             // enterQueued: Enter was pressed while dirty; it fires ONCE on the settled result, and is
             // dropped when the text changes, the palette closes or the request fails.
             dirty: false,
-            inflight: false,
+            // answered: the text the listed rows were searched for. htmx's `input changed` sends nothing when
+            // the text equals the last request's, so "pending" must mean "differs from answered", not "an input
+            // event happened" -- otherwise Enter after pasting identical text would wait for an answer never sent.
+            answered: '',
             enterQueued: false,
             show() {
                 this.open = true;
@@ -165,7 +165,7 @@
                         if (q !== null && !this.seeded) {
                             this.seeded = true;
                             input.value = q;
-                            this.dirty = true;
+                            this.dirty = input.value !== this.answered;
                             window.htmx.trigger(input, 'input');
                         }
                         input.focus();
@@ -190,6 +190,10 @@
                     if (trigger) window.setTimeout(() => trigger.focus(), 0);
                 });
             },
+            textChanged() {
+                this.dirty = this.$refs.input.value !== this.answered;
+                this.cancelEnter();
+            },
             cancelEnter() {
                 this.enterQueued = false;
             },
@@ -204,7 +208,10 @@
             },
             swapped(e) {
                 const cfg = e.detail && e.detail.requestConfig;
-                if (cfg && cfg.elt === this.$refs.input) this.dirty = false;
+                if (cfg && cfg.elt === this.$refs.input) {
+                    this.answered = (cfg.parameters && cfg.parameters.q) || '';
+                    this.dirty = this.$refs.input.value !== this.answered;
+                }
                 this.onResults();
                 if (this.enterQueued && !this.dirty) {
                     this.enterQueued = false;
@@ -214,7 +221,6 @@
             failed() {
                 this.cancelEnter();
                 this.dirty = false;
-                this.inflight = false;
                 this.items = [];
                 this.activeIndex = -1;
                 this.syncActive();

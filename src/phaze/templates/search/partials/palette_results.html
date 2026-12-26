@@ -34,12 +34,14 @@
 {% set head_class = "px-3 pt-3 pb-1 font-jura text-[11px] uppercase tracking-wider text-muted " %}
 {% set badge_base = "shrink-0 text-[11px] px-1.5 py-0.5 rounded" %}
 
-{# phaze-yyfax: EVERY navigable page, under the name the rail uses -- generated from the one page-name
-   table (`palette_pages()`, phaze/web/template_globals.py), so the palette can neither omit a page nor spell
-   one differently from the sidebar. Config is in it: it opens from the header gear, not the rail. The
-   rows are STATIC (shown for every query, empty or not -- tests/browser/test_command_palette_search.py
-   pins that) and stay plain GET links, first in the listbox, so the accidental-Enter default is still
-   an idempotent navigation (see the Commands note below). #}
+{# phaze-yyfax / phaze-ga13v: the Navigate rows are generated from the one page-name table (`palette_pages()`,
+   phaze/web/template_globals.py), so the palette can neither omit a page nor spell one differently from
+   the sidebar (Config opens from the header gear, not the rail). The router passes `nav_pages`: with an
+   empty query every page, in table order, so Summary is first; with a query only the pages whose visible
+   name matches it, prefix/word-start before substring (`rank_navigation`, routers/search.py). The rows
+   are plain GET links placed before everything but the matches themselves, so the accidental-Enter
+   default is still an idempotent navigation (see the Commands note below). tests/browser/
+   test_command_palette_search.py pins both the filtered and the empty-query lists. #}
 {% if nav_pages %}<div role="presentation" class="{{ head_class }}">Navigate</div>{% endif %}
 {% for stage, name, href in nav_pages %}
 <a id="cmdk-nav-{{ stage }}" role="option" aria-selected="false" tabindex="-1" href="{{ href }}" class="{{ row_class }}">

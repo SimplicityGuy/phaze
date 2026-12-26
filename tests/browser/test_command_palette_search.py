@@ -428,3 +428,36 @@ async def test_a_command_outcome_is_not_destroyed_by_the_next_keystroke(page: An
     )
     assert after["stamped"], "the ⌘K outcome live region lost its node identity across the swap"
     assert after["text"] == "Queued for analysis.", f"the announced command outcome was wiped by the next keystroke: {after['text']!r}"
+
+
+async def test_retyping_the_same_text_then_enter_acts_once(page: Any, seed: Any) -> None:
+    """phaze-ga13v: pasting the text that is already answered sends no request, so Enter must not wait for one.
+
+    htmx's ``input changed`` trigger sends nothing when the value did not change. If the palette marked itself
+    "waiting" on every input event, Enter after that paste would be queued for ever.
+    """
+    hits: list[str] = []
+    page.on("request", lambda r: hits.append(r.url) if r.url.endswith("/s/apply") else None)
+    await open_shell(page)
+    await _open_palette(page)
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.wait_for_function("() => document.querySelectorAll('#cmdk-results a[id^=cmdk-nav-]').length === 1", timeout=15_000)
+    await page.keyboard.press("Escape")
+    await page.locator("#cmdk-dialog").wait_for(state="hidden")
+    await page.click("#cmdk-trigger")
+    await page.locator("#cmdk-dialog").wait_for(state="visible")
+
+    await page.keyboard.insert_text("exec")  # replaces the selected old text with the identical text
+    assert await page.input_value("#cmdk-dialog input[name='q']") == "exec"
+    await page.keyboard.press("Enter")
+    await page.wait_for_url("**/s/apply", timeout=5_000)
+    assert len(hits) == 1, hits
+
+
+async def test_a_search_link_whose_query_equals_the_box_does_not_wait_for_ever(page: Any, seed: Any) -> None:
+    """phaze-ga13v: the seeded text is marked pending only when it differs from what was last answered."""
+    await open_shell(page, "/?palette=1&q=exec")
+    await page.locator("#cmdk-dialog").wait_for(state="visible", timeout=15_000)
+    await page.wait_for_function("() => document.querySelectorAll('#cmdk-results a[id^=cmdk-nav-]').length === 1", timeout=15_000)
+    await page.keyboard.press("Enter")
+    await page.wait_for_url("**/s/apply", timeout=5_000)
