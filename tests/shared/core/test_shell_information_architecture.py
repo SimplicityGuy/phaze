@@ -7,7 +7,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Tag
 from jinja2 import Environment, FileSystemLoader
 
-from phaze.web.template_globals import register_page_name_globals
+from phaze.web.template_globals import palette_pages, register_page_name_globals
 
 
 _TEMPLATES = Path(__file__).resolve().parents[3] / "src" / "phaze" / "templates"
@@ -100,6 +100,8 @@ def test_palette_has_close_control_platform_shortcuts_and_required_groups() -> N
     results = _render(
         "search/partials/palette_results.html",
         query="",
+        nav_pages=palette_pages(),
+        commands=["analyze", "metadata"],
         file_results=[],
         tracklist_results=[],
         discogs_results=[],

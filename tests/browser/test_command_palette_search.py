@@ -120,30 +120,206 @@ async def test_arrow_keys_move_the_active_row_within_the_typed_results(page: Any
     ), "the newly active row does not announce aria-selected=true"
 
 
-async def test_a_query_that_matches_nothing_still_offers_the_navigation_rows(page: Any, seed: Any) -> None:
-    """An empty result set degrades to the static Navigate group rather than to a dead panel.
+async def test_a_query_that_matches_nothing_says_so_and_enter_does_nothing(page: Any, seed: Any) -> None:
+    """phaze-ga13v (replaces the old "15 Navigate rows stay whatever is typed" pin, which was the defect).
 
-    ``palette_results.html`` renders those three rows unconditionally, above every conditional
-    group. This asserts the operator is never left in a modal with nothing actionable in it -- and
-    it is the case a "hide the group when it is empty" change would break, since the Navigate rows
-    are not a group in that sense even though they look like one.
+    With a query, rows that do not match are hidden. A query matching nothing leaves one plain line, no
+    options and nothing selected, and Enter must not navigate or fire anything.
     """
     await seed.file(filename=NORWOOD)
 
     await open_shell(page)
     await _open_palette(page)
+    url_before = page.url
 
     await page.fill("#cmdk-dialog input[name='q']", "Nonexistent")
-    await page.wait_for_timeout(_DEBOUNCE_MS * 6)
-    await page.wait_for_function(
-        """expected => !document.getElementById('cmdk-results').textContent.includes(expected)""",
-        arg=NORWOOD,
-        timeout=15_000,
-    )
+    await page.wait_for_function("() => document.getElementById('cmdk-results').textContent.includes('No matches for')", timeout=15_000)
 
-    options = page.locator("#cmdk-results [role='option']")
-    assert await options.count() >= 3, "a non-matching query left the palette with no actionable rows at all"
-    assert await page.locator("#cmdk-nav-summary").count() == 1, "the static Navigate rows disappeared on an empty result set"
+    assert await page.locator("#cmdk-results [role='option']").count() == 0, "a query that matches nothing still offers rows"
+    assert not await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant")
+    await page.keyboard.press("Enter")
+    await page.wait_for_timeout(_DEBOUNCE_MS * 2)
+    assert page.url == url_before, "Enter with nothing matching navigated somewhere"
+
+
+async def test_exec_puts_execute_first_selected_and_enter_opens_it(page: Any, seed: Any) -> None:
+    """phaze-ga13v: typing 'exec' leaves Execute as the first, selected row, and Enter opens it."""
+    await open_shell(page)
+    await _open_palette(page)
+
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.wait_for_function("() => document.querySelectorAll('#cmdk-results a[id^=cmdk-nav-]').length === 1", timeout=15_000)
+    first = page.locator("#cmdk-results [role='option']").first
+    assert await first.get_attribute("id") == "cmdk-nav-apply"
+    assert await first.get_attribute("aria-selected") == "true"
+    assert await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant") == "cmdk-nav-apply"
+
+    await page.keyboard.press("Enter")
+    await page.wait_for_url("**/s/apply", timeout=15_000)
+
+
+async def test_an_empty_query_selects_summary_a_safe_get(page: Any, seed: Any) -> None:
+    """phaze-45uu kept: with an empty query every page is listed, and the selected default is the Summary link."""
+    await open_shell(page)
+    await _open_palette(page)
+    assert await page.locator("#cmdk-results a[id^='cmdk-nav-']").count() == 15
+    assert await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant") == "cmdk-nav-summary"
+
+
+async def test_file_matches_are_inside_the_visible_results_box(page: Any, seed: Any) -> None:
+    """phaze-ga13v: a file query puts its match inside the scrollable box, not under 15 static rows."""
+    await seed.file(filename=NORWOOD)
+    await open_shell(page)
+    await _open_palette(page)
+
+    await page.fill("#cmdk-dialog input[name='q']", "Norwood")
+    row = page.locator("#cmdk-results #cmdk-file-1")
+    await row.wait_for(state="visible", timeout=15_000)
+    box = await page.locator("#cmdk-results").bounding_box()
+    rbox = await row.bounding_box()
+    assert box is not None and rbox is not None
+    assert box["y"] <= rbox["y"] and rbox["y"] + rbox["height"] <= box["y"] + box["height"] + 1, "the file match is outside the visible box"
+    assert await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant") == "cmdk-file-1"
+
+
+async def test_a_command_only_match_is_never_selected_automatically(page: Any, seed: Any) -> None:
+    """phaze-ga13v: a command that changes state (Run analysis) is not selected by default, so Enter cannot fire it."""
+    posts: list[str] = []
+    page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+    await open_shell(page)
+    await _open_palette(page)
+
+    await page.fill("#cmdk-dialog input[name='q']", "analysis")
+    await page.wait_for_function("() => document.getElementById('cmdk-cmd-analyze') && !document.getElementById('cmdk-nav-summary')", timeout=15_000)
+    assert not await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant")
+    assert await page.locator("#cmdk-cmd-analyze").get_attribute("aria-selected") == "false"
+    await page.keyboard.press("Enter")
+    await page.wait_for_timeout(_DEBOUNCE_MS * 2)
+    assert not [u for u in posts if "/pipeline/" in u], f"Enter fired a state-changing command: {posts}"
+
+    await page.keyboard.press("ArrowDown")
+    assert await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant") == "cmdk-cmd-analyze"
+
+
+async def test_reopening_keeps_the_old_text_selected(page: Any, seed: Any) -> None:
+    """phaze-ga13v: the old text is still there on reopen, fully selected, so typing replaces it."""
+    await open_shell(page)
+    await _open_palette(page)
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.keyboard.press("Escape")
+    await page.locator("#cmdk-dialog").wait_for(state="hidden")
+    await page.click("#cmdk-trigger")
+    await page.locator("#cmdk-dialog").wait_for(state="visible")
+    sel = await page.evaluate(
+        "() => { const i = document.querySelector('#cmdk-dialog input[name=q]'); return [i.value, i.selectionStart, i.selectionEnd, document.activeElement === i]; }"
+    )
+    assert sel == ["exec", 0, 4, True], sel
+
+
+_HOSTILE_Q = "\"'</script><img src=x onerror=window.__q_xss=1>&amp; {{7*7}}"
+
+
+async def test_a_search_link_opens_the_palette_with_its_query_and_results(page: Any, seed: Any) -> None:
+    """phaze-ga13v: /search/?q=X opens the palette holding X and its results; q is never interpreted."""
+    from urllib.parse import quote
+
+    await seed.file(filename=NORWOOD)
+    await page.goto("/search/?q=Norwood", wait_until="domcontentloaded")
+    await page.locator("#cmdk-dialog").wait_for(state="visible", timeout=15_000)
+    assert await page.input_value("#cmdk-dialog input[name='q']") == "Norwood"
+    await page.wait_for_function("e => document.getElementById('cmdk-results').textContent.includes(e)", arg=NORWOOD, timeout=15_000)
+
+    await page.goto("/search/?q=" + quote(_HOSTILE_Q, safe=""), wait_until="domcontentloaded")
+    await page.locator("#cmdk-dialog").wait_for(state="visible", timeout=15_000)
+    assert await page.input_value("#cmdk-dialog input[name='q']") == _HOSTILE_Q
+    await page.wait_for_function("() => document.getElementById('cmdk-results').textContent.includes('No matches for')", timeout=15_000)
+    assert await page.evaluate("() => window.__q_xss === undefined"), "the query ran as script"
+    assert await page.locator("#cmdk-results img, #cmdk-dialog img").count() == 0, "the query was parsed as markup"
+    assert "{{7*7}}" in await page.locator("#cmdk-results").inner_text(), "the query was rendered through a template"
+
+
+async def _slow_search(page: Any, slow_q: str, release: Any) -> None:
+    """Hold the /search/ answer for ``slow_q`` until ``release`` is set; every other query goes straight through."""
+    from urllib.parse import parse_qs, urlsplit
+
+    async def handler(route: Any) -> None:
+        if parse_qs(urlsplit(route.request.url).query).get("q") == [slow_q]:
+            await release.wait()
+        await route.continue_()
+
+    await page.route("**/search/?q=*", handler)
+
+
+async def test_a_slow_earlier_answer_never_replaces_a_newer_one(page: Any, seed: Any) -> None:
+    """phaze-ga13v: the answer for 'Nor' is held back; 'Halcyon' lands first and must stay, selection included."""
+    import asyncio
+
+    await seed.file(filename=NORWOOD)
+    await seed.file(filename=HALCYON)
+    await open_shell(page)
+    await _open_palette(page)
+
+    release = asyncio.Event()
+    await _slow_search(page, "Norwood", release)
+    await page.fill("#cmdk-dialog input[name='q']", "Norwood")
+    await page.wait_for_timeout(_DEBOUNCE_MS * 2)  # the slow request is now in flight
+    await page.fill("#cmdk-dialog input[name='q']", "Halcyon")
+    await page.wait_for_function("e => document.getElementById('cmdk-results').textContent.includes(e)", arg=HALCYON, timeout=15_000)
+    selected = await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant")
+
+    release.set()
+    await page.wait_for_timeout(_DEBOUNCE_MS * 4)
+    text = await page.locator("#cmdk-results").inner_text()
+    assert HALCYON in text and NORWOOD not in text, "a slow earlier answer replaced the newer one"
+    assert await page.get_attribute("#cmdk-dialog input[name='q']", "aria-activedescendant") == selected
+
+
+async def test_enter_while_a_search_is_pending_acts_once_on_the_settled_result(page: Any, seed: Any) -> None:
+    """phaze-ga13v: Enter during a pending search waits, then opens the settled best match exactly once."""
+    import asyncio
+
+    await open_shell(page)
+    await _open_palette(page)
+    release = asyncio.Event()
+    hits: list[str] = []
+    page.on("request", lambda r: hits.append(r.url) if r.url.endswith("/s/apply") else None)
+
+    async def handler(route: Any) -> None:
+        await release.wait()
+        await route.continue_()
+
+    await page.route("**/search/?q=exec", handler)
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.keyboard.press("Enter")
+    await page.keyboard.press("Enter")
+    await page.wait_for_timeout(_DEBOUNCE_MS * 3)
+    assert not page.url.endswith("/s/apply"), "Enter acted before the search settled"
+    release.set()
+    await page.wait_for_url("**/s/apply", timeout=15_000)
+    assert len(hits) == 1, hits
+
+
+async def test_closing_the_palette_cancels_a_pending_enter(page: Any, seed: Any) -> None:
+    """phaze-ga13v: Enter waiting on a slow search is dropped when the palette closes, and when the text changes."""
+    import asyncio
+
+    await open_shell(page)
+    await _open_palette(page)
+    url_before = page.url
+    release = asyncio.Event()
+
+    async def handler(route: Any) -> None:
+        await release.wait()
+        await route.continue_()
+
+    await page.route("**/search/?q=exec", handler)
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.keyboard.press("Enter")
+    await page.keyboard.press("Escape")
+    await page.locator("#cmdk-dialog").wait_for(state="hidden")
+    release.set()
+    await page.wait_for_timeout(_DEBOUNCE_MS * 4)
+    assert page.url == url_before, "a cancelled Enter still navigated after the palette closed"
 
 
 async def test_the_palette_survives_a_stage_swap(page: Any, seed: Any) -> None:
@@ -252,3 +428,36 @@ async def test_a_command_outcome_is_not_destroyed_by_the_next_keystroke(page: An
     )
     assert after["stamped"], "the ⌘K outcome live region lost its node identity across the swap"
     assert after["text"] == "Queued for analysis.", f"the announced command outcome was wiped by the next keystroke: {after['text']!r}"
+
+
+async def test_retyping_the_same_text_then_enter_acts_once(page: Any, seed: Any) -> None:
+    """phaze-ga13v: pasting the text that is already answered sends no request, so Enter must not wait for one.
+
+    htmx's ``input changed`` trigger sends nothing when the value did not change. If the palette marked itself
+    "waiting" on every input event, Enter after that paste would be queued for ever.
+    """
+    hits: list[str] = []
+    page.on("request", lambda r: hits.append(r.url) if r.url.endswith("/s/apply") else None)
+    await open_shell(page)
+    await _open_palette(page)
+    await page.fill("#cmdk-dialog input[name='q']", "exec")
+    await page.wait_for_function("() => document.querySelectorAll('#cmdk-results a[id^=cmdk-nav-]').length === 1", timeout=15_000)
+    await page.keyboard.press("Escape")
+    await page.locator("#cmdk-dialog").wait_for(state="hidden")
+    await page.click("#cmdk-trigger")
+    await page.locator("#cmdk-dialog").wait_for(state="visible")
+
+    await page.keyboard.insert_text("exec")  # replaces the selected old text with the identical text
+    assert await page.input_value("#cmdk-dialog input[name='q']") == "exec"
+    await page.keyboard.press("Enter")
+    await page.wait_for_url("**/s/apply", timeout=5_000)
+    assert len(hits) == 1, hits
+
+
+async def test_a_search_link_whose_query_equals_the_box_does_not_wait_for_ever(page: Any, seed: Any) -> None:
+    """phaze-ga13v: the seeded text is marked pending only when it differs from what was last answered."""
+    await open_shell(page, "/?palette=1&q=exec")
+    await page.locator("#cmdk-dialog").wait_for(state="visible", timeout=15_000)
+    await page.wait_for_function("() => document.querySelectorAll('#cmdk-results a[id^=cmdk-nav-]').length === 1", timeout=15_000)
+    await page.keyboard.press("Enter")
+    await page.wait_for_url("**/s/apply", timeout=5_000)

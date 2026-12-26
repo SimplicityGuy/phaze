@@ -149,10 +149,10 @@ async def test_search_returns_file_and_tracklist_results(client: AsyncClient, se
 
 @pytest.mark.asyncio
 async def test_search_no_results_message(client: AsyncClient) -> None:
-    """GET /search/?q=nonexistent returns No results found message (D-07)."""
+    """GET /search/?q=nonexistent returns No matches for message (D-07)."""
     response = await client.get("/search/", params={"q": "xyznonexistent123"}, headers={"HX-Request": "true"})
     assert response.status_code == 200
-    assert "No results found" in response.text
+    assert "No matches for" in response.text
     assert "xyznonexistent123" in response.text
 
 
@@ -484,7 +484,7 @@ async def test_search_history_restore_does_not_return_a_fragment(client: AsyncCl
     """
     response = await client.get("/search/?q=test", headers={"HX-Request": "true", "HX-History-Restore-Request": "true"})
     assert response.status_code == 302, "a restore must not be answered with a chrome-less 200 fragment"
-    assert response.headers["location"] == "/?palette=1"
+    assert response.headers["location"] == "/?palette=1&q=test"
 
 
 @pytest.mark.asyncio
@@ -515,7 +515,7 @@ async def test_search_restore_header_alone_does_not_return_a_fragment(client: As
     """The restore header dominates even without ``HX-Request`` (response_shape rule 2)."""
     response = await client.get("/search/?q=test", headers={"HX-History-Restore-Request": "true"})
     assert response.status_code == 302
-    assert response.headers["location"] == "/?palette=1"
+    assert response.headers["location"] == "/?palette=1&q=test"
 
 
 # The ⌘K palette's set glyph on a Files-group row (phaze-x1qr3.9)
@@ -548,3 +548,45 @@ async def test_palette_file_result_renders_no_glyph_without_a_profile(client: As
 
     assert 'id="cmdk-file-1"' in body
     assert "data-set-glyph" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query_string", "expected"),
+    [
+        ("q=Artist", "/?palette=1&q=Artist"),
+        ("q=", "/?palette=1"),
+        ("q=%00", "/?palette=1"),
+        ("q=a&q=b", "/?palette=1&q=b"),
+        ("q=%22%3E%3C%2Fscript%3E%3Cb%3E%26'", "/?palette=1&q=%22%3E%3C%2Fscript%3E%3Cb%3E%26%27"),
+        ("q=http%3A%2F%2Fevil.example%2F", "/?palette=1&q=http%3A%2F%2Fevil.example%2F"),
+    ],
+)
+async def test_search_link_keeps_its_query_on_a_fixed_same_origin_path(client: AsyncClient, query_string: str, expected: str) -> None:
+    """phaze-ga13v: /search/?q=X lands on the shell with X carried only as one percent-encoded parameter."""
+    response = await client.get(f"/search/?{query_string}", follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["location"] == expected
+
+
+@pytest.mark.asyncio
+async def test_palette_filters_navigation_and_commands_by_visible_label(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-ga13v: a query keeps only the matching rows; 'exec' puts Execute first; nothing matching says so."""
+    hx = {"HX-Request": "true"}
+    empty = (await client.get("/search/", headers=hx)).text
+    assert empty.count('id="cmdk-nav-') == 15
+    assert empty.index('id="cmdk-nav-summary"') < empty.index("cmdk-cmd-analyze")
+
+    exec_html = (await client.get("/search/?q=EXEC", headers=hx)).text
+    assert exec_html.count('id="cmdk-nav-') == 1
+    assert 'id="cmdk-nav-apply"' in exec_html
+    assert 'id="cmdk-cmd-' not in exec_html
+
+    cmd_html = (await client.get("/search/?q=analysis", headers=hx)).text
+    assert 'id="cmdk-cmd-analyze"' in cmd_html
+    assert 'data-unsafe="true"' in cmd_html
+    assert 'id="cmdk-cmd-metadata"' not in cmd_html
+
+    none_html = (await client.get('/search/?q=zzqq"<b>', headers=hx)).text
+    assert 'No matches for "zzqq&#34;&lt;b&gt;".' in none_html
+    assert 'role="option"' not in none_html

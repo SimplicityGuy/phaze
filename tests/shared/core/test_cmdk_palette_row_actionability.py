@@ -30,7 +30,7 @@ from bs4 import BeautifulSoup, Tag
 from jinja2 import Environment, FileSystemLoader
 import pytest
 
-from phaze.web.template_globals import register_page_name_globals
+from phaze.web.template_globals import palette_pages, register_page_name_globals
 
 
 _TEMPLATES = Path(__file__).resolve().parents[3] / "src" / "phaze" / "templates"
@@ -57,6 +57,8 @@ def _render(**overrides: Any) -> str:
     register_page_name_globals(env)
     context: dict[str, Any] = {
         "query": "bonobo",
+        "nav_pages": palette_pages(),
+        "commands": ["analyze", "metadata"],
         "file_results": [],
         "tracklist_results": [],
         "discogs_results": [],
