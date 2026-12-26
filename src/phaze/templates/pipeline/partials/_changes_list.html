@@ -170,20 +170,26 @@
             row.scrollIntoView({ block: "nearest" });
         },
         triage(event) {
-            if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || this.triageRequest) return;
+            if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
             if (event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
             if (Array.from(document.querySelectorAll("dialog[open], [role=dialog], [aria-modal=true]")).some(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden")) return;
             if (this.reviewRows().some(row => row.querySelector("input[name=proposed_filename]"))) return;
+            const key = event.key.toLowerCase();
+            if (key === "z") {
+                event.preventDefault();
+                this.undoLast();
+                return;
+            }
+            if (this.triageRequest) return;
             const rows = this.reviewRows();
             const row = rows.find(item => item.id === this.focusedRow) || rows[0];
             if (!row) return;
-            const key = event.key.toLowerCase();
             if (key === "j" || key === "k") {
                 event.preventDefault();
                 this.focusRow(rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(row) + (key === "j" ? 1 : -1)))]);
                 return;
             }
-            const action = { a: "approve", e: "edit", r: "reject", s: "reject", z: "undo" }[key];
+            const action = { a: "approve", e: "edit", r: "reject", s: "reject" }[key];
             if (!action) return;
             const button = row.querySelector(`[data-review-action="${action}"]`);
             if (!button || button.matches(":disabled") || !button.getClientRects().length) return;
@@ -192,6 +198,86 @@
             this.shortcut = row.id;
             button.click();
             this.shortcut = null;
+        },
+        // phaze-mhys1: Z undoes the LAST decision made on this page, wherever focus is. lastDecision is the whole of it:
+        // { rowId, kind, name, url, token } with the URL and version the row had right after the decision. It is set only by
+        // decisionSettled, cleared by decisionStarted (the operator own Undo or Save on that row), by an undo, and by the list
+        // being swapped (bulk action, tab switch, reload: the Alpine root is replaced). A failed decision leaves it as it was.
+        lastDecision: null,
+        saving: 0,
+        undoRequest: null,
+        undoMessage: "",
+        undoTimer: null,
+        say(message) {
+            // Emptied first, so the same sentence twice is two changes to the live region and is announced twice.
+            clearTimeout(this.undoTimer);
+            this.undoMessage = "";
+            this.undoTimer = setTimeout(() => {
+                this.undoMessage = message;
+                this.undoTimer = setTimeout(() => { this.undoMessage = ""; }, 8000);
+            }, 60);
+        },
+        undoLast() {
+            if (this.saving || this.undoRequest) return this.say("Still saving, try again");
+            const last = this.lastDecision;
+            if (!last) return this.say("Nothing to undo");
+            const row = this.$root.querySelector(`[id="${last.rowId}"]`);
+            if (!row) {
+                this.lastDecision = null;
+                return this.say(`Not undone: ${last.name} is no longer on this page.`);
+            }
+            const url = new URL(last.url, window.location.origin);
+            url.searchParams.set("threshold", this.threshold);
+            this.undoRequest = { ...last, xhr: null, focusInRow: row.contains(document.activeElement) };
+            this.lastDecision = null;
+            const request = this.undoRequest;
+            const sent = Promise.resolve(window.htmx.ajax("PATCH", url.pathname + url.search, { source: row, target: row, swap: "outerHTML", values: { expected_updated_at: last.token } }));
+            // htmx.ajax settles its promise when the request is done, refused, cancelled or swapped nothing: whatever happens,
+            // "still saving" ends here, with no timer to guess at it. (A cancelled request fires no event of its own.)
+            // The swap is done by then, so focus that was inside the replaced row goes back to the new row (a button in it is gone).
+            sent.finally(() => {
+                if (this.undoRequest === request) this.undoRequest = null;
+                const swapped = this.$root.querySelector(`[id="${request.rowId}"]`);
+                if (swapped && request.focusInRow) swapped.focus({ preventScroll: true });
+            });
+        },
+        decisionStarted(event) {
+            const button = event.detail.elt;
+            const row = button.closest && button.closest("[data-review-row]");
+            if (this.undoRequest && !this.undoRequest.xhr && event.detail.elt.id === this.undoRequest.rowId) this.undoRequest.xhr = event.detail.xhr;
+            const action = button.dataset ? button.dataset.reviewAction : "";
+            if (!row || !action || button === row) return;
+            if (["approve", "reject"].includes(action)) {
+                // The request carries what it is, so settling it needs no lookup table; saving counts the decisions not yet on the page.
+                event.detail.xhr.phazeDecision = { action, rowId: row.id };
+                this.saving += 1;
+            } else if (this.lastDecision && this.lastDecision.rowId === row.id) this.lastDecision = null;
+        },
+        decisionFinished(event) {
+            const xhr = event.detail.xhr;
+            if (this.undoRequest && xhr === this.undoRequest.xhr) {
+                const request = this.undoRequest;
+                if (event.detail.successful) return this.say(`Undid ${request.kind === "approve" ? "approval" : "rejection"} of ${request.name}`);
+                let reason = "";
+                try { reason = JSON.parse(xhr.responseText).detail; } catch { reason = ""; }
+                this.undoRequest = null;
+                return this.say(`Not undone: ${typeof reason === "string" && reason ? reason : "the row could not be confirmed."}`);
+            }
+            if (!xhr || !xhr.phazeDecision) return;
+            if (!event.detail.successful) { delete xhr.phazeDecision; this.saving -= 1; return; }
+            // A 2xx that swaps nothing never settles; do not stay "saving" for ever.
+            setTimeout(() => { if (xhr.phazeDecision) { delete xhr.phazeDecision; this.saving -= 1; } }, 4000);
+        },
+        decisionSettled(event) {
+            const xhr = event.detail.xhr;
+            const made = xhr && xhr.phazeDecision;
+            if (!made) return;
+            delete xhr.phazeDecision;
+            this.saving -= 1;
+            const row = made && this.$root.querySelector(`[id="${made.rowId}"]`);
+            const undo = row && row.querySelector("[data-review-action=undo][hx-vals]");
+            const token = undo ? (JSON.parse(undo.getAttribute("hx-vals")).expected_updated_at || "") : "";
+            this.lastDecision = row && token ? { rowId: made.rowId, kind: made.action, name: row.dataset.reviewFile || "this row", url: undo.getAttribute("hx-patch"), token } : null;
         },
         triageStarted(event) {
             const row = event.detail.elt.closest("[data-review-row]");
@@ -258,11 +344,13 @@
       @changes-review-changed.window="decisionChanged()"
       @focusin="markRow($event.target.closest('[data-review-row]'))"
       @htmx:config-request.camel="previewConfig($event)"
-      @htmx:before-request.camel="triageStarted($event); previewStarted($event)"
+      @htmx:before-request.camel="decisionStarted($event); triageStarted($event); previewStarted($event)"
       @htmx:before-swap.camel="previewBeforeSwap($event)"
-      @htmx:after-request.camel="triageFinished($event); previewFinished($event)"
-      @htmx:after-settle.camel="triageSettled($event)">
-    <p class="mb-4 text-xs text-muted" data-review-hotkeys>Keyboard: J/K move · A approve · E edit · R reject · Z undo. Shortcuts pause while editing or a dialog is open.</p>
+      @htmx:after-request.camel="decisionFinished($event); triageFinished($event); previewFinished($event)"
+      @htmx:after-settle.camel="decisionSettled($event); triageSettled($event)">
+    {# phaze-mhys1: sticky inside the workspace scroll, solid background, fixed height: Z must be seen wherever the list is scrolled, with no jump. #}
+    <p role="status" aria-live="polite" aria-atomic="true" data-undo-status x-text="undoMessage" class="sticky top-0 z-20 -mx-4 mb-2 min-h-7 bg-white px-4 py-1 text-sm text-info sm:-mx-6 sm:px-6 dark:bg-phaze-bg"></p>
+    <p class="mb-4 text-xs text-muted" data-review-hotkeys>Keyboard: J/K move · A approve · E edit · R reject · Z undo the last decision. Shortcuts pause while editing or a dialog is open.</p>
     {% if changes_toast is defined and changes_toast %}
     {{ ui.action_status(changes_toast) }}
     {% if bulk_undo_tokens | default([]) %}

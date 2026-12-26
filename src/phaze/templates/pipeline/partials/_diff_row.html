@@ -90,8 +90,8 @@
 {% set _sec = ui.btn('secondary', 'sm') ~ _touch %}
 {% set _tag_approval = row_id_prefix == 'tagwrite-row' %}
 <div id="{{ row_id_prefix }}-{{ pid }}"
-     data-review-row tabindex="-1"
-     class="px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
+     data-review-row data-review-file="{{ file }}" tabindex="-1"
+     class="scroll-mt-12 px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
      x-data='{ editing:false, proposalError:null, fieldErrors:{}, proposalRefused(event) {
         // phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the
         // route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence.
