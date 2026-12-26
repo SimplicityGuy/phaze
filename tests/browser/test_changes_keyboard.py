@@ -183,10 +183,12 @@ async def test_reject_is_named_everywhere_needs_no_prompt_and_undo_restores_the_
 
 
 async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(page: Any, seed: Any) -> None:
-    first = await seed.proposal(filename="first.mp3")
+    await seed.proposal(filename="first.mp3")
     await seed.proposal(filename="second.mp3")
     await open_shell(page, "/s/rename?status=all")
-    row_id = f"rename-row-{first.id}"
+    # Edit the row that is FIRST ON THE PAGE. Rows of equal confidence are ordered by id, a random uuid, so the first-seeded
+    # one is last half the time, and J on the last row stays put: J/K stop at the ends, they do not wrap.
+    row_id = await page.locator("[data-review-row]").first.get_attribute("id")
     row = page.locator(f"#{row_id}")
     before = await row.locator("code[data-diff-side=after]").first.inner_text()
     await row.focus()
@@ -200,7 +202,7 @@ async def test_escape_in_edit_discards_the_text_and_returns_focus_to_the_row(pag
     assert await row.locator("code[data-diff-side=after]").first.inner_text() == before
     ids = await page.locator("[data-review-row]").evaluate_all("els => els.map(el => el.id)")
     await page.keyboard.press("j")
-    await page.wait_for_function("id => document.activeElement.id === id", arg=ids[(ids.index(row_id) + 1) % len(ids)])
+    await page.wait_for_function("id => document.activeElement.id === id", arg=ids[ids.index(row_id) + 1])
     await page.keyboard.press("k")
     await page.wait_for_function("id => document.activeElement.id === id", arg=row_id)
 
