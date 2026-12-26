@@ -51,18 +51,18 @@ def test_build_dupe_group_card_degrades_a_missing_truncated_key_to_false() -> No
 
 def test_dedupe_subcount_text_reports_a_plain_count_when_nothing_is_truncated() -> None:
     """rendered == total: no "Showing X of Y" hedge, just the honest count."""
-    assert dedupe_subcount_text(3, 3) == "3 duplicate groups · pick the keeper, others archived"
+    assert dedupe_subcount_text(3, 3) == "3 duplicate groups · pick the keeper, others set aside"
 
 
 def test_dedupe_subcount_text_singularizes_one_group() -> None:
-    assert dedupe_subcount_text(1, 1) == "1 duplicate group · pick the keeper, others archived"
+    assert dedupe_subcount_text(1, 1) == "1 duplicate group · pick the keeper, others set aside"
 
 
 def test_dedupe_subcount_text_reports_zero_groups() -> None:
-    assert dedupe_subcount_text(0, 0) == "0 duplicate groups · pick the keeper, others archived"
+    assert dedupe_subcount_text(0, 0) == "0 duplicate groups · pick the keeper, others set aside"
 
 
 def test_dedupe_subcount_text_flags_a_bounded_render() -> None:
     """phaze-4iq5t AC1(b): rendered < total must say so explicitly -- the minimum bar an operator
     needs to know groups exist beyond what's on screen."""
-    assert dedupe_subcount_text(100, 220) == "Showing 100 of 220 duplicate groups · pick the keeper, others archived"
+    assert dedupe_subcount_text(100, 220) == "Showing 100 of 220 duplicate groups · pick the keeper, others set aside"

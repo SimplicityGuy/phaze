@@ -26,7 +26,7 @@
         <p class="text-xs text-muted ">Resolved {{ group.resolved_at.strftime('%Y-%m-%d %H:%M UTC') if group.resolved_at else 'at an unknown time' }}</p>
         <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">Kept</p>
         <p data-dedupe-keeper-path class="mt-0.5 break-all font-mono text-xs text-gray-800 dark:text-gray-200">{{ group.keeper_path }}</p>
-        <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">{{ dedupe_words.past | capitalize }} {{ group.count | thousands }} {{ 'copy' if group.count == 1 else 'copies' }}</p>
+        <p class="mt-2 text-sm font-medium text-gray-800 dark:text-gray-200">{{ group.count | thousands }} {{ 'copy' if group.count == 1 else 'copies' }} {{ dedupe_words.past }}</p>
         <ul class="mt-0.5 space-y-0.5">
             {% for copy in group.copies %}<li data-dedupe-copy-path class="break-all font-mono text-xs text-gray-700 dark:text-gray-300">{{ copy.path }}</li>{% endfor %}
         </ul>

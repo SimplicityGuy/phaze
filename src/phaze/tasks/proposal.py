@@ -26,6 +26,7 @@ from phaze.services.proposal import (
     store_proposals,
 )
 from phaze.services.selected_tag_sources import SelectedTagSource, overlay_selected_tag_sources
+from phaze.services.stage_status import dedup_resolved_clause
 from phaze.services.tag_comparison import _get_accepted_discogs_links_for_files
 
 
@@ -93,7 +94,10 @@ async def generate_proposals(ctx: dict[str, Any], *, file_ids: list[str], batch_
         # skipped. The loop iterates `file_ids` (NOT the dicts), so a repeated id still produces one
         # context per occurrence, as before.
         uids = [uuid.UUID(fid) for fid in file_ids]
-        files_by_id = {row.id: row for row in (await session.execute(select(FileRecord).where(FileRecord.id.in_(uids)))).scalars()}
+        # phaze-lolyg: a copy set aside on the Duplicates page after this batch was enqueued is dropped
+        # here, like a file whose row is gone. A batch left empty returns "empty" below with no LLM call.
+        files_stmt = select(FileRecord).where(FileRecord.id.in_(uids), ~dedup_resolved_clause())
+        files_by_id = {row.id: row for row in (await session.execute(files_stmt)).scalars()}
         analysis_by_id = {
             row.file_id: row for row in (await session.execute(select(AnalysisResult).where(AnalysisResult.file_id.in_(uids)))).scalars()
         }

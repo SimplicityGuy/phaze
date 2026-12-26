@@ -163,7 +163,7 @@
                             {% if exclusion.blocking %}<span class="ml-1 font-jura text-[10px] uppercase tracking-wider text-danger ">blocking</span>{% endif %}
                         </td>
                         <td class="px-3 py-2 text-right align-top tabular-nums text-gray-700 dark:text-gray-300">{{ exclusion.count | thousands }} {{ 'destination' if exclusion.key == 'conflict' else 'approved operation' }}{{ '' if exclusion.count == 1 else 's' }}</td>
-                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link">Open agents</a>{% endif %}</td>
+                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link">Open agents</a>{% elif exclusion.key == 'set_aside' %} <a href="/s/dedupe?view=resolved" class="text-link">Open set-aside groups</a>{% endif %}</td>
                     </tr>
                     {% endfor %}
                 </tbody>

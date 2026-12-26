@@ -95,6 +95,7 @@
             : confidence < this.bulkFloor() / 100 ? "Below the " + this.bulkFloor() + "% bulk-approval threshold; individual review required." : "";
      },
      bulkCue() {
+        if ({{ (row_state == "set_aside") | tojson }}) return "Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.";
         if ({{ (row_state != "pending") | tojson }}) return "Disabled: this decision is already resolved.";
         if ({{ bulk_collision | tojson }} === true) return "Excluded: destination conflict; approval is blocked.";
         if ({{ (bulk_invalid | default(false)) | tojson }}) return "Excluded: the proposed name or folder breaks a rule; edit it before approving.";
@@ -124,8 +125,11 @@
         {# phaze-jm3z5: 'executing' is a rename/move claimed by a running Execute batch. Same shape as
            'queued': neutral word, NO undo -- the job already carries this row's source, destination and
            filename, so the undo/edit/skip routes refuse it until the agent reports. #}
-        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
-        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued', 'executing') else 'text-ok ') %}
+        {# phaze-lolyg: 'set_aside' is a pending or approved row whose copy was set aside on the Duplicates
+           page. Neutral word and NO control: approve, claim and Execute refuse it, and the way back is
+           Undo on the Duplicates page, which the notice below links to. #}
+        {% set _life_word = dedupe_words.past if row_state == 'set_aside' else 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('skipped' if row_state == 'skipped' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
+        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('skipped', 'queued', 'executing', 'set_aside') else 'text-ok ') %}
         <div class="flex items-center gap-1.5 shrink-0 ml-4">
             <span class="font-jura text-[11px] font-medium uppercase tracking-wider {{ _life_tint }}">{{ _life_word }}</span>
             {% if row_state in ('applied', 'approved', 'skipped') or (row_state == 'blocked' and show_undo|default(false)) %}
@@ -241,12 +245,19 @@
         {% for conflict in conflicts %}<p>Conflict: {{ conflict }}</p>{% endfor %}
     </div>
     {% endif %}
+    {% if set_aside is defined and set_aside %}
+    <div data-set-aside-notice class="mt-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-bg dark:text-gray-300">
+        <p>Not moved: this copy was {{ dedupe_words.past }} on the Duplicates page{% if set_aside.keeper %} as a copy of <span class="break-all font-mono">{{ set_aside.keeper }}</span>{% endif %}.
+        {% if set_aside.decision == "approved" %}Your approval is kept and counts again if you undo the group there.{% else %}It returns to review if you undo the group there.{% endif %}
+        <a href="/s/dedupe?view=resolved" class="text-link">Open set-aside groups</a></p>
+    </div>
+    {% endif %}
     {% if consequences is defined and consequences %}
     <p class="mt-2 text-xs text-muted "><span class="font-semibold">Operation:</span> {{ consequences }}</p>
     {% endif %}
     {% if live_bulk_eligibility | default(false) %}
     <p class="mt-1 text-xs text-muted"><span class="font-semibold">Bulk eligibility:</span>
-        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
+        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state == "set_aside" %}Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.{% elif row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
     </p>
     {% elif eligibility_reason is defined and eligibility_reason %}
     <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>

@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, ScalarSelect, String, and_, case, func, or
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.services.stage_status import set_aside_proposal_clause
 
 
 if TYPE_CHECKING:
@@ -22,6 +23,11 @@ if TYPE_CHECKING:
 # targeting the same destination pass the dispatch gate and race the in-flight move.
 _RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value)
 _REVIEW_RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.PENDING.value, *_RESERVING_STATUSES)
+# phaze-lolyg: a pending or approved row for a copy set aside on the Duplicates page reserves nothing --
+# it will not be approved or moved -- so all three populations below drop it
+# (``~set_aside_proposal_clause()``). Byte-identical copies are proposed to the same destination, so
+# without this the copy's row would block the keeper's approval and, through ``detect_collisions``, the
+# whole Execute. An EXECUTING row of a set-aside copy keeps its reservation: its move may be running.
 
 
 def _owning_root_expr() -> ScalarSelect[str]:
@@ -134,6 +140,7 @@ async def detect_collisions(session: AsyncSession) -> list[tuple[str, int]]:
         .where(
             RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .group_by(agent_id, owning_root, dest_path)
         .having(func.count() > 1)
@@ -164,6 +171,7 @@ async def get_collision_ids(session: AsyncSession) -> set[str]:
         .where(
             RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .subquery()
     )
@@ -188,6 +196,7 @@ async def get_review_collision_ids(session: AsyncSession) -> set[str]:
         .where(
             RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .subquery()
     )

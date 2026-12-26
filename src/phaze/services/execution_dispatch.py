@@ -13,8 +13,9 @@ Exports:
   ``dict[str, list[ExecuteBatchProposalItem]]``. Read-only: the Execute preflight's
   view of what the next dispatch would claim.
 - :func:`get_approved_dispatch_selection` -- that read, plus the approved rows the dispatch leaves
-  unclaimed: a destination that breaks a rule (phaze-1o8sm), or an agent that has not reported the
-  pre-move claim check (phaze-xxmru, :mod:`phaze.services.agent_capabilities`).
+  unclaimed: a destination that breaks a rule (phaze-1o8sm), an agent that has not reported the
+  pre-move claim check (phaze-xxmru, :mod:`phaze.services.agent_capabilities`), or a copy set aside
+  on the Duplicates page (phaze-lolyg).
 - :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
   ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
   ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
@@ -54,6 +55,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 from phaze.services.agent_capabilities import execute_capable_agent_ids
 from phaze.services.destination_validation import DestinationViolation, source_name_of, validate_proposed_destination
+from phaze.services.stage_status import dedup_resolved_clause
 
 
 if TYPE_CHECKING:
@@ -112,11 +114,14 @@ class DispatchSelection(NamedTuple):
     because the destination breaks a name or folder rule, with the rules broken (phaze-1o8sm).
     ``awaiting_upgrade`` counts, per agent, the rows it would leave unclaimed because that agent has not
     reported the pre-move claim check (phaze-xxmru); those rows are in neither of the other two.
+    ``set_aside`` is every row it would leave unclaimed because its copy was set aside on the Duplicates
+    page (phaze-lolyg). That reason wins over the other two: such a row is in none of them.
     """
 
     groups: dict[str, list[ExecuteBatchProposalItem]]
     invalid: list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]
     awaiting_upgrade: dict[str, int]
+    set_aside: list[ExecuteBatchProposalItem]
 
 
 async def get_approved_dispatch_selection(session: AsyncSession) -> DispatchSelection:
@@ -128,7 +133,7 @@ async def get_approved_dispatch_selection(session: AsyncSession) -> DispatchSele
     """
     capable = await execute_capable_agent_ids(session)
     stmt = (
-        select(RenameProposal, FileRecord)
+        select(RenameProposal, FileRecord, dedup_resolved_clause().label("set_aside"))
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
         .where(
@@ -138,17 +143,24 @@ async def get_approved_dispatch_selection(session: AsyncSession) -> DispatchSele
         .order_by(FileRecord.agent_id, RenameProposal.created_at, RenameProposal.id)
     )
     result = await session.execute(stmt)
-    rows = [
-        _DispatchRow(proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash)
-        for proposal, file in result.all()
-    ]
+    rows: list[_DispatchRow] = []
+    set_aside: list[ExecuteBatchProposalItem] = []
+    for proposal, file, is_set_aside in result.all():
+        row = _DispatchRow(
+            proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash
+        )
+        # phaze-lolyg: the claim's own predicate (``~dedup_resolved_clause()``), read for the preflight.
+        if is_set_aside:
+            set_aside.append(_wire_item(row))
+        else:
+            rows.append(row)
     awaiting_upgrade: dict[str, int] = defaultdict(int)
     for row in rows:
         if row.agent_id not in capable:
             awaiting_upgrade[row.agent_id] += 1
     violations = [(row, _row_violations(row)) for row in rows if row.agent_id in capable]
     skipped = [(_wire_item(row), found) for row, found in violations if found]
-    return DispatchSelection(_group_items(row for row, found in violations if not found), skipped, dict(awaiting_upgrade))
+    return DispatchSelection(_group_items(row for row, found in violations if not found), skipped, dict(awaiting_upgrade), set_aside)
 
 
 class _DispatchRow(NamedTuple):
@@ -196,7 +208,7 @@ async def read_ready_candidates(session: AsyncSession) -> ReadyCandidates:
         .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
-        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None))
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause())
     )
     return ReadyCandidates([(a, f, p, c) for a, f, p, c in (await session.execute(stmt)).all()], capable)
 
@@ -239,6 +251,8 @@ async def _invalid_approved_ids(session: AsyncSession) -> dict[uuid.UUID, tuple[
         .where(
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
             Agent.revoked_at.is_(None),
+            # phaze-lolyg: a set-aside copy is refused by the claim itself, and reported once, as set aside.
+            ~dedup_resolved_clause(),
         )
     )
     invalid: dict[uuid.UUID, tuple[DestinationViolation, ...]] = {}
@@ -321,6 +335,9 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
     backstop for rows approved before the rules existed. The claimed rows are validated again, and
     one that fails (rewritten between the read and the claim) is put back inside this transaction.
 
+    phaze-lolyg: a row whose copy was set aside on the Duplicates page is left APPROVED and unclaimed;
+    its approval returns if the operator undoes the group there.
+
     phaze-xxmru: a row whose agent has not reported the pre-move claim check
     (:func:`~phaze.services.agent_capabilities.execute_capable_agent_ids`) is left APPROVED and unclaimed
     too. Such an agent runs an image that would move a released or re-reviewed proposal's file, or its
@@ -338,6 +355,9 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             Agent.id == func.any(bindparam("execute_capable_agent_ids", value=sorted(capable), type_=ARRAY(String))),
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
             ~(RenameProposal.id == func.any(bindparam("invalid_proposal_ids", value=list(invalid), type_=ARRAY(PGUUID(as_uuid=True))))),
+            # phaze-lolyg: a copy set aside on the Duplicates page is never claimed. It is a predicate of
+            # this UPDATE, so a copy set aside after the reads above is still left APPROVED and unclaimed.
+            ~dedup_resolved_clause(),
         )
         .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, exec_started_at=None, updated_at=func.now())
         .returning(

@@ -72,6 +72,7 @@ from phaze.services.companion_view import (
     source_review_context,
     visible_parsed_content,
 )
+from phaze.services.dedupe_wording import DEDUPE_WORDS
 from phaze.services.harmonic_journey import build_harmonic_journey
 from phaze.services.pipeline import derive_file_lane, get_file_orphan_details, get_file_stage_buckets
 from phaze.services.pipeline.files import file_stage_applicability
@@ -80,6 +81,7 @@ from phaze.services.record_facts import build_record_facts
 from phaze.services.record_metadata import build_metadata_card
 from phaze.services.route_control import get_route_control
 from phaze.services.set_similarity import SimilarSet, find_similar_sets
+from phaze.services.stage_status import SET_ASIDE_PROPOSAL_STATUSES, is_file_set_aside
 from phaze.services.track_segments import build_track_segments
 from phaze.services.tracklist_review import get_file_tracklist_review
 from phaze.version import APP_VERSION
@@ -186,6 +188,9 @@ async def _load_pending_rows(session: AsyncSession, file_id: uuid.UUID) -> tuple
         .order_by(RenameProposal.created_at, RenameProposal.id)
     )
     proposals = list((await session.execute(proposals_stmt)).scalars().all())
+    # phaze-lolyg: a copy set aside on the Duplicates page has nothing to review (approve refuses it), so
+    # its pending proposal is listed under the file's proposals as set aside, not as needing review.
+    reviewable = [] if proposals and await is_file_set_aside(session, file_id) else proposals
     pending_rows = [
         {
             "id": p.id,
@@ -196,7 +201,7 @@ async def _load_pending_rows(session: AsyncSession, file_id: uuid.UUID) -> tuple
             # round-trips back to /proposals/{id}/approve.
             "updated_at": p.updated_at,
         }
-        for p in proposals
+        for p in reviewable
     ]
     # Identity section reuses proposals/partials/row_detail.html (needs the file eager-loaded).
     identity = proposals[0] if proposals else None
@@ -233,10 +238,15 @@ async def _load_file_proposals(session: AsyncSession, file_id: uuid.UUID) -> tup
             fetched = (await session.execute(stmt)).scalars().all()
             more = len(fetched) > _RECORD_PROPOSAL_LIMIT
             proposals = fetched[:_RECORD_PROPOSAL_LIMIT]
+            set_aside = bool(proposals) and await is_file_set_aside(session, file_id)
             rows: list[dict[str, str | None]] = [
                 {
                     "status": p.status,
-                    "state_word": _PROPOSAL_STATE_WORDS.get(p.status, p.status),
+                    "state_word": (
+                        DEDUPE_WORDS["past"].capitalize()
+                        if set_aside and ProposalStatus(p.status) in SET_ASIDE_PROPOSAL_STATUSES
+                        else _PROPOSAL_STATE_WORDS.get(p.status, p.status)
+                    ),
                     "proposed_filename": p.proposed_filename,
                     "proposed_path": p.proposed_path or None,
                 }

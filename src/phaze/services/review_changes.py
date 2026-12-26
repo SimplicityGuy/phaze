@@ -4,21 +4,25 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import selectinload
 import structlog
 
+from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_persistence import LLM_MODEL_CONTEXT_KEY
 from phaze.services.proposal_queries import Pagination, ProposalStats
+from phaze.services.stage_status import set_aside_marker_onclause, set_aside_proposal_clause, set_aside_proposal_flag
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql.elements import ColumnElement
 
 logger = structlog.get_logger(__name__)
 
@@ -39,6 +43,9 @@ class ChangesReviewStats(NamedTuple):
     approved: int
     blocked: int
     rejected: int
+    # phaze-lolyg: rows for a copy set aside on the Duplicates page. Listed in the Blocked tab after the
+    # failures, but counted apart, so they never raise a number that asks for the operator's attention.
+    set_aside: int = 0
 
 
 class ChangesReviewPage(NamedTuple):
@@ -99,22 +106,67 @@ if set(_REVIEW_STATUS_FOR) != set(ProposalStatus):  # pragma: no cover - an impo
     raise RuntimeError(f"_CHANGES_STATUS_MAP does not map {sorted(set(ProposalStatus) - set(_REVIEW_STATUS_FOR))}")
 
 
+# phaze-lolyg: the SET-ASIDE OVERLAY. A pending or approved row for a copy set aside on the Duplicates page
+# (``set_aside_proposal_clause``) is taken out of whatever tab the status map above gives it and shown in
+# the Blocked tab, after the real failures. It is applied on top of the map, never written into it, so it
+# holds whatever statuses each tab maps.
+_SET_ASIDE_TAB = "blocked"
+
+
+def _tab_members(label: str, set_aside: ColumnElement[bool] | None = None) -> ColumnElement[bool]:
+    """The rows a tab COUNTS: its mapped statuses, less the set-aside rows (counted apart as ``set_aside``).
+
+    ``set_aside`` defaults to the correlated :func:`set_aside_proposal_clause`; the stats aggregate passes the
+    joined :func:`set_aside_proposal_flag` instead, so it tests one join per row rather than a subquery per count.
+    """
+    marked = set_aside_proposal_clause() if set_aside is None else set_aside
+    return and_(RenameProposal.status.in_([status.value for status in _CHANGES_STATUS_MAP[label]]), ~marked)
+
+
+def _tab_rows(label: str) -> ColumnElement[bool]:
+    """The rows a tab LISTS: its counted rows, plus the set-aside rows in the Blocked tab."""
+    if label == _SET_ASIDE_TAB:
+        return or_(_tab_members(label), set_aside_proposal_clause())
+    return _tab_members(label)
+
+
 async def _changes_review_stats(session: AsyncSession) -> ChangesReviewStats:
+    set_aside = set_aside_proposal_flag()
     count_stmt = select(
         func.count().label("all"),
-        func.count(case((RenameProposal.status == ProposalStatus.PENDING.value, 1))).label("needs_review"),
-        func.count(case((RenameProposal.status.in_([status.value for status in _CHANGES_STATUS_MAP["approved"]]), 1))).label("approved"),
-        func.count(case((RenameProposal.status == ProposalStatus.FAILED.value, 1))).label("blocked"),
-        func.count(case((RenameProposal.status == ProposalStatus.REJECTED.value, 1))).label("rejected"),
-    ).select_from(RenameProposal)
+        *(func.count(case((_tab_members(label, set_aside), 1))).label(label) for label in _CHANGES_STATUS_MAP),
+        func.count(case((set_aside, 1))).label("set_aside"),
+    ).select_from(RenameProposal.__table__.outerjoin(DedupResolution.__table__, set_aside_marker_onclause()))
     aggregate = (await session.execute(count_stmt)).one()
-    return ChangesReviewStats(
-        all=aggregate.all,
-        needs_review=aggregate.needs_review,
-        approved=aggregate.approved,
-        blocked=aggregate.blocked,
-        rejected=aggregate.rejected,
-    )
+    return ChangesReviewStats(all=aggregate.all, **{label: getattr(aggregate, label) for label in _CHANGES_STATUS_MAP}, set_aside=aggregate.set_aside)
+
+
+class SetAsideNote(NamedTuple):
+    """Why a row is set aside: the keeper it is a copy of (None when the marker names none) and the decision it keeps."""
+
+    keeper: str | None
+    decision: str
+
+
+async def _set_aside_notes(session: AsyncSession, proposals: list[RenameProposal]) -> dict[uuid.UUID, SetAsideNote]:
+    """The set-aside note for each listed proposal whose copy is set aside. One query for the page, never per row."""
+    file_ids = [proposal.file_id for proposal in proposals if ProposalStatus(proposal.status) in (ProposalStatus.PENDING, ProposalStatus.APPROVED)]
+    if not file_ids:
+        return {}
+    keeper = FileRecord.__table__.alias("keeper")
+    rows = (
+        await session.execute(
+            select(DedupResolution.file_id, keeper.c.original_filename)
+            .outerjoin(keeper, keeper.c.id == DedupResolution.canonical_file_id)
+            .where(DedupResolution.file_id.in_(file_ids))
+        )
+    ).all()
+    keepers: dict[uuid.UUID, str | None] = {row[0]: row[1] for row in rows}
+    return {
+        proposal.id: SetAsideNote(keepers[proposal.file_id], "approved" if proposal.status == ProposalStatus.APPROVED.value else "pending")
+        for proposal in proposals
+        if proposal.file_id in keepers and ProposalStatus(proposal.status) in (ProposalStatus.PENDING, ProposalStatus.APPROVED)
+    }
 
 
 def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, include_confidence: bool = True) -> list[str]:
@@ -149,9 +201,10 @@ def _build_changes_review_row(
     proposal_review_digest: Callable[[RenameProposal], str],
     *,
     threshold: int = 90,
+    set_aside: SetAsideNote | None = None,
 ) -> dict[str, Any]:
     raw_status = ProposalStatus(proposal.status)
-    review_status = _REVIEW_STATUS_FOR[raw_status]
+    review_status = _SET_ASIDE_TAB if set_aside is not None else _REVIEW_STATUS_FOR[raw_status]
     conflicts = ["Destination collides with another pending or approved operation; approval is blocked."] if str(proposal.id) in collision_ids else []
     violations = destination_violation_messages(proposal)
     return {
@@ -168,8 +221,10 @@ def _build_changes_review_row(
         "other_warnings": _changes_review_warnings(proposal, threshold=threshold, include_confidence=False),
         "conflicts": conflicts,
         "violations": violations,
+        "set_aside": set_aside,
         "bulk_eligible": (
-            raw_status == ProposalStatus.PENDING
+            set_aside is None
+            and raw_status == ProposalStatus.PENDING
             and proposal.confidence is not None
             and proposal.confidence >= threshold / 100
             and not conflicts
@@ -253,19 +308,27 @@ class SqlChangesReviewReader:
                 stats = await _changes_review_stats(session)
                 query = select(RenameProposal).options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
                 if active_status != "all":
-                    query = query.where(RenameProposal.status.in_(tuple(one.value for one in _CHANGES_STATUS_MAP[active_status])))
+                    query = query.where(_tab_rows(active_status))
                 filtered_total = getattr(stats, active_status) if active_status != "all" else stats.all
+                if active_status == _SET_ASIDE_TAB:
+                    filtered_total += stats.set_aside
                 total_pages = max(1, (filtered_total + page_size - 1) // page_size)
                 current_page = min(max(page, 1), total_pages)
+                # phaze-lolyg: in the Blocked tab, set-aside rows sort after the real failures.
+                order = (set_aside_proposal_clause().asc(),) if active_status == _SET_ASIDE_TAB else ()
                 query = (
-                    query.order_by(RenameProposal.confidence.asc().nulls_first(), RenameProposal.id)
+                    query.order_by(*order, RenameProposal.confidence.asc().nulls_first(), RenameProposal.id)
                     .offset((current_page - 1) * page_size)
                     .limit(page_size)
                 )
                 proposals = (await session.execute(query)).scalars().all()
                 collision_ids = await self._get_review_collision_ids(session)
+                notes = await _set_aside_notes(session, list(proposals))
                 rows = [
-                    _build_changes_review_row(proposal, collision_ids, self._proposal_review_digest, threshold=threshold) for proposal in proposals
+                    _build_changes_review_row(
+                        proposal, collision_ids, self._proposal_review_digest, threshold=threshold, set_aside=notes.get(proposal.id)
+                    )
+                    for proposal in proposals
                 ]
                 return ChangesReviewPage(
                     rows=rows,
@@ -312,7 +375,8 @@ class SqlChangesReviewReader:
                     sort=sort,
                 )
                 stats = await self._get_proposal_stats(session)
-                rows = [_propose_workspace_row(proposal) for proposal in proposals]
+                notes = await _set_aside_notes(session, list(proposals))
+                rows = [{**_propose_workspace_row(proposal), "set_aside": proposal.id in notes} for proposal in proposals]
                 return ProposalWorkspacePage(rows=rows, pagination=pagination, stats=stats)
         except Exception:
             logger.warning("proposal_workspace_page_degraded", exc_info=True)

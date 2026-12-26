@@ -249,6 +249,7 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         approved=proposals.stats.approved,
         blocked=proposals.stats.blocked + tag_blocked,
         rejected=proposals.stats.rejected,
+        set_aside=proposals.stats.set_aside,
     )
 
     def url_for(*, status: str | None = None, page: int | None = None, selected_ids: list[str] | None = None) -> str:

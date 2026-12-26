@@ -92,7 +92,7 @@ async def test_shared_workflow_help_is_accessible_above_a_long_narrow_list(page:
         assert await cards.last.locator("input[type=radio]:checked").count() == 1
         assert await cards.last.get_by_text("Review decision", exact=True).is_enabled()
         assert "Recommended keeper:" in await cards.last.inner_text()
-        assert "Nothing is archived until confirmation" in await cards.last.inner_text()
+        assert "Nothing is set aside until confirmation" in await cards.last.inner_text()
     else:
         assert body.count("Approve a group, then run the quarantine") == 1
         assert await cards.last.get_by_role("button", name="Approve 2 pending copies for quarantine:", exact=False).is_enabled()

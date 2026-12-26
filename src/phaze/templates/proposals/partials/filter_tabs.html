@@ -55,7 +55,13 @@
            blocked proposal to see why it failed is inspection, not approval action, so it stays
            inside what ADR-0008 (changes review approval boundary) restricts Propose to (generation and inspection) -- this tab does
            not add an authorization control, only a read-only filter, exactly like its four
-           siblings. #}
+           siblings.
+
+           phaze-lolyg adds "Set aside": pending and approved proposals for a copy set aside on the
+           Duplicates page. ProposalStats takes them out of Needs Review and Approved, so without this tab
+           the badges would again not add up to All. It is shown only while it counts something (or is the
+           open view): a hidden term is zero, so the badges still add up, and a corpus with no set-aside copy
+           gets no empty tab. #}
         {% set tabs = [
             ("all", "All", stats.total),
             ("pending", "Needs Review", stats.pending),
@@ -64,8 +70,9 @@
             ("executed", "Executed", stats.executed),
             ("failed", "Blocked", stats.failed),
             ("rejected", "Rejected", stats.rejected),
+            ("set_aside", dedupe_words.past | capitalize, stats.set_aside),
         ] %}
-        {% for value, label, count in tabs %}
+        {% for value, label, count in tabs if value != "set_aside" or count or view.status == value %}
             {% set is_active = view.status == value %}
             <button
                 hx-get="{{ tabs_url }}?{{ view.query(status=value, page=1) }}"
