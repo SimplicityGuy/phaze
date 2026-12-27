@@ -287,6 +287,22 @@ another reason**, where the reader and the gate are already paid for. Re-open a 
 file whose comments are mostly history (measure it with `measure.py` first). This recommendation is the
 implementer's (phaze-qozs9); whether to do the rest is the operator's call.
 
+### Operator decision, 2026-12-26 (phaze-qozs9): stop
+
+- **Question as put** (dispatch session, in the 15:55 dispatch update): "Stop the comment cut now that the
+  pilot is done? I recommend yes."
+- **Answer as given**, verbatim: "1. yes"
+- **Date:** 2026-12-26.
+- **Durable record:** the bead comment on `phaze-qozs9` (2026-12-26), repeated on the epic `phaze-hlvrl`.
+
+Effect: no further packages get a comment-cut pass, and the pilot's changes in `src/phaze/tasks/` stay.
+
+The operator answered only that question. Two things around it are not the operator's words: the context
+given in earlier updates the same day (the code got only 4.6% shorter, and the rest would need a lot of
+careful reading) is the dispatcher's, and the reading that the comment rule still applies to new comments
+and to files a bead already touches is the dispatcher's and this ADR's recommendation above, not part of
+the decision.
+
 ## Appendix: the scripts
 
 ### `measure.py`

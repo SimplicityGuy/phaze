@@ -1,0 +1,4 @@
+{# phaze-lolyg: how many Blocked rows are copies set aside on the Duplicates page, counted apart from the failures.
+   Rendered beside the Blocked tab's chip (_changes_list.html) and out of band by the live counts refresh
+   (_changes_counts.html, oob=true), so it stays true after a decision. Empty, never 0, when there are none. #}
+<span id="changes-tab-set-aside-count" data-changes-set-aside-count{% if oob | default(false) %} hx-swap-oob="true"{% endif %} class="text-xs font-normal text-muted">{% if _cs is not none and _cs.set_aside | default(0) %} · {{ _cs.set_aside | thousands }} {{ dedupe_words.past }}{% endif %}</span>

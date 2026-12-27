@@ -43,6 +43,15 @@ async def open_shell(page: Any, path: str = "/s/summary") -> None:
         ) from exc
 
 
+async def open_bulk_panel(page: Any) -> None:
+    """Open the Changes Review bulk-approval panel (phaze-0jm27): its preview is read only once it is open."""
+    toggle = page.locator("#changes-bulk-toggle")
+    await toggle.wait_for()
+    if await toggle.get_attribute("aria-expanded") != "true":
+        await toggle.click()
+    await page.locator("#changes-bulk-panel").wait_for(state="visible")
+
+
 async def wait_for_stage(page: Any, document_title: str) -> None:
     """Wait for an htmx rail swap to land, via the fragment's own ``data-document-title`` marker.
 
@@ -63,7 +72,12 @@ async def wait_for_stage(page: Any, document_title: str) -> None:
 # without this filter a poll tick landing between arming the counter and the interaction's own settle
 # would release the barrier early and reintroduce the race it exists to close -- rarely, which is the
 # worst rate. The others are the per-surface self-polls this suite drives (agents table, lane detail).
-_SELF_POLL_PATHS = ("/pipeline/stats", "/admin/agents/_table", "/pipeline/lanes/")
+#
+# ``/proposals/review-counts`` (phaze-3n885) is not a poll but is excluded for the same reason: every Changes Review decision
+# answers with an event that asks for it 300 ms later, so it is ISSUED AFTER the next interaction armed the barrier and, with a
+# higher sequence number, settling it released the barrier before the interaction's own swap had landed (measured on
+# test_reject_is_named_everywhere...: the row's undo was still in flight, 2 runs in 6 under load).
+_SELF_POLL_PATHS = ("/pipeline/stats", "/admin/agents/_table", "/pipeline/lanes/", "/proposals/review-counts")
 
 _SWAP_COUNTER = """paths => {
     if (!window.__phazeSwapCounterArmed) {

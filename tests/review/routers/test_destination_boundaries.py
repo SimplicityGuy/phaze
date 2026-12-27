@@ -101,6 +101,16 @@ async def _row(session: AsyncSession, proposal_id: uuid.UUID) -> RenameProposal:
     return (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
 
 
+async def _edit_form(session: AsyncSession, proposal_id: uuid.UUID, *, filename: str | None = None, folder: str | None = None) -> dict[str, str]:
+    """The Save form (phaze-ijym2): both fields, the unedited one as stored, and the version the row was loaded at."""
+    row = await _row(session, proposal_id)
+    return {
+        "proposed_filename": row.proposed_filename if filename is None else filename,
+        "proposed_path": (row.proposed_path or "") if folder is None else folder,
+        "expected_updated_at": row.updated_at.isoformat(),
+    }
+
+
 async def _token(session: AsyncSession, proposal_id: uuid.UUID) -> ProposalReviewToken:
     from sqlalchemy.orm import selectinload
 
@@ -197,10 +207,11 @@ async def test_edit_refuses_each_invalid_value_with_the_named_violation(
     before = await _row(session, proposal.id)
     snapshot = (before.proposed_filename, before.proposed_path, before.updated_at)
 
-    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": value, "facet": facet})
+    form = await _edit_form(session, proposal.id, **({"filename": value} if facet == "filename" else {"folder": value}))
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data=form)
 
     assert response.status_code == 400
-    assert named in response.json()["detail"]
+    assert named in response.json()["fields"]["filename" if facet == "filename" else "folder"]
     after = await _row(session, proposal.id)
     assert (after.proposed_filename, after.proposed_path, after.updated_at) == snapshot
 
@@ -209,21 +220,30 @@ async def test_edit_accepts_a_case_only_extension_change_and_an_alias(client: As
     flac = await _proposal(session)
     jpeg = await _proposal(session, source="cover.jpeg", proposed_filename="Cover.jpeg")
 
-    assert (await client.patch(f"/proposals/{flac.id}/edit", data={"proposed": "Artist - Live Set.FLAC", "facet": "filename"})).status_code == 200
-    assert (await client.patch(f"/proposals/{jpeg.id}/edit", data={"proposed": "Cover.jpg", "facet": "filename"})).status_code == 200
+    flac_form = await _edit_form(session, flac.id, filename="Artist - Live Set.FLAC")
+    jpeg_form = await _edit_form(session, jpeg.id, filename="Cover.jpg")
+    assert (await client.patch(f"/proposals/{flac.id}/edit", data=flac_form)).status_code == 200
+    assert (await client.patch(f"/proposals/{jpeg.id}/edit", data=jpeg_form)).status_code == 200
     assert (await _row(session, flac.id)).proposed_filename == "Artist - Live Set.FLAC"
     assert (await _row(session, jpeg.id)).proposed_filename == "Cover.jpg"
 
 
-async def test_edit_repairs_an_invalid_stored_row_one_facet_at_a_time(client: AsyncClient, session: AsyncSession) -> None:
+async def test_edit_repairs_an_invalid_stored_row_in_one_save(client: AsyncClient, session: AsyncSession) -> None:
+    """phaze-ijym2: Save checks the name AND the folder, so a stored row breaking both is repaired in one save.
+
+    Fixing only the name while the stored folder still breaks a rule is refused, naming the folder: an edit is
+    written whole or not at all.
+    """
     proposal = await _proposal(session, proposed_filename="Live.mp3", proposed_path=".phaze-quarantine/x")
 
-    fixed_name = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "Live.flac", "facet": "filename"})
-    assert fixed_name.status_code == 200
-    assert "Blocked:" in fixed_name.text  # the folder still breaks a rule, and the row says so
-    fixed_path = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "performances/artists/Artist", "facet": "path"})
-    assert fixed_path.status_code == 200
-    assert "Blocked:" not in fixed_path.text
+    name_only = await client.patch(f"/proposals/{proposal.id}/edit", data=await _edit_form(session, proposal.id, filename="Live.flac"))
+    assert name_only.status_code == 400
+    assert set(name_only.json()["fields"]) == {"folder"}
+    assert (await _row(session, proposal.id)).proposed_filename == "Live.mp3"
+    form = await _edit_form(session, proposal.id, filename="Live.flac", folder="performances/artists/Artist")
+    fixed = await client.patch(f"/proposals/{proposal.id}/edit", data=form)
+    assert fixed.status_code == 200
+    assert "Blocked:" not in fixed.text
 
     row = await _row(session, proposal.id)
     response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
@@ -232,7 +252,8 @@ async def test_edit_repairs_an_invalid_stored_row_one_facet_at_a_time(client: As
 
 
 async def test_edit_of_a_missing_proposal_is_404(client: AsyncClient) -> None:
-    response = await client.patch(f"/proposals/{uuid.uuid4()}/edit", data={"proposed": "x.flac", "facet": "filename"})
+    form = {"proposed_filename": "x.flac", "proposed_path": "", "expected_updated_at": "2026-01-01T00:00:00+00:00"}
+    response = await client.patch(f"/proposals/{uuid.uuid4()}/edit", data=form)
     assert response.status_code == 404
 
 
@@ -521,8 +542,9 @@ async def test_edit_of_a_row_deleted_after_the_destination_check_is_404(
     async def _gone(*_args: Any, **_kwargs: Any) -> None:
         return None
 
+    form = await _edit_form(session, proposal.id, filename="Artist - Fixed.flac")
     monkeypatch.setattr(proposals_router, "update_proposal_fields", _gone)
-    response = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "Artist - Fixed.flac", "facet": "filename"})
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data=form)
 
     assert response.status_code == 404
 

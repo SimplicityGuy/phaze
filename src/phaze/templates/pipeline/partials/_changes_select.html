@@ -1,0 +1,14 @@
+{# phaze-3n885: a Changes Review proposal row's bulk-selection checkbox, ONE definition for the page and the row swap.
+
+   It sits beside the row, outside _diff_row.html, so a row's own swap does not replace it. The page includes it with
+   `oob=false` (_changes_list.html); a row action's answer includes it with `oob=true`
+   (_changes_row_response.html), carrying the row's new review token and whether it can be selected now. A checkbox
+   that renders disabled drops its row from `selected`, so a row just approved, rejected or blocked can never ride
+   along in a later bulk submit or selected preview.
+
+   Context: pid, review_token, selectable, filename, oob. #}
+<input type="checkbox" id="changes-select-{{ pid }}" value="{{ review_token }}" name="review_tokens"{% if oob %} hx-swap-oob="true"{% endif %}
+       :checked="selected.includes('{{ pid }}')" @change="$event.target.checked ? selected.push('{{ pid }}') : selected = selected.filter(id => id !== '{{ pid }}'); sync()"
+       {% if not selectable %}disabled x-init="selected = selected.filter(id => id !== '{{ pid }}')"{% endif %}
+       class="mt-1 rounded border-gray-300 focus:ring-2 focus:ring-blue-500 disabled:opacity-40 dark:border-phaze-border"
+       aria-label="Select {{ filename }}" aria-describedby="changes-eligibility-{{ pid }}">

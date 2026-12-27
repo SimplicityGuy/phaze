@@ -41,6 +41,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import execution
 from tests._execute_capability import execute_capable_status
+from tests._execute_start import post_execute_start
 
 
 if TYPE_CHECKING:
@@ -192,7 +193,7 @@ async def test_multi_agent_dispatch_enqueues_per_chunk(
     for i in range(250):
         await _seed_approved_proposal(session, agent_id="agent-c", path_suffix=f"c-{i:04d}")
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200, response.text
 
     # 4 sub-jobs total: 1 (agent-a) + 2 (agent-b) + 1 (agent-c)
@@ -235,7 +236,7 @@ async def test_dispatch_summary_in_redis_hash(
     for i in range(7):
         await _seed_approved_proposal(session, agent_id="agent-b", path_suffix=f"b-{i}")
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200, response.text
 
     # Address the exec:{batch_id} key DIRECTLY via the batch id this dispatch minted, rather than
@@ -303,7 +304,7 @@ async def test_dispatch_logs_info_line(
     # ``configure_logging``, so an INFO record needs its logger named here; in production the root
     # level is INFO and this line emits regardless of which module logs it.
     with caplog.at_level(logging.INFO, logger="phaze.services.execution_dispatch_protocol"):
-        response = await ac.post("/execution/start")
+        response = await post_execute_start(ac, session)
     assert response.status_code == 200
 
     messages = "\n".join(r.getMessage() for r in caplog.records)
@@ -328,7 +329,7 @@ async def test_revoked_agent_renders_banner(
     await _seed_approved_proposal(session, agent_id="agent-ok", path_suffix="ok-1")
     await _seed_approved_proposal(session, agent_id="agent-revoked", path_suffix="rev-1")
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200, response.text
     assert "Some proposals skipped" in response.text
     assert "bg-orange-50" in response.text
@@ -348,7 +349,7 @@ async def test_empty_dispatch_card_has_no_sse_connect(
     await _seed_agent(session, agent_id="agent-revoked", revoked=True)
     await _seed_approved_proposal(session, agent_id="agent-revoked", path_suffix="rev-1")
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200, response.text
     # The card renders the empty state...
     assert "No approved proposals to execute." in response.text
@@ -374,7 +375,7 @@ async def test_second_dispatch_rejected_while_active(
         await _seed_approved_proposal(session, agent_id="agent-a", path_suffix=f"a-{i}")
 
     # First dispatch claims the sentinel and enqueues the sub-job.
-    first = await ac.post("/execution/start")
+    first = await post_execute_start(ac, session)
     assert first.status_code == 200, first.text
     assert mock_router.enqueue_for_agent.await_count == 1
     active_batch_id = await redis_client.get(execution.ACTIVE_DISPATCH_KEY)
@@ -382,7 +383,7 @@ async def test_second_dispatch_rejected_while_active(
 
     # The proposals are still APPROVED (no worker has run), so a second POST would re-select and
     # double-dispatch them -- but the sentinel is held, so it must be refused instead.
-    second = await ac.post("/execution/start")
+    second = await post_execute_start(ac, session)
     assert second.status_code == 200, second.text
     # phaze-2tsw9: the refusal must RE-ATTACH to the batch that is actually running (same
     # batch_id, live sse-connect) rather than render a dead-end alert that evicts the caller's
@@ -426,7 +427,7 @@ async def test_undispatched_agent_reaches_terminal_pill(
 
     mock_router.enqueue_for_agent = AsyncMock(side_effect=_enqueue)
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200, response.text
     batch_id = None
     for call in mock_router.enqueue_for_agent.await_args_list:
@@ -541,7 +542,7 @@ async def test_collision_short_circuits_dispatch(
     # the environment, not of the collision path under test.
     keys_before = {k async for k in redis_client.scan_iter(match="exec:*", count=100)}
 
-    response = await ac.post("/execution/start")
+    response = await post_execute_start(ac, session)
     assert response.status_code == 200
     # Collision-block content (not the progress card).
     assert "Path collisions detected" in response.text

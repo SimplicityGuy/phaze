@@ -15,7 +15,7 @@ import pytest
 from phaze.models.proposal import ProposalStatus
 from phaze.services import review
 from tests.review.capabilities.tag_write.test_degrade import _seed_applied_tagwrite_file
-from tests.review.services.test_review_refactor_parity import _load_old_review_module, _strip_added_stats
+from tests.review.services.test_review_refactor_parity import _load_old_review_module
 
 
 if TYPE_CHECKING:
@@ -58,21 +58,32 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert all(row["violations"] == [] for row in actual.rows)
     # phaze-lolyg: no seeded file is set aside, so the additive set-aside note is None on every row.
     assert all(row["set_aside"] is None for row in actual.rows)
-    original_rows = [{key: value for key, value in row.items() if key not in {"other_warnings", "violations", "set_aside"}} for row in actual.rows]
-    assert actual._replace(rows=original_rows, stats=_strip_added_stats(actual.stats)) == expected
+    original_rows = [
+        {
+            key: value
+            for key, value in row.items()
+            if key not in {"other_warnings", "violations", "set_aside", "reason", "extension_change", "destination_display", "scan_root"}
+        }
+        for row in actual.rows
+    ]
+    # phaze-mt925: the baseline's Approved was approved + executing + executed; those are now two terms.
+    assert actual.stats is not None and expected.stats is not None
+    assert (actual.stats.all, actual.stats.needs_review, actual.stats.approved + actual.stats.executed) == tuple(expected.stats)[:3]
+    assert (actual.stats.blocked, actual.stats.rejected) == tuple(expected.stats)[3:]
+    # phaze-lolyg: the stats' set_aside field is additive and zero here (no seeded copy is set aside).
+    assert actual.stats.set_aside == 0, actual.stats
+    assert actual._replace(rows=original_rows, stats=None) == expected._replace(stats=None)
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
     absent_page = await review.get_changes_review_page(session, status="needs_review", page=1, page_size=1)
     assert absent_page.rows[0]["id"] == absent.id
-    assert absent_page.rows[0]["other_warnings"] == [
-        "No destination change; the file will be renamed in its current directory.",
-        "Operator-visible reason.",
-    ]
+    # phaze-5xnfk: the reason is its own field ("Why"), never a warning.
+    assert absent_page.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     assert absent_page.rows[0]["warnings"] == [
         "Confidence unavailable; individual review required.",
         "No destination change; the file will be renamed in its current directory.",
-        "Operator-visible reason.",
     ]
+    assert absent_page.rows[0]["reason"] == "Operator-visible reason."
 
 
 @pytest.mark.asyncio
@@ -155,12 +166,22 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
     expected = await getattr(baseline_review, reader)(expected_probe, **kwargs)
     actual = await getattr(review, reader)(actual_probe, **kwargs)
 
+    if reader == "get_changes_review_page":
+        # phaze-3n885 changed this on purpose: a failed read's counts are unknown (None, shown as a dash), not zeros.
+        assert tuple(expected.stats) == (0, 0, 0, 0, 0)  # the baseline reads zeros in its five-field stats
+        expected = expected._replace(stats=None)
+    if reader == "get_tagwrite_review_page":
+        # phaze-3n885: likewise the tag queue -- unknown, never an empty queue counted as "0 tag decisions".
+        assert expected == review.TagwriteReviewPage(rows=[], partial=False)
+        expected = None
+
     if reader in _DEGRADE_RESULT_CHANGED_SINCE_BASELINE:
         # phaze-c38fj changed these two on purpose: a failed read is unknown (None, shown as a dash),
         # not an empty list the workspace showed as "nothing here". The transaction shape is unchanged.
         assert expected == []
         expected = _DEGRADE_RESULT_CHANGED_SINCE_BASELINE[reader]
     if reader == "get_changes_review_page":
-        actual = actual._replace(stats=_strip_added_stats(actual.stats))  # phaze-lolyg's additive field, checked zero
+        # phaze-3n885: a failed read's stats are None on the new side too, so phaze-lolyg's additive set_aside has nothing to strip.
+        assert actual.stats is None
     assert actual == expected
     assert expected_probe.begin_nested_calls == actual_probe.begin_nested_calls == 1

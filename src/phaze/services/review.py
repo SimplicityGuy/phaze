@@ -21,6 +21,7 @@ from phaze.services.proposal_queries import (
     proposal_review_digest,
 )
 from phaze.services.review_changes import (
+    ChangesFilePage,
     ChangesReviewPage,
     ChangesReviewStats,
     PendingProposalRows,
@@ -49,6 +50,8 @@ from phaze.services.tag_proposal import compute_proposed_tags
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from phaze.routers.column_sort import SortState
@@ -80,7 +83,10 @@ __all__ = [
     "build_dupe_group_card",
     "count_cue_review_candidates",
     "dedupe_subcount_text",
+    "get_changes_file_page",
+    "get_changes_group_counts",
     "get_changes_review_page",
+    "get_changes_review_stats",
     "get_cue_review_cards",
     "get_dedupe_groups",
     "get_pending_proposal_rows",
@@ -139,9 +145,40 @@ async def get_changes_review_page(
     page: int,
     page_size: int,
     threshold: int = 90,
+    search: str = "",
+    sort: SortState | None = None,
+    group_by_folder: bool = False,
 ) -> ChangesReviewPage:
-    """Return atomic filename/destination decisions under the canonical review vocabulary."""
-    return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold)
+    """Return atomic filename/destination decisions under the canonical review vocabulary.
+
+    ``search`` and ``sort`` (phaze-p0iy7) are passed on only when set, so a reader written before them still fits.
+    """
+    extra: dict[str, Any] = {}
+    if search:
+        extra["search"] = search
+    if sort is not None:
+        extra["sort"] = sort
+    if group_by_folder:
+        extra["group_by_folder"] = True
+    return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold, **extra)
+
+
+async def get_changes_review_stats(session: AsyncSession, *, search: str = "") -> ChangesReviewStats | None:
+    """Return the Changes Review status counts, or ``None`` when the read failed (unknown, not zero).
+
+    With ``search`` (phaze-p0iy7), the counts of the rows matching it.
+    """
+    return await _changes_reader().get_changes_review_stats(session, search=search)
+
+
+async def get_changes_file_page(session: AsyncSession, raw_file_id: str, *, threshold: int = 90) -> ChangesFilePage:
+    """Return the proposal ``/s/rename?file=<id>`` shows, or the plain reason there is none (phaze-0dt94)."""
+    return await _changes_reader().get_changes_file_page(session, raw_file_id, threshold=threshold)
+
+
+async def get_changes_group_counts(session: AsyncSession, *, status: str, search: str, digests: Collection[str]) -> dict[str, int] | None:
+    """Return ``{digest: rows}`` of each named folder under the tab and search, in one query (phaze-0dt94)."""
+    return await _changes_reader().get_changes_group_counts(session, status=status, search=search, digests=digests)
 
 
 async def get_pending_proposal_rows(session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:
@@ -179,14 +216,18 @@ async def get_proposal_workspace_page(
     )
 
 
-async def get_tagwrite_review_page(session: AsyncSession) -> TagwriteReviewPage:
-    """Return the bounded Tag-write review page and its partial-result flag."""
+async def get_tagwrite_review_page(session: AsyncSession) -> TagwriteReviewPage | None:
+    """Return the bounded Tag-write review page and its partial-result flag, or ``None`` when the read failed."""
     return await _tagwrite_reader().get_tagwrite_review_page(session)
 
 
 async def get_tagwrite_review_rows(session: AsyncSession) -> list[dict[str, Any]]:
-    """Rows-only view retained for callers that predate the page honesty flag."""
-    return (await get_tagwrite_review_page(session)).rows
+    """Rows-only view retained for callers that predate the page honesty flag.
+
+    A failed read (``None``, phaze-3n885) is an empty list here: these callers list rows and never claim a count.
+    """
+    page = await get_tagwrite_review_page(session)
+    return [] if page is None else page.rows
 
 
 async def get_dedupe_groups(

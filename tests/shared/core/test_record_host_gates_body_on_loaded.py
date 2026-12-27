@@ -6,7 +6,7 @@ the Alpine ``record:open`` dispatch. That dispatch always wins the race against 
 target -- so between ``open = true`` and the fetch landing, the panel displayed whatever the
 PREVIOUS open left in ``#record-body``: the old file's heading, its per-stage force-skip
 dialogs, and its "Changes needing review for this file" box with live, clickable
-``approve_url``/``skip_url`` buttons wired to the OLD file's proposal ids.
+``approve_url``/``reject_url`` buttons wired to the OLD file's proposal ids.
 
 The fix gates ``#record-body`` on a ``loaded`` flag: ``show()`` resets it to ``false`` (showing a
 skeleton instead of stale content) and only the after-swap handler -- which only runs once THIS

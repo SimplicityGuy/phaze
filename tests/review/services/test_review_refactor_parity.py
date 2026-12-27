@@ -194,18 +194,11 @@ _ADDED_SINCE_PRE_REFACTOR = {
     "violations",
     "llm_model",
     "set_aside",
-}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg
-
-
-def _strip_added_stats(stats: tuple[int, ...]) -> tuple[int, ...]:
-    """The new ``ChangesReviewStats`` without the field phaze-lolyg appended, after checking it is zero.
-
-    phaze-lolyg adds ``set_aside`` (rows for a copy set aside on the Duplicates page, counted apart from
-    the tabs) as the LAST field. No parity fixture seeds a set-aside copy, so it must be 0 here; the
-    remaining fields are compared with the same raw ``==`` as before.
-    """
-    assert stats.set_aside == 0, stats  # type: ignore[attr-defined]
-    return tuple(stats)[:-1]
+    "reason",
+    "extension_change",
+    "destination_display",
+    "scan_root",
+}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg; phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -241,7 +234,17 @@ async def test_changes_review_page_parity(
     old_page = await old_review.get_changes_review_page(session, status="all", page=1, page_size=25)
     new_page = await new_review.get_changes_review_page(session, status="all", page=1, page_size=25)
 
-    assert old_page.stats == _strip_added_stats(new_page.stats)
+    # phaze-mt925: the pre-refactor Approved was approved + executing + executed; those are now two terms.
+    assert new_page.stats is not None
+    # phaze-lolyg: set_aside is the field the new stats add after the five the old ones had; nothing here is set aside.
+    assert new_page.stats.set_aside == 0, new_page.stats
+    assert tuple(old_page.stats) == (
+        new_page.stats.all,
+        new_page.stats.needs_review,
+        new_page.stats.approved + new_page.stats.executed,
+        new_page.stats.blocked,
+        new_page.stats.rejected,
+    )
     assert old_page.pagination == new_page.pagination
     # phaze-lolyg: no seeded file is set aside, so no row carries a set-aside note.
     assert all(row["set_aside"] is None for row in new_page.rows)
@@ -251,7 +254,9 @@ async def test_changes_review_page_parity(
     assert all(row["other_warnings"] == ["No destination change; the file will be renamed in its current directory."] for row in new_page.rows)
     # phaze-vecbf: every seeded destination is valid, so no row carries a violation.
     assert all(row["violations"] == [] for row in new_page.rows)
-    assert _rekey(old_page.rows) == _strip_added(new_page.rows)
+    # phaze-mt925: an executed row's bucket is now "executed", where the pre-refactor module filed it under "approved".
+    new_rows = [{**row, "status": "approved" if row["status"] == "executed" else row["status"]} for row in _strip_added(new_page.rows)]
+    assert _rekey(old_page.rows) == new_rows
 
 
 @pytest.mark.asyncio

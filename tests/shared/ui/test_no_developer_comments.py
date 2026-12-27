@@ -30,12 +30,6 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
 
-# phaze-j4u70: ``_changes_list.html`` belongs to the Changes Review work on the other epic (phaze-0jm27), which turns these
-# two comments into Jinja comments. Until that epic and this one meet, /s/rename still renders them. They are exempted by
-# their opening text, ``test_the_exemption_still_matches_something`` fails the moment neither is found, and the fix is then
-# to delete ``_CHANGES_REVIEW_EXEMPTION`` and this comment, not to widen it.
-_CHANGES_REVIEW_EXEMPTION = ("phaze-tckiy: #changes-bulk-form declares no method/action", "phaze-5i74w: no method/action here either")
-
 _PLURAL = re.compile(r"\w\((?:s|es)\)")
 _STRING = re.compile(r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`""")
 _JS_COMMENT = re.compile(r"//|/\*")
@@ -75,15 +69,12 @@ def _alpine_comments(html: str) -> list[str]:
     return found
 
 
-def _developer_comments(html: str) -> tuple[list[str], list[str]]:
-    """(offending comments, exempted comments)."""
-    offenders: list[str] = []
-    exempt: list[str] = []
-    for comment in _html_comments(html):
-        (exempt if comment.startswith(_CHANGES_REVIEW_EXEMPTION) else offenders).append(comment[:90])
+def _developer_comments(html: str) -> list[str]:
+    """Every developer comment in ``html``: HTML comments, inline-script comments and Alpine attribute comments."""
+    offenders = [comment[:90] for comment in _html_comments(html)]
     offenders.extend(_script_comments(html))
     offenders.extend(_alpine_comments(html))
-    return offenders, exempt
+    return offenders
 
 
 def _visible_copy(html: str) -> str:
@@ -152,31 +143,25 @@ async def _pages(client: AsyncClient, populated: dict) -> dict[str, str]:  # typ
 async def test_no_page_response_carries_a_developer_comment_or_a_plural_marker(client: AsyncClient, populated: dict) -> None:  # type: ignore[type-arg]
     bodies = await _pages(client, populated)
     assert len(bodies) > 40, "the guard must reach the stages AND the fragments they poll"
-    comments = {label: found for label, body in bodies.items() if (found := _developer_comments(body)[0])}
+    comments = {label: found for label, body in bodies.items() if (found := _developer_comments(body))}
     assert not comments, f"developer comments reach the browser: {comments}"
     plurals = {label: m.group(0) for label, body in bodies.items() if (m := _PLURAL.search(_visible_copy(body)))}
     assert not plurals, f"'(s)' plurals in rendered text: {plurals}"
 
 
-@pytest.mark.asyncio
-async def test_the_exemption_still_matches_something(client: AsyncClient, populated: dict) -> None:  # type: ignore[type-arg]
-    """When the Changes Review comments are gone, this fails: delete ``_CHANGES_REVIEW_EXEMPTION`` then."""
-    bodies = await _pages(client, populated)
-    assert any(_developer_comments(body)[1] for body in bodies.values()), "exemption matches nothing: remove _CHANGES_REVIEW_EXEMPTION"
-
-
-def test_the_extractor_sees_html_and_script_comments_and_ignores_urls_and_exempt_text() -> None:
+def test_the_extractor_sees_html_and_script_comments_and_ignores_urls() -> None:
     html = (
         "<p>x</p><!-- phaze-abc: builder note --><!-- phaze-5i74w: no method/action here either, and more -->"
         "<script>const u = 'https://example.test/a'; // note\n/* block */ run();</script>"
         '<script type="application/json">{"u": "a//b"}</script><script src="/x.js"></script>'
     )
-    offenders, exempt = _developer_comments(html)
+    offenders = _developer_comments(html)
     assert any("builder note" in o for o in offenders)
+    # phaze-hlvrl.5: the epics have met, so the Changes Review comments are no longer exempt; one is caught like any other.
+    assert any(o.startswith("phaze-5i74w: no method/action here either") for o in offenders)
     assert any("note" in o and "run" not in o for o in offenders)
     assert any("block" in o for o in offenders)
     assert not any("example.test" in o or "a//b" in o for o in offenders)
-    assert len(exempt) == 1
     assert _PLURAL.search("1 file(s)")
     assert not _PLURAL.search("http(s) is fine?".replace("(s)", ""))
 
@@ -204,7 +189,7 @@ async def test_a_comment_planted_in_a_row_partial_is_caught(client: AsyncClient,
     finally:
         monkeypatch.undo()
         clear_caches()  # the planted compile must not outlive this test
-    assert any("planted builder note" in o for body in bodies.values() for o in _developer_comments(body)[0])
+    assert any("planted builder note" in o for body in bodies.values() for o in _developer_comments(body))
 
 
 def test_the_attribute_checks_catch_a_planted_plural_and_a_planted_alpine_comment() -> None:
@@ -213,8 +198,8 @@ def test_the_attribute_checks_catch_a_planted_plural_and_a_planted_alpine_commen
         assert _PLURAL.search(_visible_copy(f'<p {attr}="Remove 3 file(s)?">x</p>')), attr
     assert not _PLURAL.search(_visible_copy('<p class="file(s)" data-other="file(s)">3 files</p>'))
     for attr in ("x-data", "x-init", "x-effect", "x-on:click", "@click", ":class"):
-        offenders, _ = _developer_comments(f'<p {attr}="go()  // builder note\n">x</p>')
+        offenders = _developer_comments(f'<p {attr}="go()  // builder note\n">x</p>')
         assert any("builder note" in o for o in offenders), attr
-    offenders, _ = _developer_comments('<p x-data="{ u: \'https://example.test/a\' }" @click="go() /* note */">x</p>')
+    offenders = _developer_comments('<p x-data="{ u: \'https://example.test/a\' }" @click="go() /* note */">x</p>')
     assert any("note" in o for o in offenders)
     assert not any("example.test" in o for o in offenders)

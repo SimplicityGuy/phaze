@@ -182,6 +182,9 @@ class PreflightExclusion:
     # fall back on. The dishonest alternative was reporting the cap as a total, which on this screen
     # is a wrong number on the last thing an operator reads before an irreversible batch.
     at_least: bool = False
+    # phaze-jl62i: True when the read behind ``count`` FAILED. ``count`` is then 0 only because the field needs a number; the row still
+    # renders, with a dash and "could not be read", so an unreadable count never reads as "nothing here".
+    unknown: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +212,9 @@ class ExecutionPreflight:
     # phaze-lolyg: approved rows the dispatch leaves unclaimed because the copy was set aside on the
     # Duplicates page. Also an exception row (key "set_aside"), so it is in ``excluded_total``.
     skipped_set_aside: int = 0
+    # phaze-np6nr: the version of the selection ``files`` was built from. The confirm dialog posts it, and the claim refuses when the
+    # selection no longer has it (services/execution_dispatch.claim_listed_selection).
+    selection_version: str = ""
 
     @property
     def excluded_total(self) -> int:
@@ -230,10 +236,10 @@ async def get_execution_preflight(
     *,
     pending: int,
     rejected: int,
-    tagwrite_pending: int = 0,
+    tagwrite_pending: int | None = 0,
     tagwrite_pending_at_least: bool = False,
     dedupe_pending: int = 0,
-    cue_pending: int = 0,
+    cue_pending: int | None = 0,
 ) -> ExecutionPreflight:
     """Assemble the Execute preflight manifest. Read-only; no enqueue, no commit, no Redis.
 
@@ -245,6 +251,14 @@ async def get_execution_preflight(
     default to 0 so a caller that cannot cheaply obtain them degrades to omitting the row rather
     than reporting a confident zero it did not measure.
 
+    ``tagwrite_pending`` and ``cue_pending`` may be ``None`` (phaze-jl62i): the read failed, so the count is UNKNOWN, which is not 0. The
+    row is kept, marked ``unknown``, and rendered as a dash with "could not be read". Neither count decides what moves (both are adjacent
+    work this control does not dispatch), so Execute stays available; the page just never says "nothing excluded" over a failed read.
+
+    The listing (``files``) is the set approved when this was built. ``selection_version`` is that set's version: the confirm dialog
+    posts it, and a click after any approval, edit, undo or agent change that alters the set claims nothing and shows the new list
+    (phaze-np6nr).
+
     ``tagwrite_pending_at_least`` extends that same honesty rule to the other end of the range
     (phaze-tzy6s.17). A caller whose count is a saturated cap rather than a total passes True, and the
     row renders "N+". A caller that reported a capped read's length as a total would satisfy the letter
@@ -253,7 +267,8 @@ async def get_execution_preflight(
     """
     # Ordered to match start_execution: collisions gate everything, so they are read first.
     conflicts = await detect_collisions(session)
-    groups, invalid_rows, upgrade_counts, set_aside_rows = await get_approved_dispatch_selection(session)
+    selection = await get_approved_dispatch_selection(session)
+    groups, invalid_rows, upgrade_counts, set_aside_rows = selection.groups, selection.invalid, selection.awaiting_upgrade, selection.set_aside
     skipped_revoked = await count_revoked_skipped_proposals(session)
     awaiting_upgrade = await _resolve_upgrade_agents(session, upgrade_counts)
 
@@ -365,6 +380,7 @@ async def get_execution_preflight(
         skipped_invalid=len(invalid_rows),
         awaiting_upgrade=awaiting_upgrade,
         skipped_set_aside=len(set_aside_rows),
+        selection_version=selection.version,
     )
 
 
@@ -402,9 +418,9 @@ def _build_work_rows(
     skipped_revoked: int,
     pending: int,
     rejected: int,
-    tagwrite_pending: int,
+    tagwrite_pending: int | None,
     dedupe_pending: int,
-    cue_pending: int,
+    cue_pending: int | None,
     tagwrite_pending_at_least: bool = False,
     skipped_invalid: int = 0,
     awaiting_upgrade: Sequence[PreflightUpgradeAgent] = (),
@@ -475,14 +491,15 @@ def _build_work_rows(
         PreflightExclusion(
             key="tagwrite",
             label="Tag writes",
-            count=tagwrite_pending,
+            count=tagwrite_pending or 0,
             reason=(
                 "Tag writes are authorized and dispatched separately; this control does not run them."
                 + (" At least this many — the queue scan is capped, so the real number may be higher." if tagwrite_pending_at_least else "")
             ),
             next_action="Dispatch them from the Tag Changes section of Changes Review.",
             blocking=False,
-            at_least=tagwrite_pending_at_least,
+            at_least=tagwrite_pending_at_least and tagwrite_pending is not None,
+            unknown=tagwrite_pending is None,
         ),
         PreflightExclusion(
             key="dedupe",
@@ -495,13 +512,14 @@ def _build_work_rows(
         PreflightExclusion(
             key="cue",
             label="Cue sheets",
-            count=cue_pending,
+            count=cue_pending or 0,
             reason="Cue sheets are generated artifacts, not file operations, and are written on their own stage.",
             next_action="Generate them in Cue sheets.",
             blocking=False,
+            unknown=cue_pending is None,
         ),
     ]
-    return [exclusion for exclusion in candidates if exclusion.count > 0]
+    return [exclusion for exclusion in candidates if exclusion.count > 0 or exclusion.unknown]
 
 
 async def _resolve_agent_names(session: AsyncSession, agent_ids: list[str]) -> dict[str, str]:

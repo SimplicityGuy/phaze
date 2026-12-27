@@ -39,6 +39,7 @@ from phaze.services.pipeline import get_stage_progress
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review_changes import _REVIEW_STATUS_FOR, _build_changes_review_row, _changes_review_stats
 from tests._execute_capability import execute_capable_status
+from tests._execute_start import post_execute_start
 from tests._queue_fakes import install_fake_queues
 from tests._same_origin import SAME_ORIGIN_HEADERS
 
@@ -170,8 +171,8 @@ def test_the_operator_from_sets_are_unchanged_and_exclude_executing() -> None:
 # Acceptance: after a dispatch, undo / edit / reject are refused and the row is unchanged
 
 
-async def _dispatch(client: AsyncClient) -> str:
-    response = await client.post("/execution/start")
+async def _dispatch(client: AsyncClient, session: AsyncSession) -> str:
+    response = await post_execute_start(client, session)
     assert response.status_code == 200, response.text
     return response.text
 
@@ -183,7 +184,7 @@ async def test_undo_edit_and_reject_are_refused_on_a_dispatched_proposal_and_lea
     await _agent(session)
     proposal = await _proposal(session)
 
-    body = await _dispatch(client)
+    body = await _dispatch(client, session)
     assert "Dispatched 1 proposal" in body
     assert enqueue.await_count == 1
     claimed = await _row(session, proposal.id)
@@ -195,8 +196,12 @@ async def test_undo_edit_and_reject_are_refused_on_a_dispatched_proposal_and_lea
     token = {"expected_updated_at": claimed.updated_at.isoformat()}
 
     undo = await client.patch(f"/proposals/{proposal.id}/undo", data=token)
-    edit = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "JUDGE EDITED NAME.mp3", "facet": "filename"})
-    edit_path = await client.patch(f"/proposals/{proposal.id}/edit", data={"proposed": "elsewhere/Unreviewed", "facet": "path"})
+    edit = await client.patch(
+        f"/proposals/{proposal.id}/edit", data={"proposed_filename": "JUDGE EDITED NAME.mp3", "proposed_path": claimed.proposed_path or "", **token}
+    )
+    edit_path = await client.patch(
+        f"/proposals/{proposal.id}/edit", data={"proposed_filename": claimed.proposed_filename, "proposed_path": "elsewhere/Unreviewed", **token}
+    )
     reject = await client.patch(f"/proposals/{proposal.id}/reject", data=token)
 
     assert [undo.status_code, edit.status_code, edit_path.status_code, reject.status_code] == [409, 409, 409, 409]
@@ -209,7 +214,7 @@ async def test_bulk_undo_skips_a_claimed_row_and_still_reverts_an_unclaimed_one(
     client, _enqueue = app_client
     await _agent(session)
     claimed = await _proposal(session)
-    await _dispatch(client)
+    await _dispatch(client, session)
     # Approved AFTER the dispatch, so this one is not in the batch: the control that bulk undo still works.
     unclaimed = await _proposal(session)
     # Read each row's fields before the next _row() expires it.
@@ -235,10 +240,10 @@ async def test_a_refused_start_releases_every_row_it_claimed(app_client: tuple[A
     client, enqueue = app_client
     await _agent(session)
     first = await _proposal(session)
-    await _dispatch(client)  # holds the single-dispatch sentinel; its job never reports
+    await _dispatch(client, session)  # holds the single-dispatch sentinel; its job never reports
     later = [await _proposal(session), await _proposal(session)]
 
-    body = await _dispatch(client)
+    body = await _dispatch(client, session)
 
     assert enqueue.await_count == 1, "the refused start enqueued nothing"
     assert "/execution/progress/" in body, "the refusal re-attaches to the running batch (phaze-2tsw9)"
@@ -255,7 +260,7 @@ async def test_a_start_whose_chunk_never_enqueues_releases_every_row(app_client:
     proposals = [await _proposal(session), await _proposal(session), await _proposal(session, agent_id="agent-b")]
     enqueue.side_effect = RuntimeError("broker refused before the connection was live")
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     assert enqueue.await_count == 2
     for proposal in proposals:
@@ -276,7 +281,7 @@ async def test_a_partial_start_releases_only_the_chunk_that_never_enqueued(app_c
 
     enqueue.side_effect = _enqueue
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     assert (await _row(session, sent.id)).status == ProposalStatus.EXECUTING
     row = await _row(session, unsent.id)
@@ -290,7 +295,7 @@ async def test_an_ambiguous_enqueue_leaves_its_rows_claimed(app_client: tuple[As
     proposal = await _proposal(session)
     enqueue.side_effect = AmbiguousEnqueueError("connection dropped after the INSERT was sent")
 
-    await _dispatch(client)
+    await _dispatch(client, session)
 
     row = await _row(session, proposal.id)
     assert row.status == ProposalStatus.EXECUTING
@@ -398,8 +403,9 @@ async def test_proposal_stats_sum_to_total_and_the_execute_total_counts_executin
     assert stats.pending + stats.approved + stats.executing + stats.executed + stats.rejected + stats.failed == stats.total == 7
     assert stats.approved == 1, "approved stays 'still to dispatch': a claimed row has left it"
     assert progress["execute"]["total"] == 3, "one approved file + two executing files"
-    assert review.needs_review + review.approved + review.blocked + review.rejected == review.all == 7
-    assert review.approved == 4, "Changes Review's Approved covers approved, executing and executed"
+    assert review.needs_review + review.approved + review.executed + review.blocked + review.rejected == review.all == 7
+    assert review.approved == stats.approved == 1, "Changes Review's Approved is the Execute page's approved count (phaze-mt925)"
+    assert review.executed == stats.executing + stats.executed == 3, "executing and executed rows have their own tab"
 
 
 # Acceptance: no status falls through to a default mapping
@@ -412,8 +418,8 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
     expected_bucket = {
         ProposalStatus.PENDING: "needs_review",
         ProposalStatus.APPROVED: "approved",
-        ProposalStatus.EXECUTING: "approved",
-        ProposalStatus.EXECUTED: "approved",
+        ProposalStatus.EXECUTING: "executed",
+        ProposalStatus.EXECUTED: "executed",
         ProposalStatus.FAILED: "blocked",
         ProposalStatus.REJECTED: "rejected",
     }[status]
@@ -430,7 +436,7 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
     )
     row = _build_changes_review_row(proposal, set(), lambda _p: "digest")  # type: ignore[arg-type]
     assert row["status"] == expected_bucket
-    assert _ROW_STATE_FOR_STATUS[status] == {ProposalStatus.REJECTED: "skipped"}.get(status, status.value)
+    assert _ROW_STATE_FOR_STATUS[status] == {ProposalStatus.REJECTED: "rejected"}.get(status, status.value)
 
 
 async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review(
@@ -439,9 +445,9 @@ async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review
     client, _enqueue = app_client
     await _agent(session)
     proposal = await _proposal(session)
-    await _dispatch(client)
+    await _dispatch(client, session)
 
-    response = await client.get("/s/rename?status=approved", headers={"HX-Request": "true"})
+    response = await client.get("/s/rename?status=executed", headers={"HX-Request": "true"})
 
     assert response.status_code == 200, response.text
     start = response.text.index(f'id="rename-row-{proposal.id}"')
@@ -449,3 +455,41 @@ async def test_a_claimed_row_renders_as_executing_with_no_undo_in_changes_review
     row_html = response.text[start : following if following != -1 else len(response.text)]
     assert "executing …" in row_html
     assert 'data-review-action="undo"' not in row_html
+
+
+# phaze-mt925: Changes Review's Approved is the Execute page's Approved metric
+
+
+def test_every_proposal_status_is_under_exactly_one_non_all_tab() -> None:
+    """The enum, not a hand-typed list: a status added without a tab fails here (the import-time guard in review_changes fails first)."""
+    from phaze.services.review_changes import _CHANGES_STATUS_MAP, CHANGES_TAB_KEYS
+
+    homes = [tab for status in ProposalStatus for tab, statuses in _CHANGES_STATUS_MAP.items() if status in statuses]
+    assert len(homes) == len(list(ProposalStatus)), "a status sits under no tab, or under more than one"
+    assert {tab: [s.value for s in statuses] for tab, statuses in _CHANGES_STATUS_MAP.items()}["executed"] == ["executing", "executed"]
+    assert ("all", *_CHANGES_STATUS_MAP) == CHANGES_TAB_KEYS, "the tab list the page, the counts refresh and the bulk preview share"
+
+
+async def test_approved_equals_the_execute_pages_approved_metric_not_its_ready_count(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession
+) -> None:
+    """Execute shows Approved (every persisted ``approved`` row) and a smaller ready count (what a batch would run); Review's Approved is the former."""
+    import re
+
+    client, _enqueue = app_client
+    await _agent(session)
+    await _agent(session, "agent-revoked", revoked=True)
+    await _proposal(session)  # ready
+    await _proposal(session, proposed_filename="bad/name.mp3")  # approved, but breaks a filename rule: Execute will not run it
+    await _proposal(session, agent_id="agent-revoked")  # approved, on a revoked agent: excluded from the batch
+    await _proposal(session, status=ProposalStatus.EXECUTING)
+    await _proposal(session, status=ProposalStatus.EXECUTED)
+
+    apply_html = (await client.get("/s/apply", headers={"HX-Request": "true"})).text
+    metric = re.search(r"<dt[^>]*>\s*Approved\s*</dt>\s*<dd[^>]*>\s*([\d,]+)\s*</dd>", apply_html)
+    assert metric is not None, "Execute's Approved metric did not render"
+    review = await _changes_review_stats(session)
+    assert int(metric.group(1).replace(",", "")) == review.approved == 3
+    assert review.executed == 2
+    ready = re.search(r"Execute ([\d,]+) approved operation", apply_html)
+    assert ready is not None and int(ready.group(1)) < review.approved, "the ready count is a different, smaller number"

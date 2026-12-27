@@ -1,0 +1,13 @@
+{# phaze-0dt94: one folder's heading in the grouped list. A real <h3> (under the list's <h2>), so a screen reader can jump
+   from folder to folder. It is NOT a [data-review-row], so J/K, A, S and Z never land on it.
+   `head` is stage_context._group_heads. The label is the folder as the rows show it (root + folder), escaped by Jinja; a
+   rename in place has its own plain heading. Two stored folders that only LOOK alike (a composed and a decomposed accent)
+   are two headings: stored data is not normalized here.
+   The count is the WHOLE folder under the current tab and search. Its span is refreshed out of band by the live counts
+   (_changes_counts.html) by `data-group-digest`, a short hash of the folder: the name is never put in a URL.
+   A count that reaches 0 while the rows are still on screen reads "0 decisions", as the tab chips do. #}
+<h3 id="changes-group-{{ head.digest }}" data-changes-group data-group-digest="{{ head.digest }}" class="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-gray-200 bg-gray-50 px-4 py-2 text-sm font-semibold dark:border-phaze-border dark:bg-white/[0.03]">
+    <span class="min-w-0 break-all {% if head.in_place %}text-muted{% endif %}" data-group-label>{{ head.label }}</span>
+    {% if head.count is not none %}<span id="changes-group-count-{{ head.digest }}" data-group-count class="text-xs font-normal text-muted">{{ head.count | count_noun("decision") }}</span>{% endif %}
+    {% if head.continued_from or head.continues %}<span data-group-split class="text-xs font-normal text-muted">{{ head.shown }} on this page{% if head.continued_from %} · continued from the previous page{% endif %}{% if head.continues %} · continues on the next page{% endif %}</span>{% endif %}
+</h3>

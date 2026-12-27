@@ -394,7 +394,18 @@ async def test_every_count_agrees_with_its_list_on_a_mixed_data_set(session: Asy
 
     changes = await _changes_review_stats(session)
     # The rail's "needs your attention" numbers never count a set-aside row.
-    assert (changes.needs_review, changes.approved, changes.blocked, changes.rejected, changes.set_aside, changes.all) == (1, 3, 1, 1, 2, 8)
+    # phaze-mt925 (the other epic): executing and executed rows are their own tab, "Moving or moved"; a set-aside copy in
+    # either status keeps that tab, because only a pending or approved row is set aside (phaze-hlvrl.5).
+    assert (changes.needs_review, changes.approved, changes.executed, changes.blocked, changes.rejected, changes.set_aside, changes.all) == (
+        1,
+        1,
+        2,
+        1,
+        1,
+        2,
+        8,
+    )
+    assert changes.needs_review + changes.approved + changes.executed + changes.blocked + changes.rejected + changes.set_aside == changes.all
     assert (await _read_review_counts(session))[0]["reviewPending"] == 1
 
     page = await get_changes_review_page(session, status="blocked", page=1, page_size=50)
@@ -408,7 +419,10 @@ async def test_every_count_agrees_with_its_list_on_a_mixed_data_set(session: Asy
     needs = await get_changes_review_page(session, status="needs_review", page=1, page_size=50)
     assert [row["id"] for row in needs.rows] == [ids["pending"]]
     approved = await get_changes_review_page(session, status="approved", page=1, page_size=50)
-    assert {row["id"] for row in approved.rows} == {ids["approved"], ids["aside_executing"], ids["aside_executed"]}
+    assert {row["id"] for row in approved.rows} == {ids["approved"]}
+    executed = await get_changes_review_page(session, status="executed", page=1, page_size=50)
+    assert {row["id"] for row in executed.rows} == {ids["aside_executing"], ids["aside_executed"]}
+    assert all(row["set_aside"] is None for row in executed.rows), "an executing or executed row is never shown as set aside"
     assert (await get_stage_progress(session))["execute"]["total"] == 2  # approved + the executing set-aside row
 
 
