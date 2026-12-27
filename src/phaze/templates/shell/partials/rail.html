@@ -88,8 +88,8 @@
             <span class="{{ queue_count_class }} {{ 'text-warn' if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.reviewCountsKnown and pipeline_seed.reviewJunk > 0 else 'text-muted' }}"
                   :class="{ 'text-warn': $store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown && $store.pipeline.reviewJunk > 0, 'text-muted': !($store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown && $store.pipeline.reviewJunk > 0) }"
                   x-text="$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? formatCount($store.pipeline.reviewJunk) : '—'"
-                  :title="$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? formatCount($store.pipeline.reviewJunk) + ' junk groups awaiting review' : 'Review count unavailable'"
-                  :aria-label="$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? formatCount($store.pipeline.reviewJunk) + ' junk groups awaiting review' : 'Review count unavailable'">{{ (pipeline_seed.reviewJunk if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.reviewCountsKnown else '—') | thousands }}</span>
+                  :title="$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? formatCount($store.pipeline.reviewJunk) + ($store.pipeline.reviewJunk === 1 ? ' junk group' : ' junk groups') + ' awaiting review' : 'Review count unavailable'"
+                  :aria-label="$store.pipeline.seedKnown && $store.pipeline.reviewCountsKnown ? formatCount($store.pipeline.reviewJunk) + ($store.pipeline.reviewJunk === 1 ? ' junk group' : ' junk groups') + ' awaiting review' : 'Review count unavailable'">{{ (pipeline_seed.reviewJunk if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.reviewCountsKnown else '—') | thousands }}</span>
         {% endcall %}
         {% call nav_link('cue', page_name('cue'), 'M9 9l10.5-3v10.5a2.25 2.25 0 1 1-1.5-2.12V3L9 6v10.5a2.25 2.25 0 1 1-1.5-2.12', 'review') %}
             {# No badge: every cue tracklist still waiting is a legacy one, listed for context only (docs/design/0027-retire-legacy-timestamp-qualification.md), so none is waiting for the operator (phaze-ejxke). #}
