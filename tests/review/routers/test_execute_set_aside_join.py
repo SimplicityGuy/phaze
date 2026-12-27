@@ -106,7 +106,7 @@ async def test_execute_sends_only_the_listed_row_and_names_the_set_aside_and_awa
 
     response = await _confirm(client, dialog)
     assert response.status_code == 200, response.text
-    assert "HX-Location" not in response.headers, "the listed version still holds, so the click runs"
+    assert "execute_refused" not in response.headers["HX-Location"], "the listed version still holds, so the click runs"
     sent = [item.proposal_id for call in enqueue.await_args_list for item in call.kwargs["payload"].proposals]
     assert sent == [moves.id], "only the listed row is dispatched"
     assert [call.kwargs["agent_id"] for call in enqueue.await_args_list] == ["agent-a"]

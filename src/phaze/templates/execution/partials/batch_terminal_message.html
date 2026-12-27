@@ -1,0 +1,12 @@
+{# phaze-kpvij: the one sentence for a batch that has ended. The SSE stream sends it on the terminal event
+   (routers/execution.execution_progress), and a card rendered for a batch that has already ended shows it from the
+   start (execution/partials/progress.html), so the two cannot word the same end differently.
+
+   Context: status ("complete" · "complete_with_errors" · "cancelled"), total, completed, failed (ints). #}
+{%- if status == "cancelled" -%}
+Batch cancelled. {{ completed | thousands }} completed and {{ failed | thousands }} failed before it stopped.
+{%- elif failed == 0 -%}
+Execution complete. All {{ total | thousands }} files renamed successfully.
+{%- else -%}
+Execution complete. {{ completed | thousands }} succeeded, {{ failed | thousands }} failed.
+{%- endif %} <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>

@@ -38,9 +38,13 @@
    markup previously did) registers no close listener at all, so the terminal SSE event never closes
    the EventSource and the browser auto-reconnects forever. execution_progress (routers/execution.py)
    emits a single canonical {"event": "close", "data": ""} from both terminal paths for this to catch. #}
+{# phaze-kpvij: a card for a batch that has already ENDED (the Apply workspace keeps a just-ended batch on the page, see
+   routers/execution.load_active_batch_context) opens no stream: there is nothing left to report, it shows its end
+   sentence from the start, and a stream would only replay that end and set off the workspace refresh below again. #}
 {% import "ui/primitives.html" as ui %}
-<div class="bg-gray-50 dark:bg-phaze-panel rounded-lg p-6 border border-gray-200 dark:border-phaze-border"
-     {% if agents %}hx-ext="sse" sse-connect="/execution/progress/{{ batch_id }}" sse-close="close"{% endif %}
+{% set _live = agents and status == 'running' %}
+<div data-batch-card data-batch-status="{{ status }}" class="bg-gray-50 dark:bg-phaze-panel rounded-lg p-6 border border-gray-200 dark:border-phaze-border"
+     {% if _live %}hx-ext="sse" sse-connect="/execution/progress/{{ batch_id }}" sse-close="close"{% endif %}
      aria-live="polite">
 
     {% if skipped_revoked and skipped_revoked > 0 %}
@@ -80,6 +84,10 @@
         Dispatched {{ total | thousands }} proposal{{ 's' if total != 1 else '' }} across {{ (agents|length) | thousands }} agent{{ 's' if agents|length != 1 else '' }} ({{ subjobs_expected }} sub-job{{ 's' if subjobs_expected != 1 else '' }})
     </span>
     {% endif %}
+    {% if started_at is defined and started_at %}
+    {# phaze-kpvij (review R2 F13): when the batch began, from the batch hash's started_at. #}
+    <p data-batch-started class="-mt-2 mb-4 text-sm text-muted">Started {{ ui.local_time(started_at, utc_line=false) }}</p>
+    {% endif %}
 
     {# Aggregate counter row (sse-swap="progress" — preserves Phase 25 event name). #}
     <span sse-swap="progress" class="flex items-baseline gap-8">
@@ -111,9 +119,16 @@
        when a stream is connected (phaze-5zyv: the empty-state card has no sse-connect, so these
        would never fire). #}
     {% if agents %}
-    <span sse-swap="complete"></span>
-    <span sse-swap="complete_with_errors"></span>
-    <span sse-swap="cancelled"></span>
+    {% set _end %}{% include "execution/partials/batch_terminal_message.html" %}{% endset %}
+    <span data-batch-end sse-swap="complete">{% if status == 'complete' %}{{ _end }}{% endif %}</span>
+    <span data-batch-end sse-swap="complete_with_errors">{% if status == 'complete_with_errors' %}{{ _end }}{% endif %}</span>
+    <span data-batch-end sse-swap="cancelled">{% if status == 'cancelled' %}{{ _end }}{% endif %}</span>
+    {% endif %}
+    {% if _live %}
+    {# phaze-kpvij: when this batch ends, the Apply workspace is read again, so Execute comes back by itself and the
+       list shows what is approved now. `batch` keeps this card, with its final counts, on the page that comes back. #}
+    <span hidden data-batch-end-refresh hx-get="/s/apply?batch={{ batch_id }}" hx-trigger="sse:complete, sse:complete_with_errors, sse:cancelled"
+          hx-target="#stage-workspace" hx-swap="innerHTML"></span>
     {% endif %}
 
     {# Cancel stops the batch from starting any new file. A file already moving finishes; the rest go
