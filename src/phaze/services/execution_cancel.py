@@ -106,6 +106,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY, BATCH_KEY_PREFIX, CANCELLED_STATUS, _get_cancel_batch_script
 from phaze.services.agent_liveness import AgentStatus, classify
 from phaze.services.enqueue_router import lane_for_task
+from phaze.services.execution_evidence import harvest_commit_flags, record_commit_flags
 
 
 if TYPE_CHECKING:
@@ -310,6 +311,11 @@ async def retire_orphaned_jobs(session: AsyncSession, jobs: list[BatchJob]) -> b
             for job in jobs:
                 if job.raw is None:
                     raise _OrphanChangedError(job.key)
+                # phaze-7c4gr: a queued or stuck job can carry ``moved:`` flags -- the one proof that its move happened
+                # (services/execution_evidence). Copy them into the audit log in this same savepoint BEFORE the DELETE
+                # destroys them; if that fails, nothing is deleted. ANY new code that deletes execute ``saq_jobs`` rows
+                # (phaze-d3m3b: dead job rows) must do the same first.
+                await record_commit_flags(session, job.key, job.queue, job.blob)
                 deleted = (
                     await session.execute(_RETIRE_ORPHANED_JOB_SQL, {"key": job.key, "status": job.status, "raw": job.raw})
                 ).scalar_one_or_none()
@@ -503,6 +509,11 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
     # clock can differ by tens of milliseconds, which with a zero grace made a just-claimed row look too new. ``clock_timestamp()``, not ``now()``:
     # ``now()`` is the transaction start, which a row written in this same transaction would equal and fail the strict ``<``.
     cutoff = func.clock_timestamp() - timedelta(seconds=grace_seconds)
+    # phaze-7c4gr: first, copy the commit flags of every finished execute job into the audit log, each in its own short
+    # transaction, so a row released below and re-dispatched can prove its move happened. A failure there releases
+    # nothing less: it is logged and the pass goes on. Any deletion of dead execute job rows added here (phaze-d3m3b)
+    # must come AFTER this harvest, or call ``record_commit_flags`` itself as ``retire_orphaned_jobs`` does.
+    await harvest_commit_flags(session)
     candidates = (
         (
             await session.execute(

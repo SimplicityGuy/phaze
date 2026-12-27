@@ -308,6 +308,10 @@ def _compute_increments(body: ExecBatchProgressPayload) -> dict[str, int]:
     ``terminal_step == "failed"`` implies ``failed_at_step is not None``.
     """
     agent_id = body.agent_id
+    if body.terminal_step == "skipped":
+        # phaze-7c4gr (review R1 F4): already executed by this batch, reported by the delivery that moved it.
+        # Nothing is counted again; a terminal skip still advances ``subjobs_completed`` (added by the caller).
+        return {}
     if body.terminal_step == "deleted":
         return {
             "copied": 1,

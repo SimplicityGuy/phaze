@@ -38,9 +38,13 @@ def _make_client(session: AsyncSession, token: str | None = None) -> AsyncClient
 async def _seed_file_and_proposal(
     session: AsyncSession,
     agent_id: str,
-    proposal_status: ProposalStatus = ProposalStatus.APPROVED,
+    proposal_status: ProposalStatus = ProposalStatus.EXECUTING,
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    """Seed a FileRecord + RenameProposal pair. Returns (file_id, proposal_id)."""
+    """Seed a FileRecord + RenameProposal pair. Returns (file_id, proposal_id).
+
+    EXECUTING by default: the row a dispatched job reports on. An APPROVED row's report needs audit-log evidence
+    that its move started (phaze-7c4gr); ``test_agent_proposal_late_report.py`` covers that edge.
+    """
     file_id = uuid.uuid4()
     file_record = FileRecord(
         id=file_id,
@@ -68,7 +72,7 @@ async def _seed_file_and_proposal(
 
 
 async def test_executed_joint_update(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
-    """APPROVED -> EXECUTED + file MOVED + current_path updated, all in one tx."""
+    """EXECUTING -> EXECUTED + file MOVED + current_path updated, all in one tx."""
     agent, raw_token = seed_test_agent
     file_id, proposal_id = await _seed_file_and_proposal(session, agent.id)
     async with _make_client(session, raw_token) as ac:
@@ -92,7 +96,7 @@ async def test_executed_joint_update(session: AsyncSession, seed_test_agent: tup
 
 
 async def test_failed_joint_update(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
-    """APPROVED -> FAILED + file UNCHANGED (no current_path required for 'unchanged')."""
+    """EXECUTING -> FAILED + file UNCHANGED (no current_path required for 'unchanged')."""
     agent, raw_token = seed_test_agent
     _file_id, proposal_id = await _seed_file_and_proposal(session, agent.id)
     async with _make_client(session, raw_token) as ac:
@@ -114,7 +118,7 @@ async def test_failed_joint_update(session: AsyncSession, seed_test_agent: tuple
 async def test_same_state_idempotent_no_op(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:
     """PATCH executed -> executed twice -> both return 200, row stays EXECUTED."""
     agent, raw_token = seed_test_agent
-    _, proposal_id = await _seed_file_and_proposal(session, agent.id, proposal_status=ProposalStatus.APPROVED)
+    _, proposal_id = await _seed_file_and_proposal(session, agent.id, proposal_status=ProposalStatus.EXECUTING)
     async with _make_client(session, raw_token) as ac:
         r1 = await ac.patch(
             f"/api/internal/agent/proposals/{proposal_id}/state",
@@ -152,12 +156,12 @@ async def test_proposal_loaded_under_row_lock(session: AsyncSession, seed_test_a
     """The proposal row is loaded FOR UPDATE so the transition guard is atomic (phaze-jlu6).
 
     The read-check-write was a TOCTOU: two concurrent PATCHes (the phaze-fa2p double-dispatch) both
-    read cur=APPROVED and the loser overwrote the winner. Taking a row lock on load serializes them.
+    read cur=EXECUTING and the loser overwrote the winner. Taking a row lock on load serializes them.
     We assert the lock is requested by spying on ``session.get``; genuine two-transaction contention
     is not reproducible in the single-connection savepoint test harness.
     """
     agent, raw_token = seed_test_agent
-    _, proposal_id = await _seed_file_and_proposal(session, agent.id, proposal_status=ProposalStatus.APPROVED)
+    _, proposal_id = await _seed_file_and_proposal(session, agent.id, proposal_status=ProposalStatus.EXECUTING)
 
     real_get = session.get
     calls: list[dict[str, object]] = []
