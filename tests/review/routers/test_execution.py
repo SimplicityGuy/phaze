@@ -21,6 +21,7 @@ from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS
 from phaze.services.execution_queries import AuditLogPage
 from phaze.services.pagination import MIN_PAGE_SIZE
 from tests._execute_capability import execute_capable_status
+from tests._execute_start import post_execute_start
 
 
 if TYPE_CHECKING:
@@ -393,7 +394,7 @@ async def test_audit_degraded_stats_do_not_render_fabricated_zero_tab_totals(cli
 
 
 @pytest.mark.asyncio
-async def test_execute_approved(client: AsyncClient) -> None:
+async def test_execute_approved(client: AsyncClient, session: AsyncSession) -> None:
     """POST /execution/start with no approved proposals returns the empty-state card.
 
     Phase 28: dispatch now writes to ``app.state.redis`` and enqueues per-agent
@@ -412,7 +413,7 @@ async def test_execute_approved(client: AsyncClient) -> None:
     client._transport.app.state.task_router = mock_task_router  # type: ignore[union-attr]
     client._transport.app.state.redis = mock_redis  # type: ignore[union-attr]
 
-    response = await client.post("/execution/start")
+    response = await post_execute_start(client, session)
     assert response.status_code == 200
     assert "No approved proposals to execute." in response.text
     assert "sse-connect" not in response.text
@@ -492,7 +493,7 @@ async def test_audit_workspace_explains_its_mutation_boundary_and_uses_shared_ta
 
 
 @pytest.mark.asyncio
-async def test_collision_gate_blocks_execution(client: AsyncClient) -> None:
+async def test_collision_gate_blocks_execution(client: AsyncClient, session: AsyncSession) -> None:
     """POST /execution/start returns collision block HTML when collisions exist."""
     mock_task_router = AsyncMock()
     mock_redis = AsyncMock()
@@ -501,7 +502,7 @@ async def test_collision_gate_blocks_execution(client: AsyncClient) -> None:
 
     with patch("phaze.routers.execution.detect_collisions", new_callable=AsyncMock) as mock_detect:
         mock_detect.return_value = [("performances/artists/Disclosure/file.mp3", 2)]
-        response = await client.post("/execution/start")
+        response = await post_execute_start(client, session)
 
     assert response.status_code == 200
     assert "Path collisions detected" in response.text
@@ -510,7 +511,7 @@ async def test_collision_gate_blocks_execution(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_collision_proceeds_normally(client: AsyncClient) -> None:
+async def test_no_collision_proceeds_normally(client: AsyncClient, session: AsyncSession) -> None:
     """POST /execution/start proceeds with the progress card when no collisions detected.
 
     Phase 28: with no approved proposals seeded, dispatch fans out to zero agents
@@ -526,7 +527,7 @@ async def test_no_collision_proceeds_normally(client: AsyncClient) -> None:
 
     with patch("phaze.routers.execution.detect_collisions", new_callable=AsyncMock) as mock_detect:
         mock_detect.return_value = []
-        response = await client.post("/execution/start")
+        response = await post_execute_start(client, session)
 
     assert response.status_code == 200
     # phaze-5zyv: no approved proposals -> empty-state card, and (crucially) NO SSE stream that
@@ -744,7 +745,7 @@ async def test_start_execution_agents_table_default_sort_is_name_ascending(clien
     # test in the session (including the ones driving a REAL Redis).
     claim = AsyncMock(return_value=1)
     with patch("phaze.routers.execution._get_claim_dispatch_script", MagicMock(return_value=claim)):
-        response = await client.post("/execution/start")
+        response = await post_execute_start(client, session)
     assert response.status_code == 200
     body = response.text
     assert body.index("Alpha Agent") < body.index("Zeta Agent"), "default sort is name ascending"
@@ -794,7 +795,7 @@ async def test_start_execution_releases_read_txn_before_enqueue_loop(client: Asy
         patch.object(_AsyncSession, "commit", _spy_commit),
         patch("phaze.routers.execution._get_claim_dispatch_script", MagicMock(return_value=claim)),
     ):
-        response = await client.post("/execution/start")
+        response = await post_execute_start(client, session)
     assert response.status_code == 200, response.text
     assert "enqueue" in order
     assert "commit" in order

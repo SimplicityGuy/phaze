@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import enum
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, Literal
+import unicodedata
 
-from sqlalchemy import ARRAY, DateTime, and_, bindparam, case, column, func, or_, select, update, values
+from sqlalchemy import ARRAY, DateTime, and_, bindparam, case, column, func, literal_column, or_, select, update, values
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -97,6 +99,20 @@ class ProposalSetAsideError(Exception):
     def __init__(self, proposal_id: str) -> None:
         super().__init__(f"proposal {proposal_id} is for a copy that was set aside on the Duplicates page; undo the group there to review it again")
         self.proposal_id = proposal_id
+
+
+class _ClearField(enum.Enum):
+    """The one value of :data:`CLEAR_FIELD`."""
+
+    CLEAR = "clear"
+
+
+CLEAR_FIELD: Final = _ClearField.CLEAR
+"""Pass as ``proposed_path`` to :func:`update_proposal_fields` to store NULL ("rename in place", phaze-ijym2).
+
+``None`` there means "not supplied, leave the column alone" -- the meaning every caller already relied
+on -- so clearing the folder needs a value of its own rather than a reinterpreted ``None``.
+"""
 
 
 class ProposalEditRefusedError(Exception):
@@ -231,7 +247,80 @@ def proposal_review_digest(proposal: RenameProposal) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-async def count_pending_above_confidence(session: AsyncSession, threshold: float = 0.9) -> int:
+CHANGES_SEARCH_MAX_LENGTH: Final[int] = 200
+"""The longest Changes Review search phaze reads (phaze-p0iy7). Longer input is cut to this, never refused."""
+
+_NON_ASCII = "[^ -~]"
+"""A value holding any character outside printable ASCII: the only values whose NFC form can differ from the raw text."""
+
+
+def normalize_changes_search(raw: str | None) -> str:
+    """The Changes Review search as the operator meant it: trimmed, at most 200 characters, ``""`` for none.
+
+    A NUL is dropped: PostgreSQL text cannot hold one, so it could only turn the read into an error. Not
+    NFC-normalized here, so the box shows back what was typed; :func:`changes_search_clause` and
+    :func:`changes_search_matches` normalize the text they compare.
+    """
+    return (raw or "").replace("\x00", "").strip()[:CHANGES_SEARCH_MAX_LENGTH].strip()
+
+
+def _search_folded(search: str) -> str:
+    return unicodedata.normalize("NFC", search)
+
+
+def _contains(expression: Any, pattern: str) -> ColumnElement[bool]:
+    """``expression`` contains the escaped pattern, case-insensitively, compared raw or in NFC.
+
+    A file name from a Mac can be stored decomposed (``e`` + combining accent) while the operator types the composed
+    letter. Comparing ``normalize(value, NFC)`` finds it; doing so only for values holding a non-ASCII character keeps
+    the cost near a plain ILIKE (measured at 11,000 rows: 18 ms plain, 64 ms normalizing every value, 25 ms this way).
+    It can match a little more than strict NFC, never less, and it is the same everywhere it is used.
+    """
+    normalized = func.normalize(expression, literal_column("NFC"))
+    return or_(
+        expression.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
+        and_(expression.regexp_match(_NON_ASCII), normalized.ilike(pattern, escape=LIKE_ESCAPE_CHAR)),
+    )
+
+
+def changes_search_clause(search: str) -> ColumnElement[bool] | None:
+    """THE Changes Review search predicate (phaze-p0iy7), or ``None`` when there is no search.
+
+    A literal, case-insensitive "contains" over the old name (``files.original_filename``), the new name
+    (``proposed_filename``) and the destination folder (``proposed_path``). ``%``, ``_`` and ``\\`` are literal
+    (:func:`~phaze.services.like_escape.like_wildcard`). The old name is reached through a correlated ``EXISTS``, so the
+    same clause fits the list's SELECT, the tab counts, the bulk preview AND the bulk approve and reject UPDATEs' own
+    WHERE: a row edited after the preview so it no longer matches is refused by the write itself.
+
+    Every reader and writer of a searched Changes Review view takes its WHERE from here; none restates it.
+    """
+    search = normalize_changes_search(search)
+    if not search:
+        return None
+    pattern = like_wildcard(_search_folded(search))
+    # correlate_except: the files row is always the subquery's own, also when the outer query joins files (the sort).
+    old_name = (
+        select(FileRecord.id)
+        .where(FileRecord.id == RenameProposal.file_id, _contains(FileRecord.original_filename, pattern))
+        .correlate_except(FileRecord)
+        .exists()
+    )
+    return or_(_contains(RenameProposal.proposed_filename, pattern), _contains(RenameProposal.proposed_path, pattern), old_name)
+
+
+def changes_search_matches(search: str, *texts: str | None) -> bool:
+    """The Python twin of :func:`changes_search_clause`, for rows read in Python (the tag rows).
+
+    The same rule: literal, NFC on both sides, case-folded, raw or normalized. No search matches everything.
+    """
+    search = normalize_changes_search(search)
+    if not search:
+        return True
+    needle = _search_folded(search).casefold()
+    return any(needle in text.casefold() or needle in unicodedata.normalize("NFC", text).casefold() for text in texts if text)
+
+
+async def count_pending_above_confidence(session: AsyncSession, threshold: float = 0.9, *, search: str = "") -> int:
     """Count PENDING proposals with confidence >= threshold -- read-only (phaze-rw14).
 
     phaze-7tiqp: this used to mirror the predicate of ``approve_pending_above_confidence``, the
@@ -245,6 +334,9 @@ async def count_pending_above_confidence(session: AsyncSession, threshold: float
     render cap, not the true match count, and the render is ordered confidence-ASC, so the visible
     200 can hold zero rows meeting the threshold while the server-side predicate approves
     thousands. This gives the confirm dialog the real number instead.
+
+    phaze-p0iy7: ``search`` narrows it by :func:`changes_search_clause`, the Changes Review search, so a capped
+    bulk preview can say how many pending proposals at the threshold match that search in all.
     """
     stmt = (
         select(func.count())
@@ -254,10 +346,17 @@ async def count_pending_above_confidence(session: AsyncSession, threshold: float
             RenameProposal.confidence >= threshold,
             # phaze-lolyg: bulk approve refuses a set-aside copy, so the confirm dialog does not count it.
             ~dedup_resolved_clause(RenameProposal.file_id),
+            *_search_where(search),
         )
     )
     result = await session.execute(stmt)
     return result.scalar_one()
+
+
+def _search_where(search: str) -> tuple[ColumnElement[bool], ...]:
+    """The search clause as a WHERE tuple: empty when there is no search."""
+    clause = changes_search_clause(search)
+    return () if clause is None else (clause,)
 
 
 def _dedupe_review_tokens(tokens: list[ProposalReviewToken]) -> dict[uuid_mod.UUID, ProposalReviewToken]:
@@ -342,6 +441,7 @@ def _bulk_approve_statement(
     token_by_id: dict[uuid_mod.UUID, ProposalReviewToken],
     *,
     threshold: float,
+    search: str = "",
 ) -> Executable:
     """Build the ONE guarded ``UPDATE ... RETURNING id`` that transitions every reviewed row.
 
@@ -370,6 +470,10 @@ def _bulk_approve_statement(
     orders of magnitude out of reach and the statement is deliberately NOT chunked. If a future
     caller ever feeds this an unbounded id list, chunk it there or here -- do not silently exceed
     the ceiling, which fails the whole batch rather than degrading.
+
+    phaze-p0iy7: with a Changes Review search active, :func:`changes_search_clause` is one more WRITE predicate.
+    Bulk approval approves only rows that match the search the operator was shown, also when a row was edited
+    after the preview so that it no longer matches.
     """
     review_token_pairs = values(
         column("id", PGUUID(as_uuid=True)),
@@ -386,6 +490,7 @@ def _bulk_approve_statement(
             # phaze-lolyg: a copy set aside on the Duplicates page is never approved. In the WHERE, like
             # the guards above, so a copy set aside after the classifier read below is still refused.
             ~dedup_resolved_clause(RenameProposal.file_id),
+            *_search_where(search),
         )
         .values(status=ProposalStatus.APPROVED.value)
         .returning(RenameProposal.id, RenameProposal.updated_at)
@@ -393,7 +498,7 @@ def _bulk_approve_statement(
 
 
 async def _reviewed_bulk_candidates(
-    session: AsyncSession, tokens: list[ProposalReviewToken], *, threshold: float
+    session: AsyncSession, tokens: list[ProposalReviewToken], *, threshold: float, search: str = ""
 ) -> tuple[list[RenameProposal], dict[uuid_mod.UUID, ProposalReviewToken]]:
     """Read the same collision-aware, version-bound eligible set for preview and approval."""
     token_by_id = _dedupe_review_tokens(tokens)
@@ -408,6 +513,7 @@ async def _reviewed_bulk_candidates(
                     RenameProposal.id == func.any(bindparam("reviewed_proposal_ids", value=list(token_by_id), type_=ARRAY(PGUUID(as_uuid=True)))),
                     # phaze-lolyg: the classifier never offers a set-aside copy; the write re-checks it.
                     ~dedup_resolved_clause(RenameProposal.file_id),
+                    *_search_where(search),
                 )
             )
         )
@@ -423,10 +529,10 @@ async def _reviewed_bulk_candidates(
 
 
 async def preview_bulk_approval(
-    session: AsyncSession, review_tokens: Iterable[ProposalReviewToken], *, threshold: float = 0.9
+    session: AsyncSession, review_tokens: Iterable[ProposalReviewToken], *, threshold: float = 0.9, search: str = ""
 ) -> list[ProposalReviewToken]:
     """Read-only eligibility at this instant; the subsequent write still rechecks its guards."""
-    reviewed, token_by_id = await _reviewed_bulk_candidates(session, list(review_tokens), threshold=threshold)
+    reviewed, token_by_id = await _reviewed_bulk_candidates(session, list(review_tokens), threshold=threshold, search=search)
     return [token_by_id[proposal.id] for proposal in reviewed]
 
 
@@ -445,17 +551,19 @@ async def preview_bulk_approval_page(
     *,
     status: str = "needs_review",
     threshold: float = 0.9,
+    search: str = "",
 ) -> BulkApprovalPreview:
     """Preview selected snapshots, or the first 500 eligible rows in the active status scope.
 
     Population reads materialize at most 100 candidates per round trip. Colliding candidates do
     not consume the 501st-eligible sentinel budget. The write still receives only the 500 visible
     snapshots and rechecks the exact same eligibility classifier and atomic version predicates.
-    Search/sort/page preferences are URL state, as in the existing Changes reader; they do not
-    silently become a second implementation of its filter semantics here.
+    Sort and page are URL state and do not change what is eligible. The SEARCH does (phaze-p0iy7): both scopes
+    read only rows matching :func:`changes_search_clause`, the one predicate the list, the tab counts and the
+    approve write use, so the preview never offers a row the searched list does not show.
     """
     if review_tokens is not None:
-        proposals, token_by_id = await _reviewed_bulk_candidates(session, list(review_tokens), threshold=threshold)
+        proposals, token_by_id = await _reviewed_bulk_candidates(session, list(review_tokens), threshold=threshold, search=search)
         return BulkApprovalPreview(proposals, [token_by_id[proposal.id] for proposal in proposals])
     if status not in {"all", "needs_review"}:
         return BulkApprovalPreview([], [])
@@ -471,6 +579,7 @@ async def preview_bulk_approval_page(
                 RenameProposal.status == ProposalStatus.PENDING.value,
                 RenameProposal.confidence >= threshold,
                 ~dedup_resolved_clause(RenameProposal.file_id),
+                *_search_where(search),
             )
             .order_by(RenameProposal.id)
             .limit(100)
@@ -498,6 +607,7 @@ async def bulk_approve_selected_with_tokens(
     review_tokens: Iterable[ProposalReviewToken],
     *,
     threshold: float = 0.9,
+    search: str = "",
 ) -> list[ProposalReviewToken]:
     """Approve selected rows only when they are still pending and still meet ``threshold``.
 
@@ -530,11 +640,11 @@ async def bulk_approve_selected_with_tokens(
     tokens = list(review_tokens)
     if not tokens:
         return []
-    reviewed, token_by_id = await _reviewed_bulk_candidates(session, tokens, threshold=threshold)
+    reviewed, token_by_id = await _reviewed_bulk_candidates(session, tokens, threshold=threshold, search=search)
     if not reviewed:
         await session.commit()
         return []
-    result = await session.execute(_bulk_approve_statement(reviewed, token_by_id, threshold=threshold))
+    result = await session.execute(_bulk_approve_statement(reviewed, token_by_id, threshold=threshold, search=search))
     # The len-all-count rule has misread this. It rewrites `len(QUERY.all())` into
     # `QUERY.count()` to keep the count server-side, which assumes a SELECT. This is an
     # UPDATE ... RETURNING: the rows are the proposals this statement actually transitioned
@@ -889,6 +999,8 @@ async def bulk_update_status(
     proposal_ids: list[uuid_mod.UUID],
     new_status: ProposalStatus,
     allowed_from: Iterable[ProposalStatus] | None = None,
+    *,
+    search: str = "",
 ) -> int:
     """Bulk-update status for multiple proposals. Returns number of rows updated.
 
@@ -896,8 +1008,11 @@ async def bulk_update_status(
     (phaze-uu17): terminal EXECUTED/FAILED rows selected by an "All"-tab bulk
     action are skipped rather than rewritten, and the returned count reflects only
     the rows that actually transitioned.
+
+    phaze-p0iy7: ``search`` (the Changes Review search) is a predicate of this UPDATE's own WHERE, so a bulk
+    reject under a search changes only rows that match it at the moment of the write.
     """
-    stmt = update(RenameProposal).where(RenameProposal.id.in_(proposal_ids))
+    stmt = update(RenameProposal).where(RenameProposal.id.in_(proposal_ids), *_search_where(search))
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
     stmt = stmt.values(status=new_status.value)
@@ -911,8 +1026,9 @@ async def update_proposal_fields(
     proposal_id: uuid_mod.UUID,
     *,
     proposed_filename: str | None = None,
-    proposed_path: str | None = None,
+    proposed_path: str | Literal[_ClearField.CLEAR] | None = None,
     allowed_from: Iterable[ProposalStatus] | None = None,
+    expected_updated_at: datetime_mod.datetime | None = None,
 ) -> RenameProposal | None:
     """Persist an operator edit to a proposal's ``proposed_filename`` / ``proposed_path`` (D-05).
 
@@ -920,6 +1036,9 @@ async def update_proposal_fields(
     provided Text field(s) instead of ``.status``. The row keeps its status (edit is pre-approve --
     no status change) and the LLM is NOT re-run. Keeps the re-select-with-``selectinload(file)``
     tail so the returned row can render its diff. Returns ``None`` if the proposal does not exist.
+
+    A field left ``None`` is not written. ``proposed_path=CLEAR_FIELD`` writes NULL, which means
+    "rename in place" (phaze-ijym2); an empty string is never stored.
 
     phaze-3tj4: ``allowed_from`` gates the edit to the given from-states, evaluated INSIDE the
     UPDATE's WHERE clause. The docstring's long-claimed "the row stays PENDING (edit is pre-approve)"
@@ -933,22 +1052,33 @@ async def update_proposal_fields(
     :class:`ProposalTransitionError`. An edit has no "attempted status" to name -- reusing the
     status-transition error meant passing the row's current status as both arguments, producing a
     409 detail like "illegal transition approved -> approved".
+
+    phaze-ijym2: ``expected_updated_at`` is folded into the SAME WHERE clause, as
+    :func:`update_proposal_status` does for Approve, so an edit typed against a version of the row
+    that has since changed (another tab's save, a re-proposal) matches nothing and raises
+    :class:`ProposalStaleWriteError` instead of overwriting what the operator never saw. The status
+    refusal is checked first: a row that is no longer editable says so, whatever its version.
     """
     values: dict[str, Any] = {}
     if proposed_filename is not None:
         values["proposed_filename"] = proposed_filename
-    if proposed_path is not None:
+    if proposed_path is CLEAR_FIELD:
+        values["proposed_path"] = None
+    elif proposed_path is not None:
         values["proposed_path"] = proposed_path
 
     stmt = update(RenameProposal).where(RenameProposal.id == proposal_id)
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
+    if expected_updated_at is not None:
+        stmt = stmt.where(RenameProposal.updated_at == expected_updated_at)
     stmt = stmt.values(**values)
     cursor_result: Any = await session.execute(stmt)
     await session.commit()
 
     if int(cursor_result.rowcount) == 0:
-        # No row matched: 404 (proposal gone) vs 409 (status outside allowed_from).
+        # No row matched: 404 (proposal gone), 409 (status outside allowed_from), or 409 (changed
+        # since the caller's token was minted).
         # phaze-5x8za: nested selectinload alongside the file -- ONE extra statement for this
         # single row, never a per-row query -- so a 409 refusal can still render its glyph.
         current = await session.execute(
@@ -959,9 +1089,12 @@ async def update_proposal_fields(
         proposal = current.scalar_one_or_none()
         if proposal is None:
             return None
-        if allowed_from is not None:
+        if allowed_from is not None and proposal.status not in {s.value for s in allowed_from}:
             raise ProposalEditRefusedError(proposal.status)
-        return proposal
+        # The row exists and may be edited, yet nothing was written: its version no longer matches the
+        # caller's token, or it changed between the UPDATE and this read. Either way it changed since
+        # it was loaded, and reporting the unwritten row as a success would hide that.
+        raise ProposalStaleWriteError(str(proposal_id))
 
     # Re-fetch with selectinload to ensure the file relationship is available for the row render
     # (session.refresh does not honor selectinload on lazy='raise' relationships).

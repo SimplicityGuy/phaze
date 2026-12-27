@@ -922,7 +922,8 @@ async def test_an_exception_that_escapes_the_loop_is_reported_with_the_rows_it_l
         "1 file may already have been sent. It stays marked as sent to quarantine and can't be undone; "
         "phaze checks it again when recovery next runs."
     ) in html.unescape(response.text)
-    assert sorted(await _statuses(session, HASH_STAMP)) == ["approved", "executing"], "which row is sent first follows claim order, not path"
+    # The real enqueue_quarantine claims in (agent, path) order, so set-0 is the row sent and set-1 the one left approved.
+    assert await _statuses(session, HASH_STAMP) == ["executing", "approved"]
 
 
 def test_state_words_cover_exactly_the_statuses_the_page_reads() -> None:

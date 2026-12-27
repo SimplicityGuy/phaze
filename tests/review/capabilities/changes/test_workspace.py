@@ -186,7 +186,11 @@ async def test_edit_patch_targets_own_row(
 
     resp = await client.patch(
         f"/proposals/{proposal.id}/edit",
-        data={"proposed": "Edited Name.mp3", "facet": "filename"},
+        data={
+            "proposed_filename": "Edited Name.mp3",
+            "proposed_path": proposal.proposed_path,
+            "expected_updated_at": proposal.updated_at.isoformat(),
+        },
     )
     assert resp.status_code == 200
     # phaze-vvmh: the row comes back as the SHARED pipeline/partials/_diff_row.html under the
@@ -204,7 +208,7 @@ async def test_edit_patch_targets_own_row(
     for bad in ("../escape.mp3", "/leading.mp3", "na\x00me.mp3"):
         bad_resp = await client.patch(
             f"/proposals/{proposal.id}/edit",
-            data={"proposed": bad, "facet": "filename"},
+            data={"proposed_filename": bad, "proposed_path": proposal.proposed_path, "expected_updated_at": proposal.updated_at.isoformat()},
         )
         assert bad_resp.status_code == 400, f"{bad!r} must be rejected"
     await session.refresh(proposal)
@@ -226,8 +230,9 @@ async def test_diff_row_before_after(
 
     One pending proposal seeds both queues (same ``RenameProposal`` source). ``/s/rename`` renders the
     filename facet: the rose-struck BEFORE + emerald AFTER over the fixed ``1fr_auto_1fr`` grid, the
-    APPROVE ``hx-patch`` (never ``hx-post``), the Alpine inline-edit island with its ``name="proposed"``
-    input, the stable ``rename-row-{id}`` id, and the ``facet=filename`` hidden field. ``/s/move`` renders
+    APPROVE ``hx-patch`` (never ``hx-post``), the Alpine inline-edit island with its name and folder
+    inputs (phaze-ijym2: ``proposed_filename`` + ``proposed_path``, saved together), and the stable
+    ``rename-row-{id}`` id. ``/s/move`` renders
     the SAME partial over the ``proposed_path`` facet (``facet=path``) -- proving D-06's single partial.
     """
     p = await seed_pending_proposal(
@@ -240,22 +245,22 @@ async def test_diff_row_before_after(
     rn = await client.get("/s/rename", headers={"HX-Request": "true"})
     assert rn.status_code == 200
     body = rn.text
-    assert "line-through" in body and "rose" in body and "emerald" in body
+    assert "line-through" not in body and "rose" not in body and "emerald" in body, "the old name is plain readable text"
     assert "grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]" in body
     assert "messy.mp3" in body and "Renamed.mp3" in body
     assert f'hx-patch="/proposals/{p.id}/approve"' in body
     assert f'hx-post="/proposals/{p.id}/approve"' not in body
     assert "x-data='{ editing" in body
-    assert 'name="proposed"' in body
+    assert 'name="proposed_filename"' in body
+    assert 'name="proposed_path"' in body
     assert f'id="rename-row-{p.id}"' in body
-    assert 'value="filename"' in body
 
     mv = await client.get("/s/move", headers={"HX-Request": "true"})
     assert mv.status_code == 200
     mbody = mv.text
     assert "Artist/Album/Renamed.mp3" in mbody, "move renders the proposed_path facet (after value)"
     assert f'id="rename-row-{p.id}"' in mbody
-    assert 'value="filename"' in mbody
+    assert 'name="proposed_path"' in mbody
     assert "Changes Review" in mbody
 
 

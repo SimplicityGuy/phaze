@@ -27,6 +27,7 @@ from phaze.services.agent_capabilities import agent_versions, capability_is_curr
 from phaze.services.execution_dispatch import ReadyCandidates, count_ready, get_approved_dispatch_selection, read_ready_candidates
 from phaze.services.execution_preflight import get_execution_preflight
 from tests._execute_capability import execute_capable_status
+from tests._execute_start import post_execute_start
 from tests._same_origin import SAME_ORIGIN_HEADERS
 from tests.review.routers.test_execution_claim import _proposal, _row, app_client, redis_client  # noqa: F401  (fixtures)
 
@@ -86,8 +87,9 @@ async def _agent_with(session: AsyncSession, agent_id: str, last_status: Any) ->
     await session.commit()
 
 
-async def _start(client: AsyncClient) -> str:
-    response = await client.post("/execution/start")
+async def _start(client: AsyncClient, session: AsyncSession) -> str:
+    """POST /execution/start with the listed selection's version, as the confirm dialog does (phaze-np6nr)."""
+    response = await post_execute_start(client, session)
     assert response.status_code == 200, response.text
     return response.text
 
@@ -105,7 +107,7 @@ async def test_an_agent_without_a_fresh_claim_capability_gets_no_execute_job(
     stuck = await _proposal(session, agent_id="old-nas")
     sent = await _proposal(session, agent_id="agent-a")
 
-    await _start(client)
+    await _start(client, session)
 
     assert [call.kwargs["agent_id"] for call in enqueue.await_args_list] == ["agent-a"]
     row = await _row(session, stuck.id)
@@ -124,7 +126,7 @@ async def test_an_agent_with_the_capability_gets_work_whatever_its_version(
     await _agent_with(session, "agent-a", _CAPABLE[shape]())
     proposal = await _proposal(session, agent_id="agent-a")
 
-    body = await _start(client)
+    body = await _start(client, session)
 
     assert "Dispatched 1 proposal" in body
     assert [call.kwargs["agent_id"] for call in enqueue.await_args_list] == ["agent-a"]
@@ -145,7 +147,7 @@ async def test_the_preflight_and_the_dispatch_agree_on_which_agents_get_work(
 
     selection = await get_approved_dispatch_selection(session)
     preflight = await get_execution_preflight(session, pending=0, rejected=0)
-    await _start(client)
+    await _start(client, session)
 
     sent = {call.kwargs["agent_id"]: [item.proposal_id for item in call.kwargs["payload"].proposals] for call in enqueue.await_args_list}
     assert sent == {agent_id: [item.proposal_id for item in items] for agent_id, items in selection.groups.items()}
@@ -216,7 +218,7 @@ async def test_a_revoked_agent_is_never_sent_work_even_with_the_capability(
     await session.commit()
     proposal = await _proposal(session, agent_id="gone")
 
-    await _start(client)
+    await _start(client, session)
 
     assert enqueue.await_count == 0
     assert (await _row(session, proposal.id)).status == ProposalStatus.APPROVED

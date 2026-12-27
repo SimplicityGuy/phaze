@@ -46,6 +46,11 @@ def _glyph_cells() -> list[dict[str, int | float | None]]:
     return [{"camelot_number": 8, "energy": 0.2}, {"camelot_number": 9, "energy": 0.8}]
 
 
+def _edit_form(proposal: RenameProposal, filename: str) -> dict[str, str]:
+    """The Save form (phaze-ijym2): the new name, the stored folder, and the version the row was loaded at."""
+    return {"proposed_filename": filename, "proposed_path": proposal.proposed_path or "", "expected_updated_at": proposal.updated_at.isoformat()}
+
+
 async def _make_proposal(
     session: AsyncSession,
     *,
@@ -181,11 +186,11 @@ async def test_edit_swap_carries_the_glyph(client: AsyncClient, session: AsyncSe
     with_profile = await _make_proposal(session, with_profile=True)
     without_profile = await _make_proposal(session, with_profile=False)
 
-    resp = await client.patch(f"/proposals/{with_profile.id}/edit", data={"proposed": "Edited.mp3", "facet": "filename"})
+    resp = await client.patch(f"/proposals/{with_profile.id}/edit", data=_edit_form(with_profile, "Edited.mp3"))
     assert resp.status_code == 200
     _assert_has_glyph(resp.text)
 
-    resp = await client.patch(f"/proposals/{without_profile.id}/edit", data={"proposed": "Edited.mp3", "facet": "filename"})
+    resp = await client.patch(f"/proposals/{without_profile.id}/edit", data=_edit_form(without_profile, "Edited.mp3"))
     assert resp.status_code == 200
     _assert_no_glyph(resp.text)
 

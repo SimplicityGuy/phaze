@@ -111,15 +111,19 @@ async def test_operator_edit_keeps_the_recorded_model(
     p = await seed_pending_proposal(0.9)
     p.context_used = {LLM_MODEL_CONTEXT_KEY: "recorded-model-x"}
     await session.commit()
+    await session.refresh(p)
     pid = p.id
     resp = await client.patch(
         f"/proposals/{pid}/edit",
-        data={"proposed": "Edited.mp3", "facet": "filename"},
+        # phaze-ijym2 (the Changes Review epic): an edit saves the name and the folder together, against the loaded version.
+        data={"proposed_filename": "Edited.mp3", "proposed_path": p.proposed_path or "", "expected_updated_at": p.updated_at.isoformat()},
         headers={"HX-Request": "true", "HX-Target": f"rename-row-{pid}"},
     )
     assert resp.status_code == 200
     session.expire_all()
-    assert (await session.get(RenameProposal, pid)).context_used[LLM_MODEL_CONTEXT_KEY] == "recorded-model-x"
+    edited = await session.get(RenameProposal, pid)
+    assert edited is not None and edited.proposed_filename == "Edited.mp3", "the edit was saved"
+    assert edited.context_used[LLM_MODEL_CONTEXT_KEY] == "recorded-model-x"
 
 
 @pytest.mark.asyncio

@@ -354,7 +354,7 @@ async def test_the_session_is_committed_before_any_redis_or_broker_call(monkeypa
 
     monkeypatch.setattr(execution, "detect_collisions", AsyncMock(return_value=[]))
     monkeypatch.setattr(execution, "release_unsent_proposals", AsyncMock(return_value=0))
-    monkeypatch.setattr(execution, "claim_approved_proposals", AsyncMock(return_value={"agent-a": [_proposal("agent-a")]}))
+    monkeypatch.setattr(execution, "claim_listed_selection", AsyncMock(return_value={"agent-a": [_proposal("agent-a")]}))
     monkeypatch.setattr(execution, "count_revoked_skipped_proposals", AsyncMock(return_value=0))
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -659,7 +659,7 @@ async def test_the_progress_card_matches_the_pre_refactor_context_exactly(
     monkeypatch.setattr(execution, "_dispatch_scripts", lambda: scripts)
     monkeypatch.setattr(execution, "detect_collisions", AsyncMock(return_value=[]))
     monkeypatch.setattr(execution, "release_unsent_proposals", AsyncMock(return_value=0))
-    monkeypatch.setattr(execution, "claim_approved_proposals", AsyncMock(return_value=groups))
+    monkeypatch.setattr(execution, "claim_listed_selection", AsyncMock(return_value=groups))
     monkeypatch.setattr(execution, "count_revoked_skipped_proposals", AsyncMock(return_value=4))
 
     app = FastAPI()

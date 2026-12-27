@@ -131,8 +131,11 @@ _NOT_STORED = "never reaches a column; consumed as a control value in-route"
 _PREDICATE_OPERAND = "predicate operand (tsquery/ILIKE), never persisted -- sanitized before bind (phaze-qiwc)"
 
 PARAM_CLASSIFICATIONS: dict[tuple[str, str], str] = {
-    ("/proposals/{proposal_id}/edit", "proposed"): _TEXT,
-    ("/proposals/{proposal_id}/edit", "facet"): _WHITELIST,
+    # phaze-ijym2: Save sends the name and the folder together, plus the version the row was loaded at
+    # (parsed, and only compared in the UPDATE's WHERE clause, like Approve's token below).
+    ("/proposals/{proposal_id}/edit", "proposed_filename"): _TEXT,
+    ("/proposals/{proposal_id}/edit", "proposed_path"): _TEXT,
+    ("/proposals/{proposal_id}/edit", "expected_updated_at"): _NOT_STORED,
     ("/proposals/bulk", "action"): _WHITELIST,
     # phaze-exivg: the APPROVE button's optimistic-concurrency token (the row render's own
     # ``updated_at``, round-tripped via hx-vals). ``_parse_updated_at_token`` parses it before it
@@ -141,6 +144,13 @@ PARAM_CLASSIFICATIONS: dict[tuple[str, str], str] = {
     # column. A length bound would police a value FastAPI hands to ``datetime.fromisoformat``, not
     # a value Postgres stores.
     ("/proposals/{proposal_id}/approve", "expected_updated_at"): _NOT_STORED,
+    ("/proposals/{proposal_id}/approve", "content_digest"): _NOT_STORED,
+    # phaze-np6nr: the Execute confirm dialog's selection version is only compared with the version the
+    # claim recomputes (any other value refuses, nothing claimed), and listed_total is the count its button
+    # showed, parsed as at most nine digits for the refusal notice and otherwise dropped. Neither is stored;
+    # a length cap would turn a stale or odd value into a 422 instead of the refusal that shows the new list.
+    ("/execution/start", "selection_version"): _NOT_STORED,
+    ("/execution/start", "listed_total"): _NOT_STORED,
     # Skip and Undo use the same parsed, predicate-only optimistic-concurrency token.
     ("/proposals/{proposal_id}/reject", "expected_updated_at"): _NOT_STORED,
     ("/proposals/{proposal_id}/undo", "expected_updated_at"): _NOT_STORED,

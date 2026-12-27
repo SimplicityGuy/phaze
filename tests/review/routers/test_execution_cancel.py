@@ -25,6 +25,7 @@ from phaze.main import create_app
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY, _get_apply_increments_script, _get_cancel_batch_script, _get_promote_status_script
 from phaze.services import execution_cancel
+from tests._execute_start import post_execute_start
 from tests._saq_jobs_seed import create_saq_jobs, now_ms, seed_job
 from tests.review.routers.test_execution_claim import _agent, _proposal, _row, app_client, redis_client  # noqa: F401  (fixtures)
 
@@ -64,8 +65,8 @@ def aborted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return calls
 
 
-async def _start(client: AsyncClient, redis_client: redis_async.Redis) -> str:
-    response = await client.post("/execution/start")
+async def _start(client: AsyncClient, session: AsyncSession, redis_client: redis_async.Redis) -> str:
+    response = await post_execute_start(client, session)
     assert response.status_code == 200, response.text
     batch_id = await redis_client.get(ACTIVE_DISPATCH_KEY)
     assert batch_id
@@ -83,7 +84,7 @@ async def test_cancel_releases_the_lock_aborts_the_jobs_returns_unstarted_rows_a
     await _agent(session)
     unstarted = [await _proposal(session, name="alpha-take"), await _proposal(session, name="bravo-take")]
     started = await _proposal(session, name="charlie-take")
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     # The agent's claim check has let one file's move begin.
     await session.execute(update(RenameProposal).where(RenameProposal.id == started.id).values(exec_started_at=RenameProposal.created_at))
     await session.commit()
@@ -119,7 +120,7 @@ async def test_cancel_releases_the_lock_aborts_the_jobs_returns_unstarted_rows_a
     assert "document.getElementById('apply-confirm').showModal()" in page
 
     # A new start dispatches the released proposals, and only those.
-    again = await client.post("/execution/start")
+    again = await post_execute_start(client, session)
     assert "Dispatched 2 proposals" in again.text, again.text
     assert enqueue.await_count == 2
     new_batch = await redis_client.get(ACTIVE_DISPATCH_KEY)
@@ -135,7 +136,7 @@ async def test_an_htmx_cancel_sends_the_operator_back_to_a_fresh_apply_workspace
     client, _enqueue = app_client
     await _agent(session)
     await _proposal(session)
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
 
     response = await client.post(f"/execution/batches/{batch_id}/cancel", headers={"HX-Request": "true"})
 
@@ -163,7 +164,7 @@ async def test_a_row_the_agent_reported_before_the_release_keeps_its_status(
     client, _enqueue = app_client
     await _agent(session)
     done, broken, waiting = await _proposal(session), await _proposal(session), await _proposal(session)
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     await session.execute(update(RenameProposal).where(RenameProposal.id == done.id).values(status=ProposalStatus.EXECUTED.value))
     await session.execute(update(RenameProposal).where(RenameProposal.id == broken.id).values(status=ProposalStatus.FAILED.value))
     await session.commit()
@@ -182,10 +183,10 @@ async def test_cancel_is_idempotent_and_never_releases_a_newer_batchs_lock(
     client, _enqueue = app_client
     await _agent(session)
     await _proposal(session)
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     assert (await client.post(f"/execution/batches/{batch_id}/cancel")).status_code == 200
     await _proposal(session)
-    newer = await _start(client, redis_client)
+    newer = await _start(client, session, redis_client)
 
     again = await client.post(f"/execution/batches/{batch_id}/cancel")
 
@@ -206,7 +207,7 @@ async def test_cancel_without_a_readable_broker_still_releases_and_says_so(
     client, _enqueue = app_client
     await _agent(session)
     proposal = await _proposal(session)
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
 
     response = await client.post(f"/execution/batches/{batch_id}/cancel")
 
@@ -222,7 +223,7 @@ async def test_a_failing_abort_never_fails_the_cancel(
     client, _enqueue = app_client
     await _agent(session)
     proposal = await _proposal(session)
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     await create_saq_jobs(session)
     await _seed_batch_job(session, batch_id, status="queued")
     monkeypatch.setattr(execution_cancel, "abort_queued_job", AsyncMock(side_effect=RuntimeError("broker down")))
@@ -243,7 +244,7 @@ async def test_a_queued_job_the_abort_declines_is_counted_running_and_never_repo
     await _agent(session)
     unstarted = await _proposal(session, name="alpha-take")
     moving = await _proposal(session, name="bravo-take")
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     await session.execute(update(RenameProposal).where(RenameProposal.id == moving.id).values(exec_started_at=RenameProposal.created_at))
     await session.commit()
     await create_saq_jobs(session)
@@ -277,7 +278,7 @@ async def test_a_queued_retry_is_left_to_report_the_file_its_first_attempt_moved
     await _agent(session)
     moved = await _proposal(session, name="alpha-take")
     unstarted = await _proposal(session, name="bravo-take")
-    batch_id = await _start(client, redis_client)
+    batch_id = await _start(client, session, redis_client)
     await session.execute(update(RenameProposal).where(RenameProposal.id == moved.id).values(exec_started_at=RenameProposal.created_at))
     await session.commit()
     await create_saq_jobs(session)
@@ -307,7 +308,7 @@ async def test_the_batch_card_offers_cancel_behind_a_confirm_dialog(
     client, _enqueue = app_client
     await _agent(session)
     await _proposal(session)
-    fresh = await client.post("/execution/start")
+    fresh = await post_execute_start(client, session)
     batch_id = await redis_client.get(ACTIVE_DISPATCH_KEY)
 
     page = (await client.get("/s/apply", headers={"HX-Request": "true"})).text

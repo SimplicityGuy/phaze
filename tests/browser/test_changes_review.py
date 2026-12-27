@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell, settled
+from tests.browser.helpers import open_bulk_panel, open_shell, settled
 
 
 pytestmark = pytest.mark.browser
@@ -214,13 +214,15 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
     low = await seed.proposal(filename="slider-low.mp3", confidence=0.95)
     async with page_at(viewport="phone", theme=theme) as page:
         await page.emulate_media(reduced_motion="reduce")
-        await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc&page_size=50")
+        # phaze-p0iy7: q now filters the list and the preview, so the carried search is one both rows match.
+        await open_shell(page, "/s/rename?status=all&q=slider&sort=name&order=desc&page_size=50")
+        await open_bulk_panel(page)
         preview = page.get_by_role("region", name="Bulk approval preview")
-        await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
+        await preview.get_by_text("2 eligible at 90% matching “slider”", exact=True).wait_for()
         slider = page.get_by_label("Minimum confidence:", exact=False)
         await slider.focus()
         await slider.press("End")
-        await preview.get_by_text("1 eligible at 99%", exact=True).wait_for()
+        await preview.get_by_text("1 eligible at 99% matching “slider”", exact=True).wait_for()
         assert await page.locator('output[for="changes-confidence-threshold"]').inner_text() == "99%"
         assert await slider.evaluate("el => getComputedStyle(el).transitionDuration") == "0s"
         row = preview.locator(f'[data-preview-proposal="{high.id}"]')
@@ -245,8 +247,8 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
         query = parse_qs(requests[0].url.split("?", 1)[1], keep_blank_values=True)
         assert (
             query["status"] == ["all"]
-            and query["q"] == ["retained"]
-            and query["sort"] == ["filename"]
+            and query["q"] == ["slider"]
+            and query["sort"] == ["name"]
             and query["order"] == ["desc"]
             and query["page_size"] == ["50"]
             and query["threshold"] == ["99"]
@@ -268,6 +270,7 @@ async def test_selected_preview_response_cannot_restore_old_selection(page: Page
     first = await seed.proposal(filename="race-first.mp3", confidence=0.99)
     second = await seed.proposal(filename="race-second.mp3", confidence=0.99)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
     held = asyncio.Event()
@@ -338,6 +341,7 @@ async def test_selected_preview_response_cannot_restore_old_selection(page: Page
 async def test_failed_preview_clears_confirmation_and_refresh_recovers(page: Page, seed: Seeder) -> None:
     proposal = await seed.proposal(filename="failed-preview.mp3", confidence=0.99)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 90%", exact=True).wait_for()
     patches: list[Any] = []
@@ -359,14 +363,17 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     from urllib.parse import parse_qs
 
     proposal = await seed.proposal(filename="undo-threshold.mp3", confidence=0.99)
-    await open_shell(page, "/s/rename?status=all&q=retained&sort=filename&order=desc")
+    # phaze-p0iy7: q now filters the list and the preview, so the carried search is one the row matches.
+    await open_shell(page, "/s/rename?status=all&q=undo-threshold&sort=name&order=desc")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
-    await preview.get_by_text("1 eligible at 90%", exact=True).wait_for()
+    await preview.get_by_text("1 eligible at 90% matching “undo-threshold”", exact=True).wait_for()
     page.once("dialog", lambda dialog: dialog.accept())
     await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
     await page.get_by_text("1 approved, 0 skipped.", exact=True).wait_for()
     await page.locator("[data-action-status]").wait_for(state="detached", timeout=8000)
     assert await page.get_by_role("button", name="Undo this approval batch", exact=True).is_enabled()
+    await open_bulk_panel(page)
     slider = page.get_by_label("Minimum confidence:", exact=False)
     await slider.focus()
     await slider.press("End")
@@ -377,7 +384,7 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     request = await request_info.value
     assert parse_qs(request.post_data)["threshold"] == ["99"]
     query = parse_qs(request.url.split("?", 1)[1])
-    assert query["threshold"] == ["99"] and query["q"] == ["retained"] and query["sort"] == ["filename"]
+    assert query["threshold"] == ["99"] and query["q"] == ["undo-threshold"] and query["sort"] == ["name"]
     await page.get_by_text("1 reverted, 0 skipped. Edited, executed, or conflicting versions cannot be reverted.", exact=True).wait_for()
     assert await page.locator("#changes-confidence-threshold").input_value() == "99"
     await seed.session.refresh(proposal)
@@ -424,6 +431,7 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
     await seed.session.commit()
     async with page_at(viewport="phone", theme="dark") as page:
         await open_shell(page, "/s/rename?threshold=99")
+        await open_bulk_panel(page)
         preview = page.get_by_role("region", name="Bulk approval preview")
         await preview.get_by_text("500 eligible at 99%", exact=True).wait_for()
         assert "More than 500 eligible proposals match" in await preview.inner_text()
@@ -463,6 +471,7 @@ async def test_old_threshold_response_cannot_replace_current_99_preview(page: Pa
     high = await seed.proposal(filename="threshold-high.mp3", confidence=0.99)
     low = await seed.proposal(filename="threshold-low.mp3", confidence=0.95)
     await open_shell(page, "/s/rename")
+    await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("2 eligible at 90%", exact=True).wait_for()
     held = asyncio.Event()
@@ -515,6 +524,7 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     collision = await seed.proposal(filename="live-collision.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
     await seed.proposal(filename="live-collision-other.mp3", confidence=0.99, proposed_filename="same.mp3", proposed_path="synthetic/collision")
     await open_shell(page, "/s/rename?status=all")
+    await open_bulk_panel(page)
     slider = page.get_by_label("Minimum confidence:", exact=False)
     cue = page.locator(f"#changes-eligibility-{target.id}")
     checkbox = page.get_by_role("checkbox", name="Select live-floor.mp3", exact=True)
@@ -538,18 +548,21 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     assert "resolved" in await cue.inner_text()
     await row.get_by_role("button", name="UNDO", exact=True).click()
     await row.get_by_role("button", name="APPROVE", exact=True).wait_for()
-    assert "preview must confirm" in await cue.inner_text()
+    # phaze-3n885: an undo's row swap now checks its own destination for a conflict too (the row reserves it again), so it
+    # states eligibility as the page render does, instead of "preview must confirm".
+    assert "Eligible for selected bulk approval at 90%" in await cue.inner_text()
     assert await page.locator(f"#changes-eligibility-{target.id}").count() == 1
     await row.get_by_role("button", name="EDIT", exact=True).click()
-    await row.locator('input[name="proposed"]').fill("live-floor-reviewed.mp3")
+    await row.locator('input[name="proposed_filename"]').fill("live-floor-reviewed.mp3")
     await row.get_by_role("button", name="SAVE EDIT", exact=True).click()
     await row.get_by_role("button", name="APPROVE", exact=True).wait_for()
-    assert "preview must confirm" in await cue.inner_text()
+    # phaze-ijym2: an edit's row swap checks its own destination for a conflict, so it states eligibility as the page render does.
+    assert "Eligible for selected bulk approval at 90%" in await cue.inner_text()
     await slider.focus()
     await slider.press("End")
     await settled(page)
     assert "Excluded" in await cue.inner_text() and "99%" in await cue.inner_text()
     await slider.press("Home")
     await settled(page)
-    assert "90%" in await cue.inner_text() and "preview must confirm" in await cue.inner_text()
+    assert "Eligible for selected bulk approval at 90%" in await cue.inner_text()
     assert not await row.locator("[data-live-confidence-warning]").is_visible()

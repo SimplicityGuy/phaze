@@ -15,10 +15,13 @@ Exports:
 - :func:`get_approved_dispatch_selection` -- that read, plus the approved rows the dispatch leaves
   unclaimed: a destination that breaks a rule (phaze-1o8sm), an agent that has not reported the
   pre-move claim check (phaze-xxmru, :mod:`phaze.services.agent_capabilities`), or a copy set aside
-  on the Duplicates page (phaze-lolyg).
+  on the Duplicates page (phaze-lolyg); plus the selection's ``version`` (phaze-np6nr): a digest of
+  every row and what the dispatch would do with it, which the Execute confirm dialog posts back.
 - :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
   ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
   ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
+- :func:`claim_listed_selection` -- the claim Execute runs: only when the selection still has the
+  version the operator's dialog listed, checked and claimed in one transaction (phaze-np6nr).
 - :func:`release_unsent_proposals` -- the dispatcher withdrawing its own claim on
   rows whose job provably never reached the broker (``executing -> approved``).
 - :func:`list_batch_proposals` -- the proposals a batch has claimed and not yet reported on,
@@ -43,10 +46,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
-from sqlalchemy import ARRAY, CursorResult, String, bindparam, func, select, update
+from sqlalchemy import ARRAY, CursorResult, String, bindparam, exists, func, select, update
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.exc import DBAPIError
 import structlog
 
 from phaze.models.agent import Agent
@@ -60,6 +66,7 @@ from phaze.services.stage_status import dedup_resolved_clause
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
+    from datetime import datetime
     import uuid
 
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -113,27 +120,126 @@ class DispatchSelection(NamedTuple):
     ``groups`` is what it would claim, per agent. ``invalid`` is every row it would leave unclaimed
     because the destination breaks a name or folder rule, with the rules broken (phaze-1o8sm).
     ``awaiting_upgrade`` counts, per agent, the rows it would leave unclaimed because that agent has not
-    reported the pre-move claim check (phaze-xxmru); those rows are in neither of the other two.
-    ``set_aside`` is every row it would leave unclaimed because its copy was set aside on the Duplicates
-    page (phaze-lolyg). That reason wins over the other two: such a row is in none of them.
+    reported the pre-move claim check (phaze-xxmru). ``set_aside`` is every row it would leave unclaimed
+    because its copy was set aside on the Duplicates page (phaze-lolyg). Each row is in exactly one of
+    the four; :func:`_row_outcome` decides which.
+    ``version`` is the digest of all of it (:func:`_selection_version`, phaze-np6nr): the Execute
+    confirm dialog posts it back, and :func:`claim_listed_selection` claims only while it still holds.
+
+    Every field but ``version`` is one outcome a row can have, and is named in :data:`OUTCOME_FIELDS`.
     """
 
     groups: dict[str, list[ExecuteBatchProposalItem]]
     invalid: list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]
     awaiting_upgrade: dict[str, int]
     set_aside: list[ExecuteBatchProposalItem]
+    version: str
 
 
-async def get_approved_dispatch_selection(session: AsyncSession) -> DispatchSelection:
+RowOutcome = Literal["claim", "invalid", "awaiting_upgrade", "set_aside"]
+"""What the next dispatch does with one approved row. :func:`_row_outcome` is the one place that decides it.
+
+phaze-np6nr: the outcome is part of each row's entry in the selection ``version``, so a row that moves
+from one outcome to another (fixed, or newly rule-breaking) changes what the operator was shown and
+refuses the click. A NEW OUTCOME (a row the dispatch leaves unclaimed for a new reason) MUST add its tag
+here, its branch in :func:`_row_outcome`, and its :class:`DispatchSelection` field in :data:`OUTCOME_FIELDS`.
+``tests/review/services/test_execute_selection_version.py`` fails while a field has no tag.
+"""
+
+OUTCOME_FIELDS: dict[str, RowOutcome] = {"groups": "claim", "invalid": "invalid", "awaiting_upgrade": "awaiting_upgrade", "set_aside": "set_aside"}
+"""Each :class:`DispatchSelection` outcome field and the tag its rows carry in the version."""
+
+
+class _RowOutcome(NamedTuple):
+    tag: RowOutcome
+    violations: tuple[DestinationViolation, ...]
+
+
+def _row_outcome(row: _DispatchRow, *, set_aside: bool = False, capable: Collection[str] | None = None) -> _RowOutcome:
+    """What the next dispatch does with ``row``: claim it, or leave it unclaimed and why. The single classifier.
+
+    The claim's own predicates, in the order the preflight reports them: a set-aside copy (phaze-lolyg) first,
+    then an agent that has not reported the claim check (phaze-xxmru), then a destination that breaks a rule.
+    ``capable=None`` treats every agent as capable.
+    """
+    if set_aside:
+        return _RowOutcome("set_aside", ())
+    if capable is not None and row.agent_id not in capable:
+        return _RowOutcome("awaiting_upgrade", ())
+    violations = _row_violations(row)
+    return _RowOutcome("invalid" if violations else "claim", violations)
+
+
+_VERSION_SCHEME = b"phaze-np6nr/1\n"
+"""Prefix of every selection version, so a change to what a version covers can never equal an old one."""
+
+
+def _selection_version(entries: Iterable[tuple[_RowOutcome, _DispatchRow, datetime, list[str]]]) -> str:
+    """The digest of a selection: per row, in order, its outcome, its version, the wire item, and its agent's scan roots.
+
+    One JSON array per row, one row per line. JSON escapes every quote, backslash and newline inside a
+    string, so no file name can make two different selections encode to the same bytes, as a plain
+    join on a separator would (``a|b`` + ``c`` against ``a`` + ``b|c``).
+
+    ``updated_at`` is the row version every review write stamps (``TimestampMixin`` ``onupdate``, the
+    same value the Approve and Undo tokens carry). Source, destination and hash go in by value as well,
+    so the version does not rest on the timestamp alone. The scan roots are in because the dialog shows
+    each destination under its root.
+    """
+    digest = hashlib.sha256(_VERSION_SCHEME)
+    for outcome, row, updated_at, scan_roots in entries:
+        entry = [
+            outcome.tag,
+            str(row.proposal_id),
+            updated_at.isoformat(),
+            str(row.file_id),
+            row.agent_id,
+            row.current_path,
+            row.proposed_path,
+            row.proposed_filename,
+            row.sha256_hash,
+            list(scan_roots),
+        ]
+        digest.update(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool = False) -> DispatchSelection:
     """The approved rows the next dispatch would claim, plus the approved rows it would leave unclaimed (phaze-1o8sm).
 
-    One read, the claim's two predicates (:func:`_row_violations` and
-    :func:`~phaze.services.agent_capabilities.execute_capable_agent_ids`), so the Execute confirm dialog's
-    list and the dispatch cannot disagree about which rows move.
+    One read, one classifier (:func:`_row_outcome`, built on the claim's own predicates: the set-aside
+    marker, :func:`~phaze.services.agent_capabilities.execute_capable_agent_ids` and :func:`_row_violations`),
+    so the Execute confirm dialog's list and the dispatch cannot disagree about which rows move. ``invalid``
+    is every approved row on a capable, non-revoked agent whose destination breaks a name or folder rule,
+    with the rules it breaks, in the same order as ``groups``.
+
+    ``lock=True`` (phaze-np6nr) reads the same rows ``FOR UPDATE OF proposals``, in the same order, so
+    no approve, undo, edit or reject can change one of them before this transaction ends. Only
+    :func:`claim_listed_selection` passes it; the Execute page's read stays lock-free.
+
+    An approved row on a REVOKED agent is not in the selection and not in its version: it never moves
+    and the dialog only counts it, so a change among those rows runs the listed batch as it was shown.
+    Set-aside and awaiting-upgrade rows ARE in the version, each under its own tag: the dialog names
+    both, so a copy set aside or undone, or an agent upgraded, after the page rendered refuses the click.
     """
     capable = await execute_capable_agent_ids(session)
+    # Plain columns, never the whole proposal row: its stored ``context_used`` is most of a row's bytes and nothing here reads it.
     stmt = (
-        select(RenameProposal, FileRecord, dedup_resolved_clause().label("set_aside"))
+        select(
+            RenameProposal.id,
+            RenameProposal.proposed_path,
+            RenameProposal.proposed_filename,
+            RenameProposal.updated_at,
+            FileRecord.id.label("file_id"),
+            FileRecord.agent_id,
+            FileRecord.current_path,
+            FileRecord.sha256_hash,
+            Agent.scan_roots,
+            # phaze-lolyg: the claim's own predicate (``~dedup_resolved_clause()``), read for the preflight.
+            dedup_resolved_clause().label("set_aside"),
+        )
+        .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
         .where(
@@ -142,25 +248,30 @@ async def get_approved_dispatch_selection(session: AsyncSession) -> DispatchSele
         )
         .order_by(FileRecord.agent_id, RenameProposal.created_at, RenameProposal.id)
     )
+    if lock:
+        stmt = stmt.with_for_update(of=RenameProposal)
     result = await session.execute(stmt)
-    rows: list[_DispatchRow] = []
-    set_aside: list[ExecuteBatchProposalItem] = []
-    for proposal, file, is_set_aside in result.all():
-        row = _DispatchRow(
-            proposal.id, proposal.proposed_path, proposal.proposed_filename, file.id, file.agent_id, file.current_path, file.sha256_hash
+    read = [
+        (
+            _DispatchRow(row.id, row.proposed_path, row.proposed_filename, row.file_id, row.agent_id, row.current_path, row.sha256_hash),
+            row.updated_at,
+            row.scan_roots or [],
+            bool(row.set_aside),
         )
-        # phaze-lolyg: the claim's own predicate (``~dedup_resolved_clause()``), read for the preflight.
-        if is_set_aside:
-            set_aside.append(_wire_item(row))
-        else:
-            rows.append(row)
+        for row in result.all()
+    ]
+    classified = [(_row_outcome(row, set_aside=marked, capable=capable), row, updated_at, scan_roots) for row, updated_at, scan_roots, marked in read]
     awaiting_upgrade: dict[str, int] = defaultdict(int)
-    for row in rows:
-        if row.agent_id not in capable:
+    for outcome, row, _at, _roots in classified:
+        if outcome.tag == "awaiting_upgrade":
             awaiting_upgrade[row.agent_id] += 1
-    violations = [(row, _row_violations(row)) for row in rows if row.agent_id in capable]
-    skipped = [(_wire_item(row), found) for row, found in violations if found]
-    return DispatchSelection(_group_items(row for row, found in violations if not found), skipped, dict(awaiting_upgrade), set_aside)
+    return DispatchSelection(
+        groups=_group_items(row for outcome, row, _at, _roots in classified if outcome.tag == "claim"),
+        invalid=[(_wire_item(row), outcome.violations) for outcome, row, _at, _roots in classified if outcome.tag == "invalid"],
+        awaiting_upgrade=dict(awaiting_upgrade),
+        set_aside=[_wire_item(row) for outcome, row, _at, _roots in classified if outcome.tag == "set_aside"],
+        version=_selection_version(classified),
+    )
 
 
 class _DispatchRow(NamedTuple):
@@ -385,6 +496,81 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None)
         )
     return _group_items(row for row in rows if row.proposal_id not in late)
+
+
+_LOCK_CONFLICT_SQLSTATES = frozenset({"40P01", "40001"})
+"""deadlock_detected and serialization_failure: Postgres aborted this side of a lock conflict, and nothing it did survives."""
+
+
+async def claim_listed_selection(
+    session: AsyncSession, batch_id: uuid.UUID, listed_version: str | None
+) -> dict[str, list[ExecuteBatchProposalItem]] | None:
+    """Claim the approved rows for ``batch_id`` only if they are exactly the ones the operator was shown. Does NOT commit.
+
+    phaze-np6nr: the Execute confirm dialog lists the selection as it was when the page was rendered, and
+    posts that selection's ``version`` (:class:`DispatchSelection`). The claim used to take whatever was
+    approved at click time, so a row approved, edited or undone in another tab after the dialog loaded
+    moved (or did not) without the dialog having said so. Returns the claimed groups, or ``None`` when
+    the selection is no longer the listed one; on ``None`` the caller ROLLS BACK, and nothing was claimed.
+
+    One transaction, READ COMMITTED, three steps:
+
+    1. Read the selection ``FOR UPDATE OF proposals`` and compare its version with ``listed_version``.
+       Every listed row is now locked by this transaction. A concurrent undo, edit or reject of one either
+       committed first (then this read, or Postgres's re-check of the row it waited for, sees the new row
+       and the version differs) or waits for this transaction and then finds the row ``executing``, which
+       none of those transitions accept (phaze-jm3z5).
+    2. :func:`claim_approved_proposals`, unchanged: the claim's own predicates, its own UPDATE.
+    3. The claimed groups must equal the selection's, item for item. A row approved after step 1's
+       snapshot is not locked by it, but the UPDATE's later snapshot claims it, so this differs and the
+       click is refused; a row whose agent was revoked between the steps drops out of the claim, likewise.
+
+    So the claim takes the listed rows and nothing else, or nothing. Residual, by design: a row approved
+    between steps 1 and 2 whose destination breaks a rule changes neither list's claimed rows and is not
+    refused. Approval already refuses such a row, and it would not move anyway.
+
+    Postgres may abort this transaction to break a deadlock with a concurrent bulk approve that locks
+    rows in another order (``40P01``) or on a serialization failure (``40001``); that answers ``None``
+    as well, so the operator is shown the current list instead of an error.
+    """
+    if not listed_version:
+        return None
+    try:
+        selection = await get_approved_dispatch_selection(session, lock=True)
+        if selection.version != listed_version:
+            return None
+        groups = await claim_approved_proposals(session, batch_id)
+    except DBAPIError as exc:
+        sqlstate = getattr(exc.orig, "sqlstate", None)
+        if sqlstate not in _LOCK_CONFLICT_SQLSTATES:
+            raise
+        logger.warning("dispatch: the listed claim lost a lock conflict; nothing was claimed", batch_id=str(batch_id), sqlstate=sqlstate)
+        return None
+    if groups != selection.groups:
+        logger.warning("dispatch: the approved rows changed between the listed check and the claim; nothing was claimed", batch_id=str(batch_id))
+        return None
+    return groups
+
+
+JUST_CLAIMED_SECONDS = 60
+"""How recent, by the database clock, an ``executing`` claim must be to count as one another click made just now.
+
+``start_execution`` commits its claim and then seeds the batch in Redis straight away; that gap is
+milliseconds, and 60 s covers a slow seed on a loaded machine with room to spare. It stays far below the
+time a batch left behind by a dead dispatch keeps its rows ``executing`` before the reconciler releases
+them, so such rows never make a stale list read as "already started".
+"""
+
+
+async def has_just_claimed_proposals(session: AsyncSession) -> bool:
+    """Whether a claim made in the last :data:`JUST_CLAIMED_SECONDS` still holds rows ``executing``.
+
+    The claim stamps ``updated_at`` with the claiming transaction's ``now()``; it is compared with
+    ``statement_timestamp()``, so both sides are the database's clock, never this process's.
+    """
+    recent = func.statement_timestamp() - func.make_interval(0, 0, 0, 0, 0, 0, JUST_CLAIMED_SECONDS)
+    stmt = select(exists().where(RenameProposal.status == ProposalStatus.EXECUTING.value, RenameProposal.updated_at >= recent))
+    return bool((await session.execute(stmt)).scalar_one())
 
 
 _RELEASE_PAGE = 1_000

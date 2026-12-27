@@ -258,3 +258,17 @@ def wants_fragment(request: Request) -> bool:
         True only for a live htmx swap; False for every full-document case above.
     """
     return is_htmx_request(request) and not is_history_restore(request)
+
+
+CHANGES_REVIEW_CHANGED_EVENT = "changes-review-changed"
+"""The event every Changes Review decision answers with, as ``HX-Trigger`` (phaze-3n885).
+
+Approve, Reject, Undo and Edit on a row, a tag write or undo, and the bulk approve, reject, undo and tag
+write each swap only what they changed. The event then reaches ``<body>``: the counts refresh
+(``changes_workspace.html``, ``GET /proposals/review-counts``) re-reads the header, tab and rail counts
+once, debounced, and the list re-requests its bulk-approval preview in the scope it was showing. Firing
+on a page with no listener (any other workspace) does nothing.
+"""
+
+CHANGES_REVIEW_CHANGED_HEADERS: dict[str, str] = {"HX-Trigger": CHANGES_REVIEW_CHANGED_EVENT}
+"""Response headers that announce :data:`CHANGES_REVIEW_CHANGED_EVENT`."""

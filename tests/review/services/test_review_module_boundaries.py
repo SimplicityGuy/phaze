@@ -61,7 +61,7 @@ async def test_facade_can_substitute_changes_review_port(monkeypatch: pytest.Mon
     result = review.ChangesReviewPage(
         rows=[],
         pagination=Pagination(page=1, page_size=25, total=0),
-        stats=review.ChangesReviewStats(all=0, needs_review=0, approved=0, blocked=0, rejected=0),
+        stats=review.ChangesReviewStats(all=0, needs_review=0, approved=0, executed=0, blocked=0, rejected=0),
     )
     fake = _FakeChangesReader(result)
     session = object()
@@ -91,7 +91,8 @@ class _AdapterSession:
     ("factory", "method", "kwargs", "expected"),
     [
         ("_changes_reader", "get_pending_proposal_rows", {}, review.PendingProposalRows([], 0, 0)),
-        ("_tagwrite_reader", "get_tagwrite_review_page", {}, review.TagwriteReviewPage([], False)),
+        # phaze-3n885: a failed tag read is unknown (None), never an empty queue counted as 0.
+        ("_tagwrite_reader", "get_tagwrite_review_page", {}, None),
         # phaze-c38fj: a failed read is unknown (None), never an empty list.
         ("_dedupe_reader", "get_dedupe_groups", {"limit": review.GROUP_PAGE_SIZE}, None),
         ("_cue_reader", "get_cue_review_cards", {}, None),

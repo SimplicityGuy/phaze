@@ -65,15 +65,36 @@
         previewScope: "filtered",
         previewSelection: {{ changes_selected | join(',') | tojson }},
         previewReady: false,
-        previewLoading: true,
+        previewLoading: false,
+        bulkOpen: false,
+        openBulk() {
+            this.bulkOpen = true;
+            {# Nothing is fetched while the panel is closed. A list that is not current (never loaded, or a decision since) is read fresh now, and Approve stays disabled until it lands. #}
+            if (!this.previewReady && !this.previewLoading) {
+                const form = this.$root.querySelector("form[data-bulk-preview-request]");
+                if (window.htmx && form) window.htmx.trigger(form, "bulk-open");
+            }
+            setTimeout(() => { const slider = this.$root.querySelector("#changes-confidence-threshold"); if (slider && this.bulkOpen) slider.focus({ preventScroll: true }); }, 0);
+        },
+        closeBulk() {
+            this.bulkOpen = false;
+            setTimeout(() => { const toggle = this.$root.querySelector("#changes-bulk-toggle"); if (toggle) toggle.focus({ preventScroll: true }); }, 0);
+        },
+        bulkEscape(event) {
+            if (event.defaultPrevented || !this.bulkOpen) return;
+            event.preventDefault();
+            this.closeBulk();
+        },
         previewFailed: false,
+        previewQuiet: false,
         invalidatePreview() {
+            this.previewQuiet = false;
             this.previewGeneration++;
             this.previewReady = false;
             this.previewLoading = false;
             this.previewFailed = false;
             const result = this.$root.querySelector("#changes-approval-preview");
-            if (result) result.replaceChildren();
+            if (result) { result.replaceChildren(); result.style.minHeight = ""; }
         },
         isPreview(event) {
             return event.detail.elt && event.detail.elt.closest("[data-bulk-preview-request]");
@@ -93,10 +114,15 @@
         previewStarted(event) {
             if (!this.isPreview(event)) return;
             this.previewReady = false;
-            this.previewLoading = true;
             this.previewFailed = false;
+            {# phaze-3n885: a re-read after a decision keeps the old list on screen (approval stays disabled) until the new one lands, so the rows below do not jump while the operator triages. #}
+            this.previewLoading = !this.previewQuiet;
             const result = this.$root.querySelector("#changes-approval-preview");
-            if (result) result.replaceChildren();
+            if (!result) return;
+            {# The box also keeps its height through a quiet re-read: a row leaving the preview must not pull the list up under the focus of the operator. A preview the operator asks for (threshold, selection, Refresh) lets it go again. #}
+            if (this.previewQuiet) { result.style.minHeight = result.offsetHeight + "px"; return; }
+            result.style.minHeight = "";
+            result.replaceChildren();
         },
         previewBeforeSwap(event) {
             if (!event.detail.target || event.detail.target.id !== "changes-approval-preview") return;
@@ -113,11 +139,35 @@
             if (Number(parameters.preview_generation) !== this.previewGeneration || Number(parameters.threshold) !== this.threshold) return;
             this.previewLoading = false;
             this.previewFailed = !event.detail.successful;
-            if (this.previewFailed) this.previewReady = false;
+            if (this.previewFailed) {
+                this.previewReady = false;
+                const result = this.$root.querySelector("#changes-approval-preview");
+                if (result) result.replaceChildren();
+            }
+            this.previewQuiet = false;
         },
         thresholdChanged() {
             this.invalidatePreview();
             this.sync();
+        },
+        previewRefreshTimer: null,
+        decisionChanged() {
+            {# phaze-3n885: the list on screen may now offer a row that is no longer eligible, so it stops being approvable AT ONCE, not after the debounce and the request. Quiet: the old list stays visible, with no "changed" hint, until the re-read lands (previewFinished turns quiet off again). #}
+            this.previewReady = false;
+            this.previewQuiet = true;
+            clearTimeout(this.previewRefreshTimer);
+            {# A closed panel reads nothing: the list is dropped and openBulk() reads a fresh one. #}
+            if (!this.bulkOpen) return this.invalidatePreview();
+            this.previewRefreshTimer = setTimeout(() => {
+                if (document.getElementById(this.$root.id) !== this.$root) return;
+                const trigger = this.previewScope === "selected"
+                    ? this.$root.querySelector("[data-selected-preview]")
+                    : this.$root.querySelector("form[data-bulk-preview-request]");
+                const usable = window.htmx && trigger && !(this.previewScope === "selected" && (!this.selected.length || trigger.matches(":disabled")));
+                {# Nothing left to re-read (an emptied selection): drop the stale list and say the preview needs refreshing. #}
+                if (!usable) return this.invalidatePreview();
+                window.htmx.trigger(trigger, this.previewScope === "selected" ? "click" : "submit");
+            }, 300);
         },
         focusedRow: null,
         shortcut: null,
@@ -137,20 +187,26 @@
             row.scrollIntoView({ block: "nearest" });
         },
         triage(event) {
-            if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || this.triageRequest) return;
+            if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
             if (event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])")) return;
             if (Array.from(document.querySelectorAll("dialog[open], [role=dialog], [aria-modal=true]")).some(el => el.getClientRects().length && getComputedStyle(el).visibility !== "hidden")) return;
-            if (this.reviewRows().some(row => row.querySelector("input[name=proposed]"))) return;
+            if (this.reviewRows().some(row => row.querySelector("input[name=proposed_filename]"))) return;
+            const key = event.key.toLowerCase();
+            if (key === "z") {
+                event.preventDefault();
+                this.undoLast();
+                return;
+            }
+            if (this.triageRequest) return;
             const rows = this.reviewRows();
             const row = rows.find(item => item.id === this.focusedRow) || rows[0];
             if (!row) return;
-            const key = event.key.toLowerCase();
             if (key === "j" || key === "k") {
                 event.preventDefault();
                 this.focusRow(rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(row) + (key === "j" ? 1 : -1)))]);
                 return;
             }
-            const action = { a: "approve", e: "edit", s: "skip", z: "undo" }[key];
+            const action = { a: "approve", e: "edit", r: "reject", s: "reject" }[key];
             if (!action) return;
             const button = row.querySelector(`[data-review-action="${action}"]`);
             if (!button || button.matches(":disabled") || !button.getClientRects().length) return;
@@ -159,6 +215,81 @@
             this.shortcut = row.id;
             button.click();
             this.shortcut = null;
+        },
+        {# phaze-mhys1: Z undoes the LAST decision made on this page, wherever focus is. lastDecision is the whole of it: { rowId, kind, name, url, token } with the URL and version the row had right after the decision. It is set only by decisionSettled, cleared by decisionStarted (the operator own Undo or Save on that row), by an undo, and by the list being swapped (bulk action, tab switch, reload: the Alpine root is replaced). A failed decision leaves it as it was. #}
+        lastDecision: null,
+        saving: 0,
+        undoRequest: null,
+        undoMessage: "",
+        undoTimer: null,
+        say(message) {
+            {# Emptied first, so the same sentence twice is two changes to the live region and is announced twice. #}
+            clearTimeout(this.undoTimer);
+            this.undoMessage = "";
+            this.undoTimer = setTimeout(() => {
+                this.undoMessage = message;
+                this.undoTimer = setTimeout(() => { this.undoMessage = ""; }, 8000);
+            }, 60);
+        },
+        undoLast() {
+            if (this.saving || this.undoRequest) return this.say("Still saving, try again");
+            const last = this.lastDecision;
+            if (!last) return this.say("Nothing to undo");
+            const row = this.$root.querySelector(`[id="${last.rowId}"]`);
+            if (!row) {
+                this.lastDecision = null;
+                return this.say(`Not undone: ${last.name} is no longer on this page.`);
+            }
+            const url = new URL(last.url, window.location.origin);
+            url.searchParams.set("threshold", this.threshold);
+            this.undoRequest = { ...last, xhr: null, focusInRow: row.contains(document.activeElement) };
+            this.lastDecision = null;
+            const request = this.undoRequest;
+            const sent = Promise.resolve(window.htmx.ajax("PATCH", url.pathname + url.search, { source: row, target: row, swap: "outerHTML", values: { expected_updated_at: last.token } }));
+            {# htmx.ajax settles its promise when the request is done, refused, cancelled or swapped nothing: whatever happens, "still saving" ends here, with no timer to guess at it. (A cancelled request fires no event of its own.) The swap is done by then, so focus that was inside the replaced row goes back to the new row (a button in it is gone). #}
+            sent.finally(() => {
+                if (this.undoRequest === request) this.undoRequest = null;
+                const swapped = this.$root.querySelector(`[id="${request.rowId}"]`);
+                if (swapped && request.focusInRow) swapped.focus({ preventScroll: true });
+            });
+        },
+        decisionStarted(event) {
+            const button = event.detail.elt;
+            const row = button.closest && button.closest("[data-review-row]");
+            if (this.undoRequest && !this.undoRequest.xhr && event.detail.elt.id === this.undoRequest.rowId) this.undoRequest.xhr = event.detail.xhr;
+            const action = button.dataset ? button.dataset.reviewAction : "";
+            if (!row || !action || button === row) return;
+            if (["approve", "reject"].includes(action)) {
+                {# The request carries what it is, so settling it needs no lookup table; saving counts the decisions not yet on the page. #}
+                event.detail.xhr.phazeDecision = { action, rowId: row.id };
+                this.saving += 1;
+            } else if (this.lastDecision && this.lastDecision.rowId === row.id) this.lastDecision = null;
+        },
+        decisionFinished(event) {
+            const xhr = event.detail.xhr;
+            if (this.undoRequest && xhr === this.undoRequest.xhr) {
+                const request = this.undoRequest;
+                if (event.detail.successful) return this.say(`Undid ${request.kind === "approve" ? "approval" : "rejection"} of ${request.name}`);
+                let reason = "";
+                try { reason = JSON.parse(xhr.responseText).detail; } catch { reason = ""; }
+                this.undoRequest = null;
+                return this.say(`Not undone: ${typeof reason === "string" && reason ? reason : "the row could not be confirmed."}`);
+            }
+            if (!xhr || !xhr.phazeDecision) return;
+            if (!event.detail.successful) { delete xhr.phazeDecision; this.saving -= 1; return; }
+            {# A 2xx that swaps nothing never settles; do not stay "saving" for ever. #}
+            setTimeout(() => { if (xhr.phazeDecision) { delete xhr.phazeDecision; this.saving -= 1; } }, 4000);
+        },
+        decisionSettled(event) {
+            const xhr = event.detail.xhr;
+            const made = xhr && xhr.phazeDecision;
+            if (!made) return;
+            delete xhr.phazeDecision;
+            this.saving -= 1;
+            const row = made && this.$root.querySelector(`[id="${made.rowId}"]`);
+            const undo = row && row.querySelector("[data-review-action=undo][hx-vals]");
+            const token = undo ? (JSON.parse(undo.getAttribute("hx-vals")).expected_updated_at || "") : "";
+            this.lastDecision = row && token ? { rowId: made.rowId, kind: made.action, name: row.dataset.reviewFile || "this row", url: undo.getAttribute("hx-patch"), token } : null;
         },
         triageStarted(event) {
             const row = event.detail.elt.closest("[data-review-row]");
@@ -222,13 +353,81 @@
      }'
       x-init="selected = selected.filter(id => visible.includes(id)); $watch('selected', () => sync()); $nextTick(() => { sync(); markRow(reviewRows()[0]); })"
       @keydown.window="triage($event)"
+      @changes-review-changed.window="decisionChanged()"
       @focusin="markRow($event.target.closest('[data-review-row]'))"
       @htmx:config-request.camel="previewConfig($event)"
-      @htmx:before-request.camel="triageStarted($event); previewStarted($event)"
+      @htmx:before-request.camel="decisionStarted($event); triageStarted($event); previewStarted($event)"
       @htmx:before-swap.camel="previewBeforeSwap($event)"
-      @htmx:after-request.camel="triageFinished($event); previewFinished($event)"
-      @htmx:after-settle.camel="triageSettled($event)">
-    <p class="mb-4 text-xs text-muted" data-review-hotkeys>Keyboard: J/K move · A approve · E edit · S skip · Z undo. Shortcuts pause while editing or a dialog is open.</p>
+      @htmx:after-request.camel="decisionFinished($event); triageFinished($event); previewFinished($event)"
+      @htmx:after-settle.camel="decisionSettled($event); triageSettled($event)">
+    <nav class="{{ ui.tab_nav_class }} mb-4" aria-label="Changes Review filters">
+        {# phaze-3n885: changes_stats is None when the counts could not be read; every chip is then a dash, never 0. #}
+        {% set _cs = changes_stats %}
+        {# changes_tabs is services/review_changes.CHANGES_TABS: the one tab list, shared with the counts refresh. #}
+        {% for value, label in changes_tabs %}
+        {% set count = _cs[value] if _cs is not none else none %}
+        <a href="{{ changes_urls[value] }}" data-changes-nav
+           hx-get="{{ changes_urls[value] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
+           {% if changes_view.status == value and not changes_file %}aria-current="page"{% endif %}
+           class="{{ ui.tab_class(changes_view.status == value and not changes_file) }}">
+            {# phaze-3n885: the chip's wrapper id is what GET /proposals/review-counts swaps (_changes_counts.html). #}
+            {{ label }} <span id="changes-tab-count-{{ value }}" data-changes-count>{{ ui.tab_count(count) }}</span>{% if value == "blocked" %}{% with oob=false %}{% include "pipeline/partials/_changes_set_aside_count.html" %}{% endwith %}{% endif %}
+        </a>
+        {% endfor %}
+    </nav>
+    {% if changes_file %}{% include "pipeline/partials/_changes_file_notice.html" %}{% endif %}
+
+    {# phaze-mhys1: Z must be seen wherever the list is scrolled. A zero-height sticky box between the tabs and the toolbar holds the message to the right of the button: it takes no room when empty, shifts no row when a message appears, and (pointer-events-none) takes no click from a tab or the button. The status node is always rendered, never display:none, so a screen reader announces the text when it arrives. #}
+    <div class="pointer-events-none sticky top-0 z-20 h-0"><p role="status" aria-live="polite" aria-atomic="true" data-undo-status x-text="undoMessage" class="pointer-events-none relative ml-auto w-[calc(100%-9rem)] rounded-md bg-white px-2 py-1 text-right text-sm text-info empty:bg-transparent empty:p-0 dark:bg-phaze-bg"></p></div>
+    {# Order: tabs, the search and sort bar (phaze-p0iy7), this toolbar, the bulk panel, the rows.
+       The bar is a GET form for this page, and the URL it pushes is the state: q, sort and order from the form, the tab
+       and page size as hidden fields, the threshold and selection in the URL that sync() keeps. Reload and Back
+       therefore restore the view. A search or sort change starts at page 1.
+       The text applies on Enter or the Search button, not while typing (the swap replaces this form); the selects apply
+       on change. `data-changes-nav` lets sync() keep the selection and threshold in the form's request. #}
+    <form id="changes-search-bar" role="search" aria-label="Search and sort decisions" data-changes-search-bar data-changes-nav
+          action="/s/rename" method="get" hx-get="/s/rename" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
+          hx-trigger="submit, change from:#changes-sort, change from:#changes-order, change from:#changes-group"
+          class="mb-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
+        <input type="hidden" name="status" value="{{ changes_view.status }}">
+        <input type="hidden" name="page_size" value="{{ changes_view.page_size }}">
+        <div class="flex min-w-0 flex-1 flex-col gap-1">
+            <label for="changes-search" class="text-xs text-muted">Search old name, new name or folder</label>
+            <div class="flex gap-2">
+                <input type="search" id="changes-search" name="q" value="{{ changes_search }}" maxlength="{{ changes_search_max }}" autocomplete="off"
+                       class="min-h-11 min-w-0 flex-1 rounded-md border border-gray-300 bg-white px-3 py-1 text-sm sm:min-h-0 dark:border-phaze-border dark:bg-phaze-bg">
+                <button type="submit" class="{{ ui.btn('secondary', 'sm', 'min-h-11 sm:min-h-0') }}">Search</button>
+            </div>
+        </div>
+        <div class="flex gap-2">
+            {# phaze-0dt94: grouping is a view choice in the URL (group=folder), never a filter. #}
+            <label class="flex min-h-11 items-center gap-2 text-sm sm:min-h-0 sm:self-end sm:pb-1"><input type="checkbox" id="changes-group" name="group" value="folder"{% if changes_group %} checked{% endif %}> Group by folder</label>
+            <div class="flex flex-1 flex-col gap-1">
+                <label for="changes-sort" class="text-xs text-muted">Sort by</label>
+                <select id="changes-sort" name="sort" class="min-h-11 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm sm:min-h-0 dark:border-phaze-border dark:bg-phaze-bg">
+                    {% for key, label in changes_sort_choices %}<option value="{{ key }}"{% if changes_sort.key == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
+                </select>
+            </div>
+            <div class="flex flex-1 flex-col gap-1">
+                <label for="changes-order" class="text-xs text-muted">Order</label>
+                <select id="changes-order" name="order" class="min-h-11 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm sm:min-h-0 dark:border-phaze-border dark:bg-phaze-bg">
+                    <option value="asc"{% if changes_sort.order == "asc" %} selected{% endif %}>{{ "Lowest first" if changes_sort.key == "confidence" else "A to Z" }}</option>
+                    <option value="desc"{% if changes_sort.order == "desc" %} selected{% endif %}>{{ "Highest first" if changes_sort.key == "confidence" else "Z to A" }}</option>
+                </select>
+            </div>
+        </div>
+    </form>
+    {% if changes_search %}
+    <p class="-mt-2 mb-4 text-sm" data-changes-search-summary>Showing only decisions matching <strong class="break-all">“{{ changes_search }}”</strong>. The tab counts are matches; the header counts the whole queue.
+        <a href="{{ changes_clear_search_url }}" data-changes-nav hx-get="{{ changes_clear_search_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="ml-1 inline-flex min-h-11 items-center text-link hover:underline sm:min-h-0">Clear search</a></p>
+    {% endif %}
+    {% if not changes_file %}
+    <div class="mb-4">
+        <button type="button" id="changes-bulk-toggle" aria-expanded="false" :aria-expanded="bulkOpen.toString()" aria-controls="changes-bulk-panel"
+                @click="bulkOpen ? closeBulk() : openBulk()" class="{{ ui.btn('secondary', 'sm') }}">Bulk approval</button>
+    </div>
+    {% endif %}
+    {# A finished bulk action reports here, directly under the button, with its batch undo. #}
     {% if changes_toast is defined and changes_toast %}
     {{ ui.action_status(changes_toast) }}
     {% if bulk_undo_tokens | default([]) %}
@@ -240,28 +439,13 @@
     </form>
     {% endif %}
     {% endif %}
-    <nav class="{{ ui.tab_nav_class }} mb-4" aria-label="Changes Review filters">
-        {% set tabs = [
-            ("all", "All", changes_stats.all),
-            ("needs_review", "Needs Review", changes_stats.needs_review),
-            ("approved", "Approved", changes_stats.approved),
-            ("blocked", "Blocked", changes_stats.blocked),
-            ("rejected", "Rejected", changes_stats.rejected),
-        ] %}
-        {% for value, label, count in tabs %}
-        <a href="{{ changes_urls[value] }}" data-changes-nav
-           hx-get="{{ changes_urls[value] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
-           {% if changes_view.status == value %}aria-current="page"{% endif %}
-           class="{{ ui.tab_class(changes_view.status == value) }}">
-            {{ label }} {{ ui.tab_count(count) }}{% if value == "blocked" and changes_stats.set_aside | default(0) %} <span data-changes-set-aside-count class="text-xs font-normal text-muted">· {{ changes_stats.set_aside | thousands }} {{ dedupe_words.past }}</span>{% endif %}
-        </a>
-        {% endfor %}
-    </nav>
 
-    <section aria-labelledby="bulk-threshold-heading" class="mb-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-phaze-border dark:bg-phaze-panel">
+    {# phaze-0dt94: the file view has no bulk approval: no button, panel, checkboxes or tag section, so no bulk write can come from it. #}
+    {% if not changes_file %}
+    <section id="changes-bulk-panel" x-show="bulkOpen" x-cloak style="display: none" @keydown.escape="bulkEscape($event)" aria-labelledby="bulk-threshold-heading" class="mb-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-phaze-border dark:bg-phaze-panel">
         <h2 id="bulk-threshold-heading" class="text-sm font-semibold">Preview bulk approval</h2>
         <form data-bulk-preview-request hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML"
-              hx-trigger="load, input delay:180ms, submit" hx-sync="#changes-approval-preview:replace" hx-disabled-elt="find button">
+              hx-trigger="bulk-open, input delay:180ms, submit" hx-sync="#changes-approval-preview:replace" hx-disabled-elt="find button">
             <input type="hidden" name="scope" value="filtered">
             <label for="changes-confidence-threshold" class="mt-2 block text-sm">Minimum confidence: <output for="changes-confidence-threshold" x-text="threshold + `%`">{{ changes_threshold }}%</output></label>
             <input id="changes-confidence-threshold" name="threshold" type="range" min="90" max="99" step="1" value="{{ changes_threshold }}"
@@ -271,97 +455,78 @@
         </form>
         <p role="status" aria-live="polite" x-show="previewLoading" class="mt-2 text-xs text-muted">Updating preview… Approval waits for the current threshold.</p>
         <p role="alert" x-show="previewFailed" x-cloak class="mt-2 text-sm">Preview unavailable. Refresh the preview or reload to review current proposals; approval remains unavailable.</p>
-        <p x-show="!previewReady && !previewLoading && !previewFailed" x-cloak class="mt-2 text-xs text-muted">Selection or threshold changed. Refresh the preview to review current eligibility.</p>
-        <div id="changes-approval-preview" aria-live="polite"></div>
+        <p x-show="!previewReady && !previewLoading && !previewFailed && !previewQuiet" x-cloak class="mt-2 text-xs text-muted">Selection or threshold changed. Refresh the preview to review current eligibility.</p>
+        <div id="changes-approval-preview" aria-live="polite" :aria-live="previewQuiet ? 'off' : 'polite'"></div>
     </section>
+    {% endif %}
 
-    <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_view.query() }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
+    <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_bulk_query }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
         <input type="hidden" name="threshold" value="{{ changes_threshold | default(90) }}" :value="threshold">
         <section aria-labelledby="proposal-changes-heading" class="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">
             <div class="flex flex-col gap-3 border-b border-gray-200 p-4 sm:flex-row sm:items-start sm:justify-between dark:border-phaze-border">
                 <div>
                     <h2 id="proposal-changes-heading" class="font-jura text-xs font-medium uppercase tracking-[0.18em] text-gray-900 dark:text-gray-100">Filename + Destination</h2>
-                    <p class="mt-1 text-xs text-muted ">Selected preview accepts only rows still pending and at or above the active confidence threshold. Low/null confidence remains available for individual approval. The server rechecks every row at submit.</p>
                     <p class="mt-1 text-xs text-muted "><span x-text="selected.length">0</span> selected on this reviewed page.</p>
                 </div>
-                <!-- phaze-tckiy: #changes-bulk-form declares no method/action either, and hx-patch is
-                     affected IDENTICALLY to hx-post -- browsers have no native PATCH, so a click that
-                     lands before htmx has processed the form falls through to the same native GET
-                     (method-less => GET, action-less => the current URL, every checked review_token
-                     promoted to a query param) and the bulk approve/reject silently never happens.
-
-                     These two buttons cannot simply take `disabled` + `data-hx-guard` the way every
-                     other form in phaze-5i74w/phaze-tckiy does, because their `disabled` is ALREADY
-                     owned by Alpine's `:disabled="selected.length === 0"`. Alpine binds during the
-                     microtask after the swap inserts these nodes; shell.html's guard listener runs
-                     from htmx's deferred settle task (defaultSettleDelay, 20ms) after that, so its
-                     `btn.disabled = false` would land LAST and leave "Preview eligible selection"
-                     clickable with nothing selected. `data-hx-guard-keep` would avoid that clobber
-                     but hand enablement back to Alpine, which knows nothing about htmx readiness --
-                     and whenever the swapped-in URL carries ?selected= the list comes back with a
-                     non-empty selection, so Alpine would enable these buttons inside exactly the
-                     window the guard exists to close.
-
-                     So the two concerns are put on two elements instead of fighting over one: the
-                     BUTTONS keep the unmodified guard (`disabled` + `data-hx-guard`, released by
-                     shell.html on htmx:load), and the business rule moves up to a wrapping <fieldset>
-                     whose `disabled` Alpine owns alone. A control is natively disabled if it is
-                     disabled OR sits inside a disabled fieldset, so the two layers compose: neither
-                     writer touches the other's element, and `disabled:opacity-50` still matches
-                     because :disabled matches a fieldset-disabled descendant. If Alpine never loads,
-                     behaviour is exactly what it was before this change (the fieldset never gains the
-                     attribute), so the guard adds no new failure mode of its own. `border-0 p-0` are
-                     belt-and-braces over Tailwind preflight's fieldset reset. -->
+                {# phaze-tckiy: the guard (`disabled` + `data-hx-guard`) sits on the buttons and the business rule on this fieldset, because Alpine owns the buttons' `disabled` and the guard would otherwise re-enable them. #}
+                {% if not changes_file %}
                 <fieldset :disabled="selected.length === 0" class="flex min-w-0 flex-wrap gap-2 border-0 p-0">
-                    <button type="button" data-selected-preview data-bulk-preview-request hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML" hx-sync="#changes-approval-preview:replace" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'md') }}">Preview eligible selection</button>
+                    <button type="button" data-selected-preview data-bulk-preview-request @click="bulkOpen = true" hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML" hx-sync="#changes-approval-preview:replace" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'md') }}">Preview eligible selection</button>
                     <button type="submit" name="action" value="reject" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('secondary', 'md') }}">Reject selected pending</button>
                 </fieldset>
+                {% endif %}
             </div>
             {% if changes_proposals %}
                 {% for p in changes_proposals %}
+                {% set head = changes_group_heads.get(p.id | string) if changes_group_heads is defined else none %}
+                {% if head %}{% include "pipeline/partials/_changes_group_heading.html" %}{% endif %}
                 <div class="flex items-start gap-3 border-b border-gray-200 px-4 pt-3 dark:border-phaze-border">
-                    <input type="checkbox" value="{{ p.review_token }}" name="review_tokens"
-                           :checked="selected.includes('{{ p.id }}')" @change="$event.target.checked ? selected.push('{{ p.id }}') : selected = selected.filter(id => id !== '{{ p.id }}'); sync()"
-                           {% if p.status != "needs_review" or p.conflicts or p.violations %}disabled{% endif %}
-                           class="mt-1 rounded border-gray-300 focus:ring-2 focus:ring-blue-500 disabled:opacity-40 dark:border-phaze-border"
-                           aria-label="Select {{ p.filename }}" aria-describedby="changes-eligibility-{{ p.id }}">
+                    {% if not changes_file %}{% with oob=false, pid=p.id, review_token=p.review_token, selectable=(p.status == "needs_review" and not p.conflicts and not p.violations), filename=p.filename %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}{% endif %}
                     <div class="min-w-0 flex-1 -mx-4 -mt-3">
                     {% with row_id_prefix="rename-row", pid=p.id, file=p.filename,
                             profile=p.set_profile,
                             diff_label="Filename", before=p.filename, after=p.proposed_filename,
                             secondary_label="Destination", secondary_before=p.current_path,
-                            secondary_after=((p.proposed_path ~ "/" ~ p.proposed_filename) if p.proposed_path else (p.current_path.rsplit("/", 1)[0] ~ "/" ~ p.proposed_filename)),
-                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), skip_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
+                            secondary_after=p.destination_display, reason=p.reason, extension_change=p.extension_change,
+                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), reject_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                             undo_url="/proposals/" ~ p.id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), edit_url="/proposals/" ~ p.id ~ "/edit" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                              set_aside=p.set_aside,
-                             edit_facet="filename", row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("skipped" if p.status == "rejected" else p.status)))))),
-                             updated_at=p.updated_at, confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
+                             edit_filename=p.proposed_filename, edit_folder=(p.proposed_path or ""), edit_root=p.scan_root, row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status)))))),
+                             updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
                              live_bulk_eligibility=true, bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
                              show_approve=not (p.conflicts or p.violations),
-                            consequences=("Rename in place on the owning file server." if not p.proposed_path else "Rename and move on the owning file server; execution remains separately gated."),
                             eligibility_reason=("Eligible for selected bulk approval." if p.bulk_eligible else ("Individual approval only: confidence is below " ~ (changes_threshold | default(90)) ~ "% or unavailable." if p.status == "needs_review" else "Disabled: this decision is already resolved.")) %}
                         {% include "pipeline/partials/_diff_row.html" %}
                     {% endwith %}
                     </div>
                 </div>
                 {% endfor %}
+            {% elif changes_file %}
+                {# The notice above says why: no proposal, no such file, a malformed id. #}
+                {{ ui.state('empty', 'No proposal to show', changes_file.message or 'There is no proposal to show for this file.') }}
+            {% elif changes_unreadable | default(false) %}
+                {{ ui.state('error', 'Decisions could not be read', 'The filename and destination decisions could not be read from the database, so this list and its counts are unknown, not empty. Reload to try again.') }}
+            {% elif changes_search %}
+                {% call ui.state('empty', 'No decisions on this tab match “' ~ changes_search ~ '”', 'Nothing on this tab matches the search.' ~ (' Other tabs have matches:' if changes_other_matches else ' No other tab has a match either.')) %}
+                    <p class="flex flex-wrap justify-center gap-x-3 gap-y-1" data-changes-other-matches>
+                        {% for key, label, count in changes_other_matches %}<a href="{{ changes_urls[key] }}" data-changes-nav hx-get="{{ changes_urls[key] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="inline-flex min-h-11 items-center text-link hover:underline sm:min-h-0">{{ label }} ({{ count | thousands }})</a>{% endfor %}
+                        <a href="{{ changes_clear_search_url }}" data-changes-nav hx-get="{{ changes_clear_search_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="inline-flex min-h-11 items-center text-link hover:underline sm:min-h-0">Clear search</a>
+                    </p>
+                {% endcall %}
             {% else %}
                 {{ ui.state('empty', 'No decisions match this filter', 'No filename or destination decisions match this filter. Pick another tab above.') }}
             {% endif %}
-            {% if changes_pagination.has_prev or changes_pagination.has_next %}
-            <div class="flex items-center justify-between p-4 text-xs text-muted ">
-                <span>Showing {{ changes_pagination.start | thousands }}-{{ changes_pagination.end | thousands }} of {{ changes_pagination.total | thousands }}</span>
-                <div class="flex gap-2">
-                    {% if changes_prev_url %}<a href="{{ changes_prev_url }}" data-changes-nav hx-get="{{ changes_prev_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="{{ ui.btn('secondary', 'sm') }}">Previous</a>{% endif %}
-                    {% if changes_next_url %}<a href="{{ changes_next_url }}" data-changes-nav hx-get="{{ changes_next_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="{{ ui.btn('secondary', 'sm') }}">Next</a>{% endif %}
-                </div>
-            </div>
-            {% endif %}
+            {# phaze-p0iy7: the shared pager, numbered pages and a page-size choice, in the shape this list needs: links that
+               re-render the whole list container (outerHTML) and carry the threshold and selection. #}
+            {% with view=changes_view, pagination=changes_pagination, pager_url="/s/rename", pager_target="#" ~ changes_list_id, pager_swap="outerHTML",
+                    pager_links=true, pager_extra=changes_pager_extra, pager_label="Changes Review pages" %}
+                {% include "pipeline/partials/_list_pager.html" %}
+            {% endwith %}
         </section>
     </form>
     <div id="changes-bulk-result" aria-live="polite"></div>
 
-    {% if changes_view.status in ("all", "needs_review", "blocked") %}
+    {% if changes_view.status in ("all", "needs_review", "blocked") and not changes_file %}
     <section aria-labelledby="tag-changes-heading" class="mt-4 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">
         <div class="flex flex-col gap-3 border-b border-gray-200 p-4 sm:flex-row sm:items-start sm:justify-between dark:border-phaze-border">
             <div>
@@ -370,15 +535,7 @@
             </div>
             <form hx-post="/tags/bulk-write-no-discrepancies" hx-target="#changes-bulk-result" hx-swap="innerHTML" hx-confirm="Approve the eligible tag changes visible on this reviewed page?" hx-disabled-elt="find button">
                 {% for f in changes_tag_rows if f.bulk_eligible %}<input type="hidden" name="review_tokens" value="{{ f.review_token }}">{% endfor %}
-                <!-- phaze-5i74w: no method/action here either, and this button ALSO carries the
-                     form's hx-confirm -- htmx does not attach either the POST interception or the
-                     confirm prompt until its settle-phase processing reaches this node. A premature
-                     click therefore both skips the confirmation dialog AND falls through to a
-                     native GET that silently drops the bulk tag-write approval, the worse of this
-                     bead's two failures since it is a destructive action with no prompt at all.
-                     `disabled` + `data-hx-guard` close the window the same way as the dedupe
-                     confirm form (shell.html's htmx:load listener); `data-hx-guard-keep` preserves
-                     the existing "no eligible rows" business-disable independently of the guard. -->
+                {# phaze-5i74w: `disabled` + `data-hx-guard` stop a click before htmx has attached the confirm prompt; the guard-keep flag keeps the "no eligible rows" disable. #}
                 <button type="submit" disabled data-hx-guard {% if not (changes_tag_rows | selectattr('bulk_eligible') | list) %}data-hx-guard-keep{% endif %} class="{{ ui.btn('primary', 'md') }}">Approve visible eligible tag writes</button>
             </form>
         </div>
@@ -396,13 +553,15 @@
                          approve_url="/tags/" ~ f.file_id ~ "/write", approve_method="post",
                          review_token=f.review_token,
                         undo_url="/tags/" ~ f.file_id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), undo_method="post",
-                        show_edit=false, show_skip=false, show_undo=f.has_prior_write,
+                        show_edit=false, show_reject=false, show_undo=f.has_prior_write,
                          row_state=("queued" if f.latest_status == "queued" else ("pending" if f.status == "needs_review" else "blocked")), warnings=tag_warnings,
                         consequences=(f.changed_count ~ " tag field" ~ ("s" if f.changed_count != 1 else "") ~ " will be written on the owning file server. The write is audited and reversible."),
                         eligibility_reason=("Excluded from bulk: would blank an existing value." if f.has_blanking else "Eligible after the server revalidates current tags and queue state.") %}
                     {% include "pipeline/partials/_diff_row.html" %}
                 {% endwith %}
             {% endfor %}
+        {% elif changes_tag_unreadable | default(false) %}
+            {{ ui.state('error', 'Tag decisions could not be read', 'The tag decisions could not be read from the database, so this list and its counts are unknown, not empty. Reload to try again.') }}
         {% else %}
             {{ ui.state('empty', 'No tag decisions match this filter', "Completed tag writes are outside this decision queue. Open the file's History using the links below.") }}
         {% endif %}
