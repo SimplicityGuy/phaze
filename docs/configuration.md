@@ -522,9 +522,9 @@ The application server generates a self-signed CA + leaf certificate pair into t
 |----------------------|----------|-------------------------------|-----------------------------------------------------------------------------|
 | `PHAZE_CERTS_DIR`    | No       | `/certs`                      | Directory the cert bootstrap writes to and uvicorn loads TLS material from (bind-mount target). |
 | `PHAZE_API_HOST`     | No       | `localhost`                   | CN baked into the auto-generated leaf certificate.                          |
-| `PHAZE_API_TLS_SANS` | No       | `localhost,127.0.0.1,api`     | Comma-separated SAN list for the leaf cert. Production should add the app server's LAN hostname / IP. |
+| `PHAZE_API_TLS_SANS` | No       | `localhost,127.0.0.1,api`     | Comma-separated SAN list for the leaf cert, **and the names the API answers to**: a request whose `Host` is not one of these, `PHAZE_API_HOST`, `localhost`, `127.0.0.1`, `[::1]` or `api` gets `400`. Production should add the app server's LAN hostname / IP. Empty or only commas means the default. |
 
-`PHAZE_API_HOST` and `PHAZE_API_TLS_SANS` are read directly by the certificate entrypoint. `API_PORT` controls the Compose host port; the API process binds to port 8000 inside its container.
+`PHAZE_API_HOST` and `PHAZE_API_TLS_SANS` are read directly by the certificate entrypoint, which passes both, defaults filled in, to uvicorn; `phaze.web.request_security` reads them there as the Host allow-list. The Host check is on whenever `PHAZE_API_TLS_SANS` is present in the api's environment, which the entrypoint and `docker-compose.dev.yml` guarantee. `API_PORT` and `API_BIND_IP` control the Compose host port and interface; the API process binds to port 8000 inside its container.
 
 ## Control role settings (`PHAZE_ROLE=control`)
 
@@ -782,6 +782,7 @@ These are consumed by the Compose stack (`docker-compose.yml`, `docker-compose.a
 | Variable           | Required | Default       | Description                                                                 |
 |--------------------|----------|---------------|-----------------------------------------------------------------------------|
 | `API_PORT` | No | `8000` | Host port mapped to the API container's fixed port 8000; not a Settings field. |
+| `API_BIND_IP` | No | `127.0.0.1` | Host interface the API port is published on (`docker-compose.yml`'s `api.ports`). At the default only the app server reaches the API; production sets the app-server's LAN IP (the same value as `REDIS_BIND_IP`) so agents and other machines' browsers can. **Never `0.0.0.0`**, never a public IP. The name and default are the implementer's decision, not the operator's; see `docs/deployment.md`, "Read first: the API listens on 127.0.0.1". |
 | `POSTGRES_USER`    | No       | `phaze`       | PostgreSQL superuser for the `postgres` service.                            |
 | `POSTGRES_PASSWORD`| **Yes**  | (none)        | PostgreSQL password for the `postgres` service. Compose fails at parse time if unset (`${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}` in the service environment) — there is **no** default. |
 | `POSTGRES_DB`      | No       | `phaze`       | PostgreSQL database name created on first boot.                            |
@@ -850,6 +851,7 @@ There are no `.env.development` / `.env.production` files; environment selection
   - `_enforce_redis_password_in_production` — `redis_url` must contain a password, paired with the server-side `--requirepass` + LAN-bound port hardening. `dev` (default) permits passwordless Redis so a fresh clone works without extra ceremony.
 - **Control plane dev vs production** — set `PHAZE_CONTROL_ENV=production` on the api/controller. This activates the control-plane twin of the Redis guard: `control_env=production` refuses a passwordless `redis_url` at startup. Setting only `PHAZE_AGENT_ENV=production` does **not** guard the control plane — the two knobs are independent and must both be set in production.
 - **Redis exposure** — keep `REDIS_BIND_IP=127.0.0.1` in dev; set it to the app server's LAN IP in production so agents on other hosts can reach Redis.
-- **TLS SANs** — extend `PHAZE_API_TLS_SANS` with the app server's production LAN hostname / IP so agents can verify the TLS handshake.
+- **TLS SANs** — extend `PHAZE_API_TLS_SANS` with the app server's production LAN hostname / IP so agents can verify the TLS handshake and browsers on other machines are not refused with `400`.
+- **API exposure** — keep `API_BIND_IP=127.0.0.1` in dev; set it to the app server's LAN IP in production so agents and other machines can reach the API.
 - **Migrations** — set `PHAZE_AUTO_MIGRATE=false` in production to run Alembic migrations manually during a maintenance window.
 - **Agent images** — `docker-compose.agent.yml` pulls `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}`; `PHAZE_IMAGE_TAG` (e.g., `2026.12.3`) is required, with no `latest` fallback.
