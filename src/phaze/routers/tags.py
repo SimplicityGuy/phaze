@@ -40,7 +40,7 @@ import structlog
 from phaze.database import get_session
 from phaze.models.file import FileRecord
 from phaze.models.tag_write_log import TagWriteLog, TagWriteStatus
-from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
+from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.selected_tag_sources import SelectedTagSource
 from phaze.services.stage_status import applied_clause, is_applied
 from phaze.services.tag_comparison import (
@@ -381,7 +381,7 @@ async def _tagwrite_row_context(session: AsyncSession, file_record: FileRecord, 
         "undo_url": f"/tags/{file_record.id}/undo",
         "undo_method": "post",
         "show_edit": False,
-        "show_skip": False,
+        "show_reject": False,
         "show_undo": True,
         "row_state": row_state,
         # phaze-5x8za: the same cached glyph phaze-x1qr3.9 wired into the PAGE render of this same
@@ -394,11 +394,16 @@ async def _tagwrite_row_context(session: AsyncSession, file_record: FileRecord, 
 
 
 def _tagwrite_diff_row_response(request: Request, row_context: dict[str, Any], toast_message: str | None) -> HTMLResponse:
-    """Render the shared _diff_row.html (tag facet) plus its OOB toast for a v7 row swap."""
+    """Render the shared _diff_row.html (tag facet) plus its OOB toast for a v7 row swap.
+
+    phaze-3n885: every tag-row answer announces ``changes-review-changed``, and Changes Review then re-reads its header,
+    tab and rail counts once. The tag read those counts need is the slow one, so it is never paid inside this request.
+    """
     return templates.TemplateResponse(
         request=request,
         name="tags/partials/tagwrite_diff_row.html",
         context={"request": request, "toast_message": toast_message, **row_context},
+        headers=CHANGES_REVIEW_CHANGED_HEADERS,
     )
 
 
@@ -413,6 +418,7 @@ def _tagwrite_stale_toast_response(request: Request, toast_message: str) -> HTML
         request=request,
         name="tags/partials/toast.html",
         context={"request": request, "toast_message": toast_message},
+        headers=CHANGES_REVIEW_CHANGED_HEADERS,  # phaze-3n885: the row left the page, so its counts are re-read
     )
 
 
@@ -819,24 +825,15 @@ async def _bulk_write_response(
 ) -> HTMLResponse:
     """Build the final bulk-write response (phaze-oc06m: extracted, no change).
 
-    phaze-gwe1: re-queries the SAME builder the workspace itself renders from (deferred import --
-    services.review imports helpers FROM this module, so importing it back at module scope would
-    cycle; by call time this module is already fully loaded) so the refreshed subcount always
-    matches the row count the operator actually sees after this OOB update lands.
-
-    phaze-bto9: this re-scan is the SECOND full pass of every submit (the first rendered the page
-    the operator submitted from), so the remediation path used to pay twice over. It is now
-    bounded the same way the render is -- capped candidate batches, batched per-page lookups --
-    and reports a "N+" floor when the scan was truncated, matching the workspace's own subcount
-    exactly.
+    phaze-3n885: the response no longer carries the header line. It used to re-scan the tag queue here
+    (the SECOND full pass of every submit, phaze-bto9) only to OOB-replace ``#stage-workspace-subcount``
+    with a different sentence from the one the page renders ("N awaiting approval · the file server
+    writes these tags"), which dropped the proposal count and left the tabs and rail stale. It now
+    announces ``changes-review-changed``, and the page's counts refresh re-reads the header, the tabs
+    and the rail from the same rule a fresh load uses. Resolved rows are still removed out of band.
     """
     stats = await _get_tag_stats(session)
     toast_message = _bulk_write_toast(queued, noop, failed)
-    from phaze.services.review import get_tagwrite_review_page  # noqa: PLC0415 -- deferred to break the tags<->review import cycle
-
-    remaining_page = await get_tagwrite_review_page(session)
-    remaining = f"{format_count(len(remaining_page.rows))}{'+' if remaining_page.partial else ''}"
-    subcount = f"{remaining} awaiting approval · the file server writes these tags"
     return templates.TemplateResponse(
         request=request,
         name="tags/partials/bulk_write_response.html",
@@ -849,9 +846,9 @@ async def _bulk_write_response(
             "written": queued,
             "toast_message": toast_message,
             "resolved_ids": resolved_ids,
-            "subcount": subcount,
             "row_id_prefix": _V7_TAGWRITE_ROW_PREFIX,
         },
+        headers=CHANGES_REVIEW_CHANGED_HEADERS,
     )
 
 

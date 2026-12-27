@@ -1,18 +1,19 @@
 """Proposal review UI router -- serves the approval workflow pages."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlencode
 import uuid
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import StringConstraints
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from phaze.database import get_session
 from phaze.models.agent import Agent
@@ -20,15 +21,15 @@ from phaze.models.analysis import AnalysisResult, AnalysisWindow
 from phaze.models.file import FileRecord
 from phaze.models.proposal import APPROVE_REJECT_FROM, UNDO_FROM, ProposalStatus, RenameProposal
 from phaze.models.set_profile import SetProfile
-from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
+from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 
 # Changes Review's container id + list context, so a bulk action re-renders that surface through
 # the SAME builder its GET uses. The edge is one-way -- routers/shell.py does not import this
 # module -- so there is no cycle.
-from phaze.routers.shell import build_changes_review_context
-from phaze.routers.view_state import ListViewState
+from phaze.routers.shell import build_changes_counts_context, build_changes_review_context, changes_view
+from phaze.routers.shell.stage_context import changes_bulk_query
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
-from phaze.services.collision import get_review_collision_ids
+from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import (
     describe_violations,
@@ -38,6 +39,7 @@ from phaze.services.destination_validation import (
     validate_proposed_path,
 )
 from phaze.services.proposal_queries import (
+    CLEAR_FIELD,
     ProposalEditRefusedError,
     ProposalPendingConflictError,
     ProposalReviewToken,
@@ -46,12 +48,22 @@ from phaze.services.proposal_queries import (
     bulk_approve_selected_with_tokens,
     bulk_undo_approved,
     bulk_update_status,
+    count_pending_above_confidence,
     get_proposal_with_file,
     preview_bulk_approval_page,
+    proposal_review_digest,
     update_proposal_fields,
     update_proposal_status,
 )
-from phaze.services.review_changes import _changes_review_warnings, destination_violation_messages
+from phaze.services.review_changes import (
+    COLLISION_CONFLICT_MESSAGE,
+    _changes_review_warnings,
+    agent_scan_roots,
+    destination_violation_messages,
+    extension_change_for,
+    proposal_reason,
+    scan_root_text,
+)
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
@@ -106,6 +118,16 @@ async def _guarded_status_update(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+async def _already_in_state(session: AsyncSession, proposal_id: uuid.UUID, state: ProposalStatus) -> RenameProposal | None:
+    """The proposal (file eagerly loaded, as the row renderer needs) when it is ALREADY ``state``, else None."""
+    result = await session.execute(
+        select(RenameProposal)
+        .options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile))
+        .where(RenameProposal.id == proposal_id, RenameProposal.status == state.value)
+    )
+    return result.scalar_one_or_none()
+
+
 def _parse_updated_at_token(token: str | None) -> datetime | None:
     """Parse the APPROVE button's optimistic-concurrency token (phaze-exivg).
 
@@ -135,14 +157,14 @@ _V7_ROW_FACETS: dict[str, str] = {
 
 # phaze-3tj4: map a proposal's real status to the v7 diff-row lifecycle string so a mutation route
 # renders the row's actual affordances instead of hardcoding "pending". The reject route names its
-# state "skipped" (see reject_proposal above), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
+# state "rejected" (phaze-ggrx5: it used to say "skipped"), so REJECTED maps there. phaze-jm3z5: EXECUTING has its
 # own row state, which renders no Undo/Edit/Skip (the routes refuse it). The map is total over the
 # enum and read with [] below, never .get(..., default): a status missing here is a KeyError, not a
 # row silently rendered with "pending" affordances.
 _ROW_STATE_FOR_STATUS: dict[ProposalStatus, str] = {
     ProposalStatus.PENDING: "pending",
     ProposalStatus.APPROVED: "approved",
-    ProposalStatus.REJECTED: "skipped",
+    ProposalStatus.REJECTED: "rejected",
     ProposalStatus.EXECUTING: "executing",
     ProposalStatus.EXECUTED: "executed",
     ProposalStatus.FAILED: "failed",
@@ -175,7 +197,9 @@ def _row_target(request: Request, proposal_id: uuid.UUID) -> tuple[str, str]:
     return "rename-row", "filename"
 
 
-def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet: str) -> tuple[str, str, str, dict[str, object]]:
+def _diff_facet_fields(
+    proposal: RenameProposal, file_record: FileRecord, facet: str, scan_roots: Sequence[str] = ()
+) -> tuple[str, str, str, dict[str, object]]:
     """The facet-dependent half of a diff row: ``(before, after, edit_facet, extra_context)``.
 
     The two facets are mirror images -- whichever one the row is diffing becomes ``before``/
@@ -198,11 +222,9 @@ def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet:
         before = file_record.original_filename
         after = proposal.proposed_filename
         edit_facet = "filename"
-        destination = (
-            str(Path(proposal.proposed_path) / proposal.proposed_filename)
-            if proposal.proposed_path
-            else str(Path(file_record.current_path).parent / proposal.proposed_filename)
-        )
+        # phaze-5xnfk: the same display rule as the page render, the bulk preview and the Execute dialog,
+        # so a row swap names the scan root exactly as the page did.
+        destination = display_destination(file_record.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
         extra_context = {
             "diff_label": "Filename",
             "secondary_label": "Destination",
@@ -212,7 +234,9 @@ def _diff_facet_fields(proposal: RenameProposal, file_record: FileRecord, facet:
     return before, after, edit_facet, extra_context
 
 
-def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90) -> dict[str, object]:
+def _diff_row_context(
+    proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90, scan_roots: Sequence[str] = ()
+) -> dict[str, object]:
     """Build the render context _diff_row.html expects for one proposal (phaze-3a2j).
 
     phaze-7tiqp: the builder used to take an ``oob`` keyword for a second consumer, the
@@ -223,7 +247,7 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
     consumer now is :func:`_diff_row_response`, which swaps the row it was targeted at.
     """
     file_record = proposal.file
-    before, after, edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet)
+    before, after, _edit_facet, extra_context = _diff_facet_fields(proposal, file_record, facet, scan_roots)
     pid = proposal.id
     threshold_query = f"?threshold={threshold}" if threshold != 90 else ""
     violations = destination_violation_messages(proposal)
@@ -234,22 +258,23 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
         "before": before,
         "after": after,
         "approve_url": f"/proposals/{pid}/approve{threshold_query}",
-        "skip_url": f"/proposals/{pid}/reject{threshold_query}",
+        "content_digest": proposal_review_digest(proposal),
+        "reject_url": f"/proposals/{pid}/reject{threshold_query}",
         "undo_url": f"/proposals/{pid}/undo{threshold_query}",
         "edit_url": f"/proposals/{pid}/edit{threshold_query}",
-        "edit_facet": edit_facet,
+        # phaze-ijym2: Edit changes the name and the RELATIVE folder together; the scan root is shown as fixed text.
+        "edit_filename": proposal.proposed_filename,
+        "edit_folder": proposal.proposed_path or "",
+        "edit_root": scan_root_text(proposal, scan_roots),
         "row_state": row_state,
         "confidence": proposal.confidence,
         "warnings": _changes_review_warnings(proposal, threshold=threshold),
+        "reason": proposal_reason(proposal),
+        "extension_change": extension_change_for(proposal),
         # phaze-vecbf: a row breaking a name or folder rule shows why and offers Edit, not Approve.
         "violations": violations,
         "bulk_invalid": bool(violations),
         "show_approve": not violations,
-        "consequences": (
-            "Rename in place on the owning file server."
-            if proposal.proposed_path is None
-            else "Rename and move on the owning file server; execution remains separately gated."
-        ),
         "eligibility_reason": (
             "Excluded: the proposed name or folder breaks a rule; edit it before approving."
             if violations and ProposalStatus(proposal.status) == ProposalStatus.PENDING
@@ -274,18 +299,45 @@ def _diff_row_context(proposal: RenameProposal, row_id_prefix: str, facet: str, 
     }
 
 
-def _diff_row_response(
-    request: Request, proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90
+async def _diff_row_response(
+    request: Request,
+    session: AsyncSession,
+    proposal: RenameProposal,
+    row_id_prefix: str,
+    facet: str,
+    row_state: str,
+    *,
+    threshold: int = 90,
+    collides: bool | None = None,
 ) -> HTMLResponse:
-    """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j)."""
-    context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold)
+    """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
+
+    phaze-5xnfk: the owning agent's scan roots are read here so the swapped row names its destination's root
+    the way the page render does.
+
+    phaze-ijym2: ``collides`` is this row's answer from :func:`review_collides`, for a response that has
+    just changed the row's destination (an edit). ``None`` (every other swap) means no collision proof
+    was gathered, and the row says nothing about conflicts, as before.
+    """
+    roots = await agent_scan_roots(session, {proposal.file.agent_id})
+    context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()))
+    if collides:
+        context["conflicts"] = [COLLISION_CONFLICT_MESSAGE]
+        context["show_approve"] = False
+    template = "pipeline/partials/_diff_row.html"
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
         context["live_bulk_eligibility"] = True
-        context["bulk_collision"] = None  # A row swap has no current population collision proof.
+        context["bulk_collision"] = collides  # None: a swap that gathered no population collision proof.
         context["bulk_threshold"] = threshold
         context["warnings"] = _changes_review_warnings(proposal, threshold=threshold, include_confidence=False)
+        # phaze-3n885: the row's bulk-selection checkbox sits beside the row, outside this swap, so it comes along out of
+        # band with the row's new review token and the page render's own rule for whether it can be selected.
+        template = "pipeline/partials/_changes_row_response.html"
+        context["select_token"] = f"{proposal.id}|{proposal.updated_at.isoformat()}|{context['content_digest']}"
+        context["select_enabled"] = row_state == "pending" and not context["violations"] and not collides
     context["request"] = request
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_diff_row.html", context=context)
+    # phaze-3n885: the decision is announced, and the page re-reads its header, tab and rail counts and its preview once.
+    return templates.TemplateResponse(request=request, name=template, context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS)
 
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
@@ -314,6 +366,20 @@ async def list_proposals() -> RedirectResponse:
     return RedirectResponse(url="/s/propose", status_code=302)
 
 
+@router.get("/review-counts", response_class=HTMLResponse, description="The live Changes Review header, tab and rail counts, out of band.")
+async def review_counts(request: Request, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+    """phaze-3n885: what a decision on Changes Review changed in the counts, read live, as out-of-band swaps.
+
+    The page asks for this once (debounced) after any decision answers with the
+    ``changes-review-changed`` event, instead of each decision paying the tag read itself. ``status``
+    (the active tab, a query value read by :class:`ListViewState`) decides how many tag decisions
+    the header names. Unknown counts render as dashes and say so; the status is still 200, because
+    the answer is a true statement about what could be read.
+    """
+    context = await build_changes_counts_context(request, session)
+    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_counts.html", context=context)
+
+
 @router.patch("/bulk/undo", response_class=HTMLResponse)
 async def bulk_undo(
     request: Request,
@@ -334,7 +400,9 @@ async def bulk_undo(
     context["changes_toast"] = (
         f"{reverted} reverted, {len(selected) - reverted} skipped. Edited, executed, or conflicting versions cannot be reverted."
     )
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_list.html", context=context)
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
 
 
 @router.patch("/{proposal_id}/approve", response_class=HTMLResponse, description="Approve a proposal and return the updated row.")
@@ -343,6 +411,7 @@ async def approve_proposal(
     proposal_id: uuid.UUID,
     session: AsyncSession = Depends(get_session),
     expected_updated_at: str | None = Form(default=None),
+    content_digest: str | None = Form(default=None),
     threshold: int = Query(default=90, ge=90, le=99),
 ) -> HTMLResponse:
     """Approve a proposal and return the updated row (phaze-vvmh: one response shape, no OOB stats).
@@ -359,6 +428,20 @@ async def approve_proposal(
     parsed_updated_at = _parse_updated_at_token(expected_updated_at)
     if parsed_updated_at is None:
         raise HTTPException(status_code=400, detail="A reviewed proposal version is required")
+    # phaze-ggrx5: a repeat of an Approve that already landed (a double click, a second tab) asks for a state the row is already in, so it answers
+    # with that row instead of a 409. Only the SAME state is a no-op: every other illegal transition (EXECUTING, EXECUTED, FAILED, REJECTED) and a
+    # stale token on a still-pending row keep their refusal below. An APPROVED row cannot be edited (edits are PENDING-only), so what the repeat
+    # shows is what was approved.
+    repeat = await _already_in_state(session, proposal_id, ProposalStatus.APPROVED)
+    if repeat is not None:
+        # An APPROVED row is a no-op ONLY for the content the operator reviewed: the digest the Approve button carried must equal the current one.
+        # Status alone does not prove that (another tab can undo, edit and approve again). No digest, or a different one, is refused.
+        if not content_digest or content_digest != proposal_review_digest(repeat):
+            raise HTTPException(
+                status_code=409, detail="This proposal changed since you reviewed it. Refresh to see its current name before approving."
+            )
+        row_id_prefix, facet = _row_target(request, proposal_id)
+        return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="approved", threshold=threshold)
     if str(proposal_id) in await get_review_collision_ids(session):
         raise HTTPException(status_code=409, detail="Destination collides with another pending or approved proposal")
     # phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a stored row that breaks a name or folder
@@ -382,7 +465,7 @@ async def approve_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="approved", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="approved", threshold=threshold)
 
 
 @router.patch("/{proposal_id}/reject", response_class=HTMLResponse, description="Reject a proposal and return the updated row.")
@@ -394,13 +477,17 @@ async def reject_proposal(
     threshold: int = Query(default=90, ge=90, le=99),
 ) -> HTMLResponse:
     """Reject a proposal and return the updated row (phaze-vvmh: one response shape, no OOB stats)."""
+    repeat = await _already_in_state(session, proposal_id, ProposalStatus.REJECTED)  # phaze-ggrx5: a repeat into the SAME state is a no-op
+    if repeat is not None:
+        row_id_prefix, facet = _row_target(request, proposal_id)
+        return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="rejected", threshold=threshold)
     proposal = await _guarded_status_update(
         session, proposal_id, ProposalStatus.REJECTED, _APPROVE_REJECT_FROM, expected_updated_at=_parse_updated_at_token(expected_updated_at)
     )
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="skipped", threshold=threshold)
+    return await _diff_row_response(request, session, proposal, row_id_prefix, facet, row_state="rejected", threshold=threshold)
 
 
 @router.patch("/{proposal_id}/undo", response_class=HTMLResponse, description="Revert a proposal to pending status and return the updated row.")
@@ -418,7 +505,17 @@ async def undo_proposal(
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(request, proposal, row_id_prefix, facet, row_state="pending", threshold=threshold)
+    # phaze-3n885: a row back in PENDING reserves its destination again, so its swap says whether that collides, as a reload would.
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state="pending",
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id),
+    )
 
 
 @router.get("/{proposal_id}/detail", response_class=HTMLResponse)
@@ -498,32 +595,42 @@ async def proposal_timeline(
     )
 
 
-def _validate_proposed_value(proposed: str, *, is_path: bool, source_name: str) -> str:
-    """Validate + normalize an operator-edited ``proposed`` value (D-05, T-60-02, phaze-vecbf).
+_EDIT_FIELD_LABELS: dict[str, str] = {"filename": "Filename", "folder": "Folder"}
 
-    Whitespace around the value is dropped, and a folder loses its trailing ``/`` and doubled ``//``.
-    Everything else is checked as typed by the one destination validator
-    (:mod:`phaze.services.destination_validation`) for the facet being edited, and every broken rule
-    is named in the ``400``: a hostile or mistaken edit never reaches the row a later move consumes.
-    A leading ``/`` is refused rather than stripped (review R5 F3: ``/etc/cron.d`` used to be stored
-    as the relative ``etc/cron.d`` with no notice). Only the edited facet is checked, so an operator
-    can repair a stored proposal one field at a time.
+
+def _normalize_folder(proposed_path: str) -> str | None:
+    """The folder an operator typed, as it would be stored; ``None`` for an empty one (rename in place).
+
+    Whitespace around the value is dropped, and a relative folder loses its trailing ``/`` and doubled
+    ``//``. A value starting with ``/`` (or ``\\``) is kept as typed so the validator refuses it as
+    absolute: review R5 F3 found ``/etc/cron.d`` stored as the relative ``etc/cron.d`` with no notice,
+    and ``///`` must not quietly become "rename in place".
     """
-    value = proposed.strip()
+    value = proposed_path.strip()
     if not value:
-        raise HTTPException(status_code=400, detail="Proposed value must not be empty")
-    if is_path:
-        value = value.rstrip("/")
-        while "//" in value:
-            value = value.replace("//", "/")
-        if not value:
-            raise HTTPException(status_code=400, detail="Proposed path must not be empty")
-        violations = validate_proposed_path(value)
-    else:
-        violations = validate_proposed_filename(value, source_name)
-    if violations:
-        raise HTTPException(status_code=400, detail=describe_violations(violations))
+        return None
+    if value.startswith(("/", "\\")):
+        return value
+    value = value.rstrip("/")
+    while "//" in value:
+        value = value.replace("//", "/")
     return value
+
+
+def _edit_violations(filename: str, folder: str | None, source_name: str) -> dict[str, str]:
+    """Each edited field that breaks a rule, mapped to the sentences of the rules it breaks (phaze-vecbf, phaze-ijym2).
+
+    Both fields go through the one destination validator (:mod:`phaze.services.destination_validation`)
+    before anything is written, so an edit is stored whole or not at all.
+    """
+    found: dict[str, str] = {}
+    name_violations = validate_proposed_filename(filename, source_name)
+    if name_violations:
+        found["filename"] = describe_violations(name_violations)
+    folder_violations = validate_proposed_path(folder)
+    if folder_violations:
+        found["folder"] = describe_violations(folder_violations)
+    return found
 
 
 async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> tuple[str, str | None, str] | None:
@@ -543,50 +650,87 @@ async def _stored_destination(session: AsyncSession, proposal_id: uuid.UUID) -> 
     return None if row is None else (row[0], row[1], row[2])
 
 
-@router.patch("/{proposal_id}/edit", response_class=HTMLResponse, description="Persist an operator edit to a proposal BEFORE approve.")
+@router.patch("/{proposal_id}/edit", response_class=HTMLResponse, description="Save an operator edit of a proposal's name and folder BEFORE approve.")
 async def edit_proposal(
     request: Request,
     proposal_id: uuid.UUID,
-    proposed: str = Form(...),
-    facet: str = Form("filename"),
+    proposed_filename: str | None = Form(default=None),
+    proposed_path: str | None = Form(default=None),
+    expected_updated_at: str | None = Form(default=None),
     session: AsyncSession = Depends(get_session),
     threshold: int = Query(default=90, ge=90, le=99),
-) -> HTMLResponse:
-    """REVIEW-01 (D-05): persist an operator edit to a proposal BEFORE approve.
+) -> Response:
+    """REVIEW-01 (D-05), phaze-ijym2: save the edited file name AND destination folder in one write.
 
-    Thin write over the persisted row -- validates the edited value (T-60-02) then updates
-    ``proposed_filename`` (``facet="filename"``) or ``proposed_path`` (``facet="path"``). The row
-    stays PENDING and the LLM is NOT re-run (generation logic untouched). Returns only the row
-    markup so ``hx-swap="outerHTML"`` replaces just that row (R-6). Plan 60-02 re-points this at the
-    shared ``pipeline/partials/_diff_row.html`` partial; until then the existing proposals row
-    partial keeps this endpoint's own test green.
+    Both values are validated first; if either breaks a rule, neither is written and the ``400``
+    names the field (``Filename:`` / ``Folder:``) in ``detail``, with each field's sentences under
+    ``fields`` so the row can show them beside the input. An empty folder stores NULL, "rename in
+    place", never ``""``. ``expected_updated_at`` is the row's version when the page loaded, as
+    Approve sends it; it is required, and folded into the UPDATE, so an edit typed against a row
+    that has changed since is refused (409) instead of overwriting what the operator never saw.
+
+    The row stays PENDING and the LLM is NOT re-run. The response is the row itself
+    (``hx-swap="outerHTML"``, R-6), carrying the row's new version and digest so the next Save or
+    Approve is accepted, and the destination conflict the edit created or cleared.
     """
-    is_path = facet == "path"
+    parsed_updated_at = _parse_updated_at_token(expected_updated_at)
+    if parsed_updated_at is None:
+        raise HTTPException(status_code=400, detail="A loaded proposal version is required")
+    # Both fields are always sent, so a client that leaves the folder out cannot clear it by accident: an empty
+    # folder ("rename in place") has to be asked for. Presence is read off the form itself, because FastAPI hands
+    # an empty form value to the handler as the parameter's default, which would make "" and "not sent" look alike.
+    # Exactly one value per field, too: a row sits inside the Changes Review bulk form, and a second value would be
+    # another row's input, which FastAPI would silently pick over this row's own (the last value wins).
+    sent = await request.form()
+    malformed = {
+        field: f"{_EDIT_FIELD_LABELS[field]} was not sent." if not sent.getlist(key) else f"{_EDIT_FIELD_LABELS[field]} was sent more than once."
+        for field, key in (("filename", "proposed_filename"), ("folder", "proposed_path"))
+        if len(sent.getlist(key)) != 1
+    }
+    if malformed:
+        return JSONResponse(status_code=400, content={"detail": " ".join(malformed.values()), "fields": malformed})
     stored = await _stored_destination(session, proposal_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    value = _validate_proposed_value(proposed, is_path=is_path, source_name=source_name_of(stored[2]))
+    filename = (proposed_filename or "").strip()
+    folder = _normalize_folder(proposed_path or "")
+    violations = _edit_violations(filename, folder, source_name_of(stored[2]))
+    if violations:
+        detail = " ".join(f"{_EDIT_FIELD_LABELS[field]}: {message}" for field, message in violations.items())
+        return JSONResponse(status_code=400, content={"detail": detail, "fields": violations})
     # phaze-3tj4: edits are only legal on PENDING rows. Without this guard an edit that lands after
     # a concurrent approval rewrote the proposed_path an APPROVED row feeds into execution_dispatch,
     # redirecting a reviewed move to an unreviewed destination (and edits to terminal EXECUTED/FAILED
-    # rows corrupted the historical record). update_proposal_fields now evaluates the from-state
-    # inside the UPDATE and raises ProposalEditRefusedError (phaze-3mru), which we translate to 409.
+    # rows corrupted the historical record). update_proposal_fields evaluates the from-state and the
+    # loaded version inside the UPDATE and raises ProposalEditRefusedError (phaze-3mru) or
+    # ProposalStaleWriteError (phaze-ijym2), both 409 with different words.
     try:
-        if is_path:
-            proposal = await update_proposal_fields(session, proposal_id, proposed_path=value, allowed_from=_APPROVE_REJECT_FROM)
-        else:
-            proposal = await update_proposal_fields(session, proposal_id, proposed_filename=value, allowed_from=_APPROVE_REJECT_FROM)
+        proposal = await update_proposal_fields(
+            session,
+            proposal_id,
+            proposed_filename=filename,
+            proposed_path=CLEAR_FIELD if folder is None else folder,
+            allowed_from=_APPROVE_REJECT_FROM,
+            expected_updated_at=parsed_updated_at,
+        )
     except ProposalEditRefusedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProposalStaleWriteError as exc:
+        raise HTTPException(
+            status_code=409, detail="This proposal changed since you loaded it. Refresh to see its current name and folder before editing."
+        ) from exc
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
-    # phaze-3a2j: a v7 diff-row workspace expects the shared _diff_row.html back (the row stays
-    # PENDING with the edited "after" value), not the legacy <tr> proposal_row.html.
-    # phaze-3tj4: derive row_state from the real status rather than hardcoding "pending" so a row is
-    # never re-rendered with pending affordances it no longer has.
     row_id_prefix, facet = _row_target(request, proposal_id)
-    return _diff_row_response(
-        request, proposal, row_id_prefix, facet, row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)], threshold=threshold
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state=_ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)],
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id),
     )
 
 
@@ -635,7 +779,7 @@ def _parse_bulk_selection(review_tokens: list[str], proposal_ids: list[str]) -> 
 
 
 async def _transition_selected_proposals(
-    session: AsyncSession, action: str, reviewed: list[ProposalReviewToken], uuids: list[uuid.UUID], *, threshold: int = 90
+    session: AsyncSession, action: str, reviewed: list[ProposalReviewToken], uuids: list[uuid.UUID], *, threshold: int = 90, search: str = ""
 ) -> tuple[int, str, list[ProposalReviewToken]]:
     """Apply the operator's chosen bulk action to the parsed selection.
 
@@ -653,11 +797,14 @@ async def _transition_selected_proposals(
     zero rows because those rows are no longer PENDING. The action is idempotent by construction
     rather than by locking or a client-side guard, and the second submission's count is honestly 0
     rather than a repeat of the first answer.
+
+    phaze-p0iy7: ``search`` is the Changes Review search the request was made under. Both writes take it into their
+    own UPDATE's WHERE, so neither approves nor rejects a row that does not match it at the moment of the write.
     """
     if action == "approve_eligible":
-        approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100)
+        approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100, search=search)
         return len(approved), "approve", approved
-    return await bulk_update_status(session, uuids, ProposalStatus.REJECTED, allowed_from=_APPROVE_REJECT_FROM), action, []
+    return await bulk_update_status(session, uuids, ProposalStatus.REJECTED, allowed_from=_APPROVE_REJECT_FROM, search=search), action, []
 
 
 @router.patch("/bulk", response_class=HTMLResponse, description="Bulk approve or reject the selection Changes Review submitted.")
@@ -697,7 +844,10 @@ async def bulk_action(
     if action not in ("approve_eligible", "reject"):
         raise HTTPException(status_code=400, detail="Action must be 'approve_eligible' or 'reject'")
     reviewed, uuids = _parse_bulk_selection(review_tokens, proposal_ids)
-    count, toast_action, undo_tokens = await _transition_selected_proposals(session, action, reviewed, uuids, threshold=threshold)
+    # phaze-p0iy7: the search comes from this request's own URL (the preview builds it from the list's), like the tab.
+    count, toast_action, undo_tokens = await _transition_selected_proposals(
+        session, action, reviewed, uuids, threshold=threshold, search=changes_view(request).q
+    )
 
     changes_context = await build_changes_review_context(request, session, threshold=threshold)
     changes_context |= {
@@ -710,7 +860,9 @@ async def bulk_action(
         "changes_toast": _bulk_toast(toast_action, requested=len(uuids), applied=count),
         "bulk_undo_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in undo_tokens],
     }
-    return templates.TemplateResponse(request=request, name="pipeline/partials/_changes_list.html", context=changes_context)
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=changes_context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
 
 
 @router.post("/bulk/preview", response_model=None)
@@ -723,11 +875,14 @@ async def bulk_approval_preview(
 ) -> JSONResponse | HTMLResponse:
     """Inspect the exact eligible selection without changing any proposal or dispatching work."""
     reviewed, selected = _parse_bulk_selection(review_tokens, [])
-    view = ListViewState.from_request(request, status="needs_review", sort="confidence")
-    if view.status not in {"all", "needs_review", "approved", "blocked", "rejected"}:
-        view = view.with_(status="needs_review")
-    preview = await preview_bulk_approval_page(session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100)
+    view = changes_view(request)
+    preview = await preview_bulk_approval_page(
+        session, reviewed if scope == "selected" else None, status=view.status, threshold=threshold / 100, search=view.q
+    )
     eligible = preview.tokens
+    # phaze-p0iy7: a capped preview says how many pending proposals at the threshold match in all (before the collision and
+    # name-rule checks, which only the listed rows get).
+    matching_total = await count_pending_above_confidence(session, threshold=threshold / 100, search=view.q) if preview.capped else None
     agent_ids = {proposal.file.agent_id for proposal in preview.proposals}
     agent_roots = (
         {
@@ -741,11 +896,13 @@ async def bulk_approval_preview(
         "threshold": threshold,
         "scope": scope,
         "capped": preview.capped,
+        "search": view.q,
+        "matching_total": matching_total,
         "eligible_count": len(eligible),
         "skipped_count": len(set(selected)) - len(eligible) if scope == "selected" else None,
         "eligible_ids": [str(token.proposal_id) for token in eligible],
         "review_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in eligible],
-        "view_query": urlencode(view.params() | {"selected": request.query_params.get("selected", ""), "threshold": str(threshold)}),
+        "view_query": changes_bulk_query(request, view, selected=request.query_params.get("selected", ""), threshold=threshold),
         "preview_rows": [
             {
                 "id": str(proposal.id),

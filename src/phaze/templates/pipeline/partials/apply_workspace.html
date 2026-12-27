@@ -63,6 +63,27 @@
        refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch. #}
     <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, reattached = true %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
 
+    {# phaze-np6nr: a refused Execute lands here with the reason. `was` is the count its button showed; `now` is this render's. #}
+    {% if execute_refused %}
+    <div class="px-6 pt-4">
+        {% if execute_refused.kind == "started" %}
+        {{ ui.actionable_alert(
+            title="Already started",
+            message="These moves have already been started by another Execute. This click started nothing new. The list below is up to date.",
+            tone="attention",
+            id="apply-execute-refused") }}
+        {% else %}
+        {% set _was = execute_refused.was %}
+        {% if _was is none %}{% set _counts = "" %}{% elif _was == preflight.total %}{% set _counts = " The number is the same, " ~ (preflight.total | thousands) ~ ", but some of the moves changed." %}{% else %}{% set _counts = " Was " ~ (_was | thousands) ~ ", now " ~ (preflight.total | thousands) ~ "." %}{% endif %}
+        {{ ui.actionable_alert(
+            title="The list changed",
+            message="The approved moves changed after this list was shown. Nothing was moved." ~ _counts ~ " Check the list below and press Execute again.",
+            tone="attention",
+            id="apply-execute-refused") }}
+        {% endif %}
+    </div>
+    {% endif %}
+
     {% if not preflight.total and not preflight.conflicts and not preflight.exclusions and not active_batch %}
     <div class="px-6 pt-4">
         <section id="apply-blocked-reason" data-execute-empty class="rounded-xl border border-gray-200 p-4 dark:border-phaze-border">
@@ -125,6 +146,33 @@
     </div>
     {% endif %}
 
+    {# phaze-jl62i: every approved move, old path to new path. The SAME preflight.files the confirm dialog lists, from the
+       SAME selection the claim uses (services/execution_dispatch.get_approved_dispatch_selection). It is the set approved when
+       this page loaded: a proposal approved or rejected after that is not reflected until the page reloads, and an Execute
+       confirmed after such a change claims nothing and comes back here with the new list (phaze-np6nr). #}
+    {% if preflight.files %}
+    <div data-execute-moves class="px-6 pt-4">
+        {% if active_batch %}{% set _moves_heading = "Approved, waiting for the running batch" %}{% elif preflight.conflicts %}{% set _moves_heading = "Approved, blocked by destination conflicts" %}{% elif not preflight.can_execute %}{% set _moves_heading = "Approved, not moving" %}{% else %}{% set _moves_heading = "Will move" %}{% endif %}
+        <p data-execute-moves-total class="{{ _eyebrow }} mb-2">{{ _moves_heading }} — {{ preflight.total | thousands }} file{{ '' if preflight.total == 1 else 's' }}{% if preflight.files_more %} · first {{ preflight.files | length }} of {{ preflight.total | thousands }} listed{% endif %}</p>
+        <ul class="space-y-1.5 text-[11px]">
+            {% for f in preflight.files[:20] %}
+            {% include "pipeline/partials/_execute_move.html" %}
+            {% endfor %}
+        </ul>
+        {% if preflight.files | length > 20 %}
+        <details data-execute-moves-more class="mt-1.5">
+            <summary class="cursor-pointer text-xs text-muted">Show {{ (preflight.files | length) - 20 }} more</summary>
+            <ul class="mt-1.5 space-y-1.5 text-[11px]">
+                {% for f in preflight.files[20:] %}
+                {% include "pipeline/partials/_execute_move.html" %}
+                {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+        <p class="mt-2 text-xs text-muted">{% if preflight.files_more %}{{ preflight.files_more | thousands }} more are not listed. {% endif %}<a href="/s/rename?status=approved" hx-get="/s/rename?status=approved" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" data-execute-approved-link class="text-link underline underline-offset-2">See them in the Approved tab</a></p>
+    </div>
+    {% endif %}
+
     {% if preflight.agents %}
     <div class="px-6 pt-4">
         <p class="{{ _eyebrow }} mb-2">Affected agents</p>
@@ -163,7 +211,7 @@
                             {% if exclusion.blocking %}<span class="ml-1 font-jura text-[10px] uppercase tracking-wider text-danger ">blocking</span>{% endif %}
                         </td>
                         <td class="px-3 py-2 text-right align-top tabular-nums text-gray-700 dark:text-gray-300">{{ exclusion.count | thousands }} {{ 'destination' if exclusion.key == 'conflict' else 'approved operation' }}{{ '' if exclusion.count == 1 else 's' }}</td>
-                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link">Open agents</a>{% endif %}</td>
+                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link underline underline-offset-2">Open agents</a>{% endif %}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -179,8 +227,8 @@
         <ul class="space-y-2 text-sm">
             {% for row in preflight.related_work %}
             <li>
-                <a href="{{ _guidance_links[row.key] }}" class="text-link">{{ row.label }} · {{ row.count | thousands }}{{ '+' if row.at_least }}</a>
-                <p class="text-xs text-muted">{{ row.reason }} {{ row.next_action }}</p>
+                <a href="{{ _guidance_links[row.key] }}" class="text-link underline underline-offset-2">{{ row.label }} · {% if row.unknown %}—{% else %}{{ row.count | thousands }}{{ '+' if row.at_least }}{% endif %}</a>
+                <p class="text-xs text-muted">{% if row.unknown %}<span data-execute-unknown class="font-semibold text-danger">Could not be read.</span> This count is unknown, not zero. {% endif %}{{ row.reason }} {{ row.next_action }}</p>
             </li>
             {% endfor %}
         </ul>
@@ -240,17 +288,20 @@
         title="Execute " ~ (preflight.total | thousands) ~ " approved operation" ~ ("" if preflight.total == 1 else "s") ~ "?",
         message="Files are copied to their proposed destination, verified, then the original is deleted. Originals survive until"
                 ~ " verification succeeds, and every operation is written to the audit log. "
-                ~ (preflight.excluded_total | thousands) ~ ("+" if preflight.excluded_total_at_least else "")
+                ~ (" " ~ (preflight.excluded_total | thousands) ~ ("+" if preflight.excluded_total_at_least else "")
                 ~ " approved operation" ~ ("" if preflight.excluded_total == 1 else "s")
-                ~ " listed above " ~ ("is" if preflight.excluded_total == 1 else "are") ~ " excluded and will not be touched.",
+                ~ " listed above " ~ ("is" if preflight.excluded_total == 1 else "are") ~ " excluded and will not be touched." if preflight.excluded_total else ""),
         action="/execution/start",
         target="#apply-execute-response",
         confirm_label="Execute " ~ (preflight.total | thousands),
         cancel_label="Cancel",
-        tone="attention") %}
+        tone="attention",
+        fields={"selection_version": preflight.selection_version, "listed_total": preflight.total}) %}
+        {# phaze-np6nr: `selection_version` is the version of the list below, from the same preflight, so the claim runs exactly this
+           list or nothing. Nothing re-renders this dialog except a full workspace render, which re-renders the list with it. #}
         {# phaze-1o8sm: the files the dispatch will move, from the SAME selection the claim uses. #}
         <div data-execute-file-list class="mt-3">
-            <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">Will move{% if preflight.files_more %} (first {{ preflight.files | length }} of {{ preflight.total | thousands }}){% endif %}:</p>
+            <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">Will move{% if preflight.files_more %} — first {{ preflight.files | length }} of {{ preflight.total | thousands }}{% endif %}:</p>
             <ul class="relative mt-1 max-h-48 space-y-1.5 overflow-y-auto text-[11px]">
                 {% for f in preflight.files %}
                 <li data-execute-file class="rounded-md bg-gray-50 px-2 py-1 dark:bg-phaze-bg">
@@ -259,7 +310,7 @@
                 </li>
                 {% endfor %}
             </ul>
-            {% if preflight.files_more %}<p data-execute-files-more class="mt-1 text-xs text-muted">and {{ preflight.files_more | thousands }} more not listed.</p>{% endif %}
+            {% if preflight.files_more %}<p data-execute-files-more class="mt-1 text-xs text-muted">and {{ preflight.files_more | thousands }} more not listed. <a href="/s/rename?status=approved" hx-get="/s/rename?status=approved" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" data-execute-approved-link class="text-link underline underline-offset-2">See all of them in the Approved tab</a></p>{% endif %}
             {% if preflight.skipped_invalid %}
             <div data-execute-skipped class="mt-3">
                 <p class="text-xs font-semibold text-danger">Will not move: {{ preflight.skipped_invalid | thousands }} approved operation{{ '' if preflight.skipped_invalid == 1 else 's' }} with a destination that breaks the name or folder rules.</p>

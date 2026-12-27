@@ -23,7 +23,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 
@@ -249,6 +249,8 @@ async def build_file_record_context(
     analysis = (await session.execute(select(AnalysisResult).where(AnalysisResult.file_id == file_id))).scalar_one_or_none()
 
     pending_rows, identity = await _load_pending_rows(session, file_id)
+    # phaze-0dt94: any proposal at all (whatever its status) earns the link to its Changes Review view, ?file=<id>.
+    proposal_total = (await session.execute(select(func.count()).select_from(RenameProposal).where(RenameProposal.file_id == file_id))).scalar_one()
     history = await _load_history(session, file_id)
 
     # CONSOLE-01: the six derived per-stage buckets — the SAME stage_status_case derivation the
@@ -368,6 +370,7 @@ async def build_file_record_context(
         "metadata_card": metadata_card,
         "harmonic_journey": harmonic_journey,
         "pending_rows": pending_rows,
+        "proposal_total": proposal_total,
         "identity": identity,
         "history": history,
         "tracklist_review": tracklist_review,

@@ -54,3 +54,15 @@ async def refresh_review_counts() -> dict[str, int]:
     _review_cache_measured_at = time.monotonic()
     _review_cache_available = True
     return dict(computed)
+
+
+def note_review_pending(pending: int) -> None:
+    """Fold a live pending-proposal count, read on request, into the rail's cache (phaze-3n885).
+
+    The Changes Review counts refresh reads the same number this cache holds as ``reviewPending``
+    (``ProposalStatus.PENDING`` rows) right after an approve, reject, undo or edit. Storing it here means the next
+    5 s poll shows that number instead of the one measured before the decision, for up to one TTL.
+    Only the value changes: a cache that is unknown (never measured, last refresh failed, or stale)
+    stays unknown, because one count is not the measurement of all four.
+    """
+    _review_cache["reviewPending"] = int(pending)

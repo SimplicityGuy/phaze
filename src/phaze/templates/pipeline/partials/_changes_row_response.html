@@ -1,0 +1,9 @@
+{# phaze-3n885: a Changes Review proposal row's answer to Approve, Reject, Undo or Edit.
+
+   The row itself (the shared _diff_row.html, swapped into its own hx-target) plus, out of band, the row's
+   bulk-selection checkbox, which lives beside the row in _changes_list.html and so is not part of that swap. Without
+   it a just-approved row kept an enabled, possibly checked checkbox carrying its old review token. Counts are NOT
+   here: the answer's `changes-review-changed` event asks GET /proposals/review-counts for them, so this answer stays
+   as fast as the row's own read. #}
+{% include "pipeline/partials/_diff_row.html" %}
+{% with pid=pid, review_token=select_token, selectable=select_enabled, filename=file, oob=true %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}

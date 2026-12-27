@@ -1,0 +1,25 @@
+{# phaze-3n885: GET /proposals/review-counts -- the live Changes Review counts, every element out of band.
+
+   Requested by #changes-counts-refresh (changes_workspace.html) once, debounced, after any decision on the page
+   answers with the `changes-review-changed` event. It swaps with hx-swap="none", so only these out-of-band
+   elements land: the header line, the six tab chips, and the rail's pending count. None of them sits in a live
+   region, so a refresh is not read aloud, and none takes focus. The tab chips are the same markup as
+   _changes_list.html's, which declares their ids; only the chip is swapped, never the tab link, whose href and
+   hx-get carry the selection Alpine rewrites (sync()).
+
+   Unknown counts (a failed read) render as dashes and the header says they could not be read. The rail seed then
+   writes null, which the rail shows as a dash. #}
+{% import "ui/primitives.html" as ui %}
+{% set _stats = changes_counts.stats %}
+<p id="stage-workspace-subcount" hx-swap-oob="true" class="mt-1 text-sm text-muted ">{{ changes_subcount }}</p>
+{% for status, _label in changes_tabs %}
+<span id="changes-tab-count-{{ status }}" data-changes-count hx-swap-oob="true">{{ ui.tab_count(_stats[status] if _stats is not none else none) }}</span>
+{% endfor %}
+<p id="dag-seed-reviewPending" hx-swap-oob="true" x-init="$store.pipeline.reviewPending = {{ changes_counts.review_pending if changes_counts.review_pending is not none else 'null' }}" class="hidden"></p>
+{# phaze-0dt94: the file view's notice (which tab the proposal is under now) and each folder heading's count, out of band. #}
+{% if changes_file is defined and changes_file %}
+{% with oob=true %}{% include "pipeline/partials/_changes_file_notice.html" %}{% endwith %}
+{% endif %}
+{% for digest, count in (changes_group_live | default({})).items() %}
+<span id="changes-group-count-{{ digest }}" data-group-count hx-swap-oob="true">{{ count | thousands }} decision{{ "s" if count != 1 else "" }}</span>
+{% endfor %}

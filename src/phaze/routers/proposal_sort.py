@@ -45,12 +45,14 @@ from __future__ import annotations
 
 from typing import Final
 
+from sqlalchemy import func, literal
+
 from phaze.models.file import FileRecord
 from phaze.models.proposal import RenameProposal
 from phaze.routers.column_sort import SortableColumn, SortContract
 
 
-__all__ = ["LEGACY_PROPOSAL_SORT", "PROPOSAL_SORT_COLUMNS", "PROPOSE_SORT"]
+__all__ = ["CHANGES_SORT", "LEGACY_PROPOSAL_SORT", "PROPOSAL_SORT_COLUMNS", "PROPOSE_SORT"]
 
 
 PROPOSAL_SORT_COLUMNS: Final[tuple[SortableColumn, ...]] = (
@@ -108,4 +110,26 @@ Kept ``asc`` by default to preserve that surface's existing behaviour exactly; i
 by phaze-a6hm.12 and this is not the bead to change what it shows. Its template still spells header
 URLs by hand, so only ``resolve`` and ``order_by`` flow through the shared contract here -- which is
 the half that matters, since it is the half that touches a column.
+"""
+
+
+CHANGES_SORT: Final = SortContract(
+    endpoint="/s/rename",
+    target="#changes-workspace-list",
+    columns=(
+        # coalesce(-1): ascending puts "no confidence" first (the queue's long-standing landing order), descending
+        # puts it last, so each direction is the exact reverse of the other. Confidence is never below 0.
+        SortableColumn(key="confidence", label="Confidence", expression=func.coalesce(RenameProposal.confidence, literal(-1.0))),
+        SortableColumn(key="name", label="Old name", expression=func.lower(FileRecord.original_filename)),
+        # A rename in place (no folder) sorts before every folder ascending.
+        SortableColumn(key="folder", label="Folder", expression=func.coalesce(RenameProposal.proposed_path, literal(""))),
+    ),
+    default_key="confidence",
+)
+"""Changes Review's own contract (phaze-p0iy7): the Sort control's three choices, by confidence, old name and folder.
+
+Its own columns, not :data:`PROPOSAL_SORT_COLUMNS`: Changes Review is a list of decisions, not a table, its sort is a
+control rather than column headers, and its confidence order must keep "no confidence" first. The reader adds the
+proposal id as the last key (paging contract rule 4), so pages are stable across ties. ``endpoint``/``target`` are the
+page and the list container a sort change re-renders.
 """

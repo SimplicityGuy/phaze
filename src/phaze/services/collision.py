@@ -13,6 +13,8 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 
 
 if TYPE_CHECKING:
+    import uuid
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -193,6 +195,59 @@ async def get_review_collision_ids(session: AsyncSession) -> set[str]:
     )
     result = await session.execute(select(scoped.c.pid).where(scoped.c.cnt > 1))
     return {str(row[0]) for row in result.all()}
+
+
+async def review_collides(session: AsyncSession, proposal_id: uuid.UUID) -> bool:
+    """Whether ``proposal_id`` is in :func:`get_review_collision_ids`, asked about that one row (phaze-ijym2).
+
+    The same population (pending, approved and executing rows of live agents) and the same composite
+    key (:func:`_dest_key_columns`), so an edited row's swap response says exactly what the list would
+    say after a reload. Only rows with this row's agent and file name can share its destination, since
+    the key's path ends in the file name, so those are the only rows whose key is computed.
+    """
+    _, owning_root, dest_path = _dest_key_columns()
+    target = (
+        select(
+            RenameProposal.id.label("pid"),
+            RenameProposal.proposed_filename.label("filename"),
+            FileRecord.agent_id.label("agent_id"),
+            owning_root.label("root"),
+            dest_path.label("dest"),
+        )
+        .select_from(RenameProposal)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(
+            RenameProposal.id == proposal_id,
+            RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
+            Agent.revoked_at.is_(None),
+        )
+        .cte("collision_target")
+    )
+    _, other_root, other_dest = _dest_key_columns()
+    stmt = (
+        select(RenameProposal.id)
+        .select_from(RenameProposal)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .join(
+            target,
+            and_(
+                RenameProposal.id != target.c.pid,
+                RenameProposal.proposed_filename == target.c.filename,
+                FileRecord.agent_id == target.c.agent_id,
+            ),
+        )
+        .where(
+            RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
+            Agent.revoked_at.is_(None),
+            # PARTITION BY groups NULL roots together, so the scoped form compares them the same way.
+            other_root.is_not_distinct_from(target.c.root),
+            other_dest == target.c.dest,
+        )
+        .limit(1)
+    )
+    return (await session.execute(stmt)).first() is not None
 
 
 def build_tree(proposals: list[RenameProposal]) -> TreeNode:

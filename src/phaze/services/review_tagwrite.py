@@ -64,7 +64,7 @@ async def get_recent_completed_tagwrite_links(session: AsyncSession) -> Tagwrite
 class TagwriteReviewReader(Protocol):
     """Consumer-facing port for the bounded Tag-write workspace read."""
 
-    async def get_tagwrite_review_page(self, session: AsyncSession) -> TagwriteReviewPage: ...
+    async def get_tagwrite_review_page(self, session: AsyncSession) -> TagwriteReviewPage | None: ...
 
 
 class SqlTagwriteReviewReader:
@@ -191,7 +191,12 @@ class SqlTagwriteReviewReader:
                 return rows, index < len(batch) - 1
         return rows, False
 
-    async def get_tagwrite_review_page(self, session: AsyncSession) -> TagwriteReviewPage:
+    async def get_tagwrite_review_page(self, session: AsyncSession) -> TagwriteReviewPage | None:
+        """The bounded tag-write rows, or ``None`` when the read failed.
+
+        phaze-3n885: ``None`` means unknown and renders as a dash. It used to be an empty page, which Changes
+        Review counted as "0 tag decisions" -- a number the failed read never measured.
+        """
         try:
             async with session.begin_nested():
                 terminal_subq = self._terminal_tagwrite_subq()
@@ -228,4 +233,4 @@ class SqlTagwriteReviewReader:
                 return TagwriteReviewPage(rows=rows, partial=partial)
         except Exception:
             logger.warning("tagwrite_review_rows_degraded", exc_info=True)
-            return TagwriteReviewPage(rows=[], partial=False)
+            return None
