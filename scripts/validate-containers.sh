@@ -41,6 +41,7 @@ prepare_env_file() {
     'PHAZE_REDIS_URL=redis://default:container-validate@app-server.example:6379/0' \
     'PHAZE_AGENT_TOKEN=phaze_agent_container-validate' \
     'PHAZE_AGENT_ID=container-validate-agent' \
+    'PHAZE_IMAGE_TAG=2026.12.3' \
     'PHAZE_CLOUD_SCRATCH_DIR=/tmp/phaze-container-validate-scratch' \
     >"$repo_root/.env"
 }
