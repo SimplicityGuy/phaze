@@ -209,7 +209,7 @@ def _capacity_attention_items(metadata: dict[str, int | None], analyze: dict[str
             _attention_item(
                 50,
                 "No file-server agent available",
-                "Discovery and file-owned work cannot be dispatched until an agent checks in.",
+                "No file-server agent is reporting. Start it with just up-agent on its host; discovery and file-owned work wait until it checks in.",
                 "/s/agents",
                 open_label("agents"),
                 identity="fileserver-unavailable",
