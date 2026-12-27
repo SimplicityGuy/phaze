@@ -54,6 +54,7 @@ participating operation types are facets of one row, split on ``proposed_path``:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
@@ -61,6 +62,7 @@ from sqlalchemy import select
 from phaze.constants import AGENT_LIVENESS_ALIVE_SECONDS
 from phaze.models.agent import Agent
 from phaze.services.agent_capabilities import agent_versions, execute_lane
+from phaze.services.agent_liveness import classify
 from phaze.services.collision import detect_collisions
 from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import describe_violations
@@ -68,6 +70,8 @@ from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
     get_approved_dispatch_selection,
 )
+from phaze.utils.humanize import relative_time
+from phaze.version import APP_VERSION
 
 
 if TYPE_CHECKING:
@@ -76,6 +80,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+    from phaze.services.agent_liveness import AgentStatus
 
 
 # Copy-verify-delete is the executor's contract: the original is preserved on disk until the copy
@@ -148,6 +153,10 @@ class PreflightUpgradeAgent:
     name: str
     count: int
     versions: tuple[str, ...]
+    # phaze-xqbwy: what ``agent_liveness.classify`` says about the agent, and when it was last heard from, so a stopped file
+    # server is not reported as one that is too old. Defaults keep an agent built without them "alive but old", the pre-existing reading.
+    status: AgentStatus = "alive"
+    last_seen: str = "never"
 
     @property
     def described(self) -> str:
@@ -352,7 +361,7 @@ async def get_execution_preflight(
         blocked_reason = "All approved operations belong to revoked agents."
         blocked_next_action = "Re-register the owning agents in Operations before executing these approved changes."
     elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows and not set_aside_rows:
-        blocked_reason = f"Every approved operation belongs to an agent that must be upgraded first: {_names(awaiting_upgrade)}."
+        blocked_reason = f"Every approved operation belongs to an agent that {_upgrade_blocked_phrase(awaiting_upgrade)}: {_names(awaiting_upgrade)}."
         blocked_next_action = _upgrade_next_action(awaiting_upgrade)
     elif total == 0 and set_aside_rows and not skipped_revoked and not invalid_rows and not awaiting_upgrade:
         blocked_reason = "Every approved operation is for a copy that was set aside on the Duplicates page."
@@ -395,21 +404,56 @@ def _names(agents: Sequence[PreflightUpgradeAgent]) -> str:
     return ", ".join(agent.name for agent in agents)
 
 
+def _is_old(agent: PreflightUpgradeAgent) -> bool:
+    """A live agent whose lane has not reported the claim check: the only state an upgrade fixes."""
+    return agent.status == "alive"
+
+
+def _upgrade_label(agents: Sequence[PreflightUpgradeAgent]) -> str:
+    if all(_is_old(agent) for agent in agents):
+        return "Agent must be upgraded"
+    if not any(_is_old(agent) for agent in agents):
+        return "Agent is not reporting"
+    return "Agent is not ready"
+
+
+def _upgrade_blocked_phrase(agents: Sequence[PreflightUpgradeAgent]) -> str:
+    if all(_is_old(agent) for agent in agents):
+        return "must be upgraded first"
+    if not any(_is_old(agent) for agent in agents):
+        return "is not reporting"
+    return "is not ready"
+
+
+def _agent_reason(agent: PreflightUpgradeAgent) -> str:
+    if agent.status == "alive":
+        return (
+            f"{agent.described} has not reported, within the last {AGENT_LIVENESS_ALIVE_SECONDS} seconds, "
+            f"that the {execute_lane()} worker re-checks each proposal before moving its file. Images older than that check never report it."
+        )
+    if agent.status == "revoked":
+        return f"{agent.name}'s access was revoked, so no executor can reach its files."
+    if agent.status == "never":
+        return f"{agent.name} has never reported."
+    return f"{agent.name} is not reporting (last seen {agent.last_seen})."
+
+
 def _upgrade_reason(agents: Sequence[PreflightUpgradeAgent]) -> str:
-    return (
-        f"{', '.join(agent.described for agent in agents)} "
-        f"{'has' if len(agents) == 1 else 'have'} not reported, within the last {AGENT_LIVENESS_ALIVE_SECONDS} seconds, "
-        f"that the {execute_lane()} worker re-checks "
-        "each proposal before moving its file. Images older than that check never report it; a stopped worker stops reporting it. "
-        "These operations stay Approved and are not sent."
-    )
+    return " ".join(_agent_reason(agent) for agent in agents) + " These operations stay Approved and are not sent."
 
 
 def _upgrade_next_action(agents: Sequence[PreflightUpgradeAgent]) -> str:
-    return (
-        f"Upgrade {_names(agents)}: set PHAZE_IMAGE_TAG in that host's .env to the image tag this server runs, then run just up-agent. "
-        "Once its execute lane reports in, this exception clears and those operations are sent with the next batch."
-    )
+    old = [agent for agent in agents if _is_old(agent)]
+    revoked = [agent for agent in agents if agent.status == "revoked"]
+    silent = [agent for agent in agents if agent.status in {"never", "stale", "dead"}]
+    steps: list[str] = []
+    if old:
+        steps.append(f"Upgrade {_names(old)}: set PHAZE_IMAGE_TAG={APP_VERSION} in that host's .env, then run just up-agent there.")
+    if silent:
+        steps.append(f"Start {_names(silent)}: run just up-agent on its host, then come back.")
+    if revoked:
+        steps.append(f"Re-register {_names(revoked)} in Operations (a revoked agent cannot be started again), then come back.")
+    return " ".join(steps) + " Once it reports in, this exception clears and those operations are sent with the next batch."
 
 
 def _build_work_rows(
@@ -458,7 +502,7 @@ def _build_work_rows(
         ),
         PreflightExclusion(
             key="upgrade",
-            label="Agent must be upgraded",
+            label=_upgrade_label(awaiting_upgrade),
             count=sum(agent.count for agent in awaiting_upgrade),
             reason=_upgrade_reason(awaiting_upgrade) if awaiting_upgrade else "",
             next_action=_upgrade_next_action(awaiting_upgrade) if awaiting_upgrade else "",
@@ -536,8 +580,19 @@ async def _resolve_upgrade_agents(session: AsyncSession, counts: dict[str, int])
     if not counts:
         return []
 
-    result = await session.execute(select(Agent.id, Agent.name, Agent.last_status).where(Agent.id.in_(list(counts))))
-    agents = [PreflightUpgradeAgent(row.id, row.name, counts[row.id], tuple(agent_versions(row.last_status))) for row in result.all()]
+    result = await session.execute(select(Agent).where(Agent.id.in_(list(counts))))
+    now = datetime.now(UTC)
+    agents = [
+        PreflightUpgradeAgent(
+            agent.id,
+            agent.name,
+            counts[agent.id],
+            tuple(agent_versions(agent.last_status)),
+            classify(agent, now),
+            relative_time(agent.last_seen_at, now=now),
+        )
+        for agent in result.scalars().all()
+    ]
     return sorted(agents, key=lambda agent: (-agent.count, agent.name))
 
 

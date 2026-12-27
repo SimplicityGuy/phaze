@@ -11,6 +11,7 @@ both outcomes are IN the version. A revoked agent's rows stay out of it, as np6n
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 import uuid
 
@@ -68,7 +69,9 @@ async def _statuses(session: AsyncSession, *proposals: SimpleNamespace) -> list[
 async def _three_outcomes(session: AsyncSession) -> tuple[SimpleNamespace, SimpleNamespace, SimpleNamespace]:
     """A claimable row and a set-aside copy on a capable agent, and a row on an agent that has not reported the claim check."""
     await _agent(session)
-    session.add(Agent(id="old-nas", name="old-nas", scan_roots=["/music"], last_status={"agent_version": "2026.11.0"}))
+    session.add(
+        Agent(id="old-nas", name="old-nas", scan_roots=["/music"], last_status={"agent_version": "2026.11.0"}, last_seen_at=datetime.now(UTC))
+    )
     await session.commit()
     keeper = await _keeper(session)
     moves = await _proposal(session, name="moves")
