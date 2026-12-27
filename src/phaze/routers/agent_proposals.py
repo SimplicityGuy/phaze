@@ -32,7 +32,7 @@ from typing import Annotated
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import func, update
+from sqlalchemy import func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
@@ -43,6 +43,7 @@ from phaze.routers.agent_auth import get_authenticated_agent
 from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
 from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
+from phaze.services.stage_status import dedup_resolved_clause
 
 
 router = APIRouter(prefix="/api/internal/agent/proposals", tags=["agent-internal"])
@@ -107,6 +108,21 @@ async def claim_proposal_for_execution(
     lost response, or an SAQ replay -- is the same 204 with the first stamp kept. Wire shape unchanged:
     an agent built before this bead parses the same 204 / 409 / 403, and a controller built before it
     answered the same codes without the stamp (deploy the controller first, as phaze-hbfms says).
+
+    phaze-lolyg: a copy set aside on the Duplicates page is not moved. The guarantee, in plain words:
+    if the set-aside is committed before this check answers, the file does not move; if it is committed
+    after this check said 204, the move has begun and it finishes and reports normally. The stamping
+    UPDATE carries the condition, so it is decided at the write. A row whose move this batch already
+    began (``exec_started_at`` set: a retry after a lost 204, or an SAQ replay) is answered 204 again
+    whatever happened since, with its first stamp kept, so a begun move is never stranded.
+
+    The refusal is the one 409 that WRITES. Every other refusal means the row is no longer this batch's,
+    so the agent leaves its state alone; a set-aside row still IS this batch's, and left ``executing``
+    it would read as Moving until the stranded-batch reconciler ran. So in the same transaction it is
+    released back to ``approved`` (``exec_batch_id`` and ``exec_started_at`` cleared), guarded exactly
+    like cancel's release (``executing``, this batch, not started), which keeps the two safe against
+    each other: whichever commits first wins and the other matches nothing. The agent records the
+    reason as a refused claim; the approval stands and returns to Execute if the group is undone.
     """
     # populate_existing: the verdict is about the row as committed NOW, never an identity-map copy a
     # longer-lived session loaded before a dispatch, release or re-review changed it.
@@ -124,6 +140,7 @@ async def claim_proposal_for_execution(
             RenameProposal.exec_batch_id == body.batch_id,
             RenameProposal.proposed_filename == body.proposed_filename,
             func.coalesce(RenameProposal.proposed_path, "") == body.proposed_path,
+            or_(~dedup_resolved_clause(RenameProposal.file_id), RenameProposal.exec_started_at.is_not(None)),
         )
         .values(exec_started_at=func.coalesce(RenameProposal.exec_started_at, func.now()))
         .returning(RenameProposal.id)
@@ -131,9 +148,28 @@ async def claim_proposal_for_execution(
     if stamped.first() is not None:
         await session.commit()
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+    released = await session.execute(
+        update(RenameProposal)
+        .where(
+            RenameProposal.id == proposal_id,
+            RenameProposal.status == ProposalStatus.EXECUTING.value,
+            RenameProposal.exec_batch_id == body.batch_id,
+            RenameProposal.exec_started_at.is_(None),
+            dedup_resolved_clause(RenameProposal.file_id),
+        )
+        .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None, updated_at=func.now())
+        .returning(RenameProposal.id)
+    )
+    if released.first() is not None:
+        await session.commit()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SET_ASIDE_REFUSAL)
     # Refused: name the reason from the row as committed now (the UPDATE above matched nothing, so it wrote nothing).
     proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_claim_refusal_reason(proposal, body))
+
+
+SET_ASIDE_REFUSAL = "the file was set aside as a duplicate copy on the Duplicates page; its approval is kept"
+"""The claim check's answer for a copy set aside before its move began (phaze-lolyg)."""
 
 
 def _claim_refusal_reason(proposal: RenameProposal | None, body: ProposalExecutionClaim) -> str:

@@ -1,4 +1,4 @@
-"""Control-plane fast Kube-submit producer (Phase 54, Plan 05 -- KSUBMIT-01/02/06).
+"""Control-plane fast Kube-submit producer (KSUBMIT-01/02/06).
 
 ``submit_cloud_job`` is the FAST controller-queue task: ONE kube POST (via
 ``kube_staging.submit_job``) that returns in seconds, upserts the ``cloud_job`` row
@@ -6,7 +6,7 @@
 awaits analysis and writes no analysis-result row -- the one-shot pod runs the analysis and PUTs the
 result back through the existing ``/api/internal/agent/analysis/{file_id}`` callback (KSUBMIT-02).
 
-THREE load-bearing invariants:
+FOUR load-bearing invariants:
 
 * **Idempotent** (KSUBMIT-01): the deterministic Job name ``phaze-analyze-<file_id>`` means a
   duplicate submit hits a 409 AlreadyExists -- swallowed inside the ``kube_staging.submit_job`` seam
@@ -18,10 +18,9 @@ THREE load-bearing invariants:
   queue. The ``cloud_job`` row is the in-flight registry the reconcile cron iterates (D-02).
 * **The seat that allocates the pod's TELEMETRY IDENTITY** (phaze-w15ju). A burst pod is
   Postgres-less and shares no memory with its peers, so nothing inside it can allocate a bounded
-  worker slot against the up-to-``cap`` pods beside it -- every one of them exported under
-  ``phaze-analysis-0`` and their cumulative counters overwrote each other at the collector
-  (measured: an ``increase()`` 84.4% above the truth, ADR-0017 (telemetry export topology) section 8a). This task is the seat
-  that CAN see the competitors, because it is already the seat that enforces the per-backend cap
+  worker slot against the up-to-``cap`` pods beside it; pods sharing an identity overwrite each
+  other's cumulative counters at the collector (``docs/design/0017-telemetry-export-topology.md``
+  section 8a). This task CAN see the competitors, because it already enforces the per-backend cap
   from the same ``cloud_job`` rows. It allocates and COMMITS the slot before the POST
   (``burst_telemetry_slots``), and ``build_job_manifest`` injects it into the Job env. Release is
   derived from ``status``, so nothing here gives a slot back.
@@ -113,14 +112,7 @@ async def submit_cloud_job(ctx: dict[str, Any], file_id: str | uuid.UUID) -> dic
 
     # phaze-w15ju: allocate this pod's BOUNDED TELEMETRY IDENTITY and make it durable BEFORE the POST.
     #
-    # The order is the whole design. A burst pod is Postgres-less and shares no memory with its peers,
-    # so it cannot allocate against the pods running beside it -- every one of them exported under
-    # ``phaze-analysis-0``, and a collector's Prometheus exporter keeps one series per identity and
-    # takes the last write (measured: an ``increase()`` 84.4% above the truth, ADR-0017 (telemetry export topology) section 8a).
-    # This is the seat that can see the competitors, because it is the seat that already enforces the
-    # per-backend cap from these same rows.
-    #
-    # Committed BEFORE the POST rather than folded into the upsert below: a crash between the two must
+    # The order is the whole design (why this seat allocates: module docstring). Committed BEFORE the POST rather than folded into the upsert below: a crash between the two must
     # leave the slot RECORDED, never issued-but-unrecorded. The former costs at most one slot until the
     # row leaves the in-flight set (occupancy is derived from ``status``, so the reconcile cron frees it
     # without being asked); the latter would let the next submit issue the same index to a second pod
@@ -174,13 +166,11 @@ async def submit_cloud_job(ctx: dict[str, Any], file_id: str | uuid.UUID) -> dic
                 "started_at": None,
                 # TimestampMixin.updated_at's ORM onupdate=func.now() never fires on this Core ON
                 # CONFLICT DO UPDATE path -- stamp it explicitly so a re-submit bumps updated_at
-                # instead of freezing it at first write (phaze-c8nz). created_at stays pinned. The
-                # CAS `where=` predicate below is unchanged by this addition.
+                # instead of freezing it at first write (phaze-c8nz). created_at stays pinned.
                 "updated_at": func.now(),
             },
-            # phaze-kzto: guard the conflict update on the CURRENT status. Every other status writer in
-            # this pipeline uses a CAS to stop late/duplicate writers; this upsert did not. A delayed
-            # submit (e.g. the controller queue backlogged past a reconcile tick that already spilled
+            # phaze-kzto: guard the conflict update on the CURRENT status, a CAS like every other status
+            # writer in this pipeline. A delayed submit (e.g. the controller queue backlogged past a reconcile tick that already spilled
             # the file to 'awaiting' or finalized it 'succeeded') would otherwise RESURRECT that row to
             # SUBMITTED, re-inflate the kueue in_flight cap with a phantom slot, and create a doomed
             # duplicate Job (whose staged S3 input was already deleted). Only an UPLOADED (the normal
@@ -193,8 +183,7 @@ async def submit_cloud_job(ctx: dict[str, Any], file_id: str | uuid.UUID) -> dic
             # The conflict row is in a non-advanceable status -- but that predicate alone can't tell
             # apart two disjoint situations (phaze-exxt). Read WHICH status before rolling back so we
             # can distinguish them: a spilled/terminal row ('awaiting'/'succeeded'/'failed') has no live
-            # owner for the deterministic Job name, so tearing it down is correct (phaze-kzto's original
-            # intent). But 'running' (reconcile already advanced the row past SUBMITTED) -- or 'uploading'
+            # owner for the deterministic Job name, so tearing it down is correct. But 'running' (reconcile already advanced the row past SUBMITTED) -- or 'uploading'
             # (a late upload-callback clobber) -- DOES have a live owner: e.g. a SAQ retry landing after
             # this task already committed a submit and reconcile advanced the row on an intervening tick.
             # Deleting `name` there would kill that live, in-flight Job mid-analysis.

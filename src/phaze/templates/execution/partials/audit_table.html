@@ -6,7 +6,7 @@
     {% call ui.data_table('File rename and move audit history', 'audit-scope-description', 'audit-table') %}
         <thead class="table-head">
                 <tr>
-                    {% for label in ["Operation", "Source Path", "Destination Path", "SHA256 Verified", "Status", "Timestamp", "Error"] %}
+                    {% for label in ["Operation", "Old / New Path", "SHA256 Verified", "Status", "Timestamp", "Error"] %}
                     {% if sort and sort.is_sortable(label) %}
                     {# phaze-a6hm.5 / column_sort.py contract. SERVER-SIDE: the click re-requests this table
                        from its own endpoint under a new ORDER BY -- it does NOT reorder rows already in the

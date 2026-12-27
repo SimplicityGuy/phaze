@@ -90,7 +90,7 @@ async def test_retry_reenqueues_all_failed_metadata(client: AsyncClient, session
 
     response = await client.post("/pipeline/metadata-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 3 failed file(s) for metadata extraction" in response.text.lower()
+    assert "re-queued 3 failed files for metadata extraction" in response.text.lower()
     assert "for analysis" not in response.text.lower()
 
     await drain_router_background_tasks()  # phaze-zecg: the enqueue loop now runs as a background task

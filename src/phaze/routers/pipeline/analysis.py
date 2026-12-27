@@ -30,7 +30,7 @@ from phaze.runtime_config import current as current_runtime_config
 from phaze.services import enqueue_router
 from phaze.services.analysis_enqueue import classify_process_file_collision, enqueue_process_file, process_file_job_key
 from phaze.services.backends import hold_awaiting_cloud
-from phaze.services.pipeline import get_analysis_failed_files, get_discovered_files_with_duration, get_file_stage_buckets
+from phaze.services.pipeline import get_analysis_failed_files, get_discovered_files_with_duration, get_file_failure_reasons, get_file_stage_buckets
 from phaze.services.route_control import get_route_control
 from phaze.services.stage_status import failed_clause
 
@@ -763,4 +763,15 @@ async def retry_analysis_failed_file(
     stage_history: dict[str, bool] = {}
     buckets = await get_file_stage_buckets(session, file_id, history=stage_history)
     ack = templates.get_template("pipeline/partials/retry_failed_response.html").render(count=1, no_active_agent=False, toast=True)
-    return HTMLResponse(ack + _files_retry_oob(file_id, "analyze", buckets, file_type=file.file_type, missing=file.missing_at, history=stage_history))
+    return HTMLResponse(
+        ack
+        + _files_retry_oob(
+            file_id,
+            "analyze",
+            buckets,
+            file_type=file.file_type,
+            missing=file.missing_at,
+            history=stage_history,
+            failure_reasons=await get_file_failure_reasons(session, file_id),
+        )
+    )

@@ -5,7 +5,34 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ document_title }} | Phaze</title>
 
-    <!-- Favicon -->
+    {# phaze-efzqq: the load-failure notice's hook. It must exist before the first vendored script, because each of those names
+       itself here from its onerror attribute. A script that fails to load, or a page whose htmx or Alpine is still missing at
+       the load event, un-hides #asset-load-notice (top of the page body). Nothing here runs on a timer, so a slow load that succeeds
+       never shows it. Plain DOM on purpose: the notice has to work when htmx and Alpine are the scripts that failed. #}
+    <script>
+        (function () {
+            var failed = [];
+            function show() {
+                var notice = document.getElementById('asset-load-notice');
+                if (!notice || !failed.length) return;
+                notice.querySelector('[data-asset-names]').textContent = failed.join(', ');
+                {# The role arrives with the message: a hidden element must not count as one of the page's alerts. #}
+                notice.setAttribute('role', 'alert');
+                notice.hidden = false;
+            }
+            window.phazeAssetFailed = function (name) {
+                if (failed.indexOf(name) === -1) failed.push(name);
+                show();
+            };
+            document.addEventListener('DOMContentLoaded', show);
+            window.addEventListener('load', function () {
+                if (typeof window.htmx === 'undefined') window.phazeAssetFailed('htmx');
+                if (typeof window.Alpine === 'undefined') window.phazeAssetFailed('Alpine.js');
+            });
+        })();
+    </script>
+
+    {# Favicon #}
     <link rel="icon" type="image/x-icon" href="{{ static_url('favicon.ico') }}">
     <link rel="icon" type="image/svg+xml" sizes="32x32" href="{{ static_url('favicon-32.svg') }}">
     <link rel="icon" type="image/svg+xml" sizes="16x16" href="{{ static_url('favicon-16.svg') }}">
@@ -18,7 +45,7 @@
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
 
-    <!-- Tailwind CSS — pre-built at image-build time by the pinned standalone
+    {# Tailwind CSS — pre-built at image-build time by the pinned standalone
          Tailwind v4 binary (see Dockerfile css-builder stage / `just build-tailwind`).
          Replaces the former in-browser compiler (@tailwindcss/browser): no
          276 KB JS, no client-side compile pass. Theme config (@theme), the dark
@@ -29,31 +56,34 @@
          this file is served under a NEW url — no operator-visible stale cache,
          and RevalidatingStaticFiles (phaze/web/static.py) answers a matching
          `?v=` with a year-long immutable Cache-Control instead of the
-         phaze-mw9l no-cache fallback. -->
+         phaze-mw9l no-cache fallback. #}
     <link rel="stylesheet" href="{{ static_url('css/app.css') }}">
 
-    <!-- Jura font (design language primary) + Inter (body) -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Jura:wght@300;500&display=swap" rel="stylesheet">
+    {# Jura (design language primary) + Inter (body). phaze-efzqq: htmx, its SSE extension, Alpine, Alpine Focus and these fonts
+       are served by phaze from static/vendor/, never from a CDN, so the UI works on a network with no internet access.
+       tests/shared/core/test_vendored_assets.py pins each file's version and checksum; CLAUDE.md says how to update one. #}
+    <link rel="stylesheet" href="{{ static_url('vendor/fonts/fonts.css') }}">
 
-    <!-- HTMX -->
-    <script src="https://unpkg.com/htmx.org@2.0.10/dist/htmx.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" crossorigin="anonymous"></script>
+    {# HTMX #}
+    <script src="{{ static_url('vendor/htmx-2.0.10.min.js') }}" onerror="phazeAssetFailed('htmx')"></script>
     {# phaze-dwevc: the count formatter (window.formatCount) every x-text count binding calls. NOT deferred, and it sits before
        Alpine: a deferred Alpine evaluates its first x-text after this has run, so no binding can see an undefined formatter. #}
     <script src="{{ static_url('js/format_count.js') }}"></script>
+    <script defer src="{{ static_url('js/local_time.js') }}"></script>
     <script defer src="{{ static_url('js/analysis_timeline.js') }}"></script>
 
-    <!-- HTMX SSE extension -->
-    <script src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/sse.js" integrity="sha384-QA9wXqexhwzXTuTvuF5QP82pddm3R2hy81UzXi7ioNTqNF2b75hlkkSGjafohhL3" crossorigin="anonymous"></script>
+    {# HTMX SSE extension #}
+    <script src="{{ static_url('vendor/htmx-ext-sse-2.2.4.js') }}" onerror="phazeAssetFailed('htmx live-update extension')"></script>
 
-    <!-- Alpine Focus plugin (x-trap): powers the record slide-in + ⌘K palette focus-traps.
+    {# Alpine Focus plugin (x-trap): powers the record slide-in + ⌘K palette focus-traps.
          MUST load BEFORE Alpine core — plugins register on core init, so load order is
-         load-bearing; version pinned to Alpine core (3.15.12) + SRI SHA-384 (T-61-02 supply-chain). -->
-    <script defer src="https://cdn.jsdelivr.net/npm/@alpinejs/focus@3.15.12/dist/cdn.min.js" integrity="sha384-ysJcnHb6oCzqAGKdoTm+IqKqmPKgxHT+ApZCawkyWOJfMq15WvzW3RRmHl7tWpEY" crossorigin="anonymous"></script>
+         load-bearing; version pinned to Alpine core (3.15.12), checksum pinned by test (T-61-02 supply-chain). #}
+    <script defer src="{{ static_url('vendor/alpinejs-focus-3.15.12.min.js') }}" onerror="phazeAssetFailed('Alpine.js Focus plugin')"></script>
 
-    <!-- Alpine.js -->
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.15.12/dist/cdn.min.js" integrity="sha384-pb6hrQvo4s23cEUFtj0CZkzGE3jyK3pj26RIupXXxhSrrcUA/Cn0lZgcCrGH0t6L" crossorigin="anonymous"></script>
+    {# Alpine.js #}
+    <script defer src="{{ static_url('vendor/alpinejs-3.15.12.min.js') }}" onerror="phazeAssetFailed('Alpine.js')"></script>
 
-    <!-- Theme store: auto/dark/light with localStorage persistence.
+    {# Theme store: auto/dark/light with localStorage persistence.
 
          Alpine v3 does NOT process `:class` on the <html> element unless
          <html> carries an x-data directive (Alpine scans from <body> down).
@@ -64,18 +94,18 @@
 
          Fix: drive the .dark class directly via classList from one place
          (`_applyTheme`). Both the toggle's set() and the OS-level
-         prefers-color-scheme listener (for auto mode) call it. -->
+         prefers-color-scheme listener (for auto mode) call it. #}
     <script>
         function _applyTheme(mode) {
             const isDark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
             document.documentElement.classList.toggle('dark', isDark);
         }
-        // Prevent flash: apply dark class before Alpine loads.
+        {# Prevent flash: apply dark class before Alpine loads. #}
         (function() {
             const mode = localStorage.getItem('phaze-theme') || 'auto';
             _applyTheme(mode);
         })();
-        // OS-level dark-mode preference change must update the page when in auto mode.
+        {# OS-level dark-mode preference change must update the page when in auto mode. #}
         window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
             const mode = localStorage.getItem('phaze-theme') || 'auto';
             if (mode === 'auto') _applyTheme('auto');
@@ -94,40 +124,40 @@
                     _applyTheme(mode);
                 }
             });
-            // Pipeline dashboard single-source-of-truth for the live "files ready"
-            // counts AND the live queue-busy gates. Both the count text and the four
-            // pipeline-action button :disabled bindings (Run Analysis /
-            // Extract Metadata / Generate Proposals) read this store; the 5s
-            // /pipeline/stats poll pushes fresh values via x-init on its OOB count +
-            // busy-seed paragraphs so the buttons un-disable the instant a scan
-            // surfaces files OR a queued run drains WITHOUT the poll ever re-rendering
-            // (and clobbering) the interactive button subtree.
-            // discovered/analyzed/metadataExtracted are "files ready" stage counts;
-            // agentBusy/controllerBusy are the live SAQ queue depths that gate the
-            // buttons against double-enqueue. All five are seeded from the
-            // server-rendered counts at page load (see the DAG canvas seeds) and refreshed
-            // by the poll OOB nodes, so every :disabled binding has a defined default
-            // before the first poll tick (never reads undefined).
-            // Phase 35 (35-04) DAG-canvas extension: per-node sub-keys feeding the
-            // node-edge pipeline graph (35-05). EVERY key is seeded to 0 here so no
-            // node binding ever reads `undefined` before the first /pipeline/stats
-            // poll tick. done/total/active come from the server context (35-04 router)
-            // and are refreshed by the OOB x-init seeds in stats_bar.html on each 5s
-            // poll. The Phase-34 keys (discovered/analyzed/metadataExtracted/agentBusy/
-            // controllerBusy) are PRESERVED — the existing button :disabled gating reads
-            // them.
-            // phaze-s8xtd: the defaults below are only the FALLBACK. The server renders its own numbers into
-            // `pipeline_seed` (routers/shell/store_seed.py -- the same functions the poll uses) and they are merged
-            // OVER these defaults right after the store is created (Object.assign below), so the first paint shows real counts. When the seed could not be measured
-            // (`pipeline_seed` is null) `seedKnown` stays 0 and every count display shows an em-dash instead of
-            // these zeros -- a zero on this screen must always mean "measured zero". `orphanKnown` is the same
-            // contract for the Discover recovery panel's "none detected" claim.
+            {# Pipeline dashboard single-source-of-truth for the live "files ready"
+               counts AND the live queue-busy gates. Both the count text and the four
+               pipeline-action button :disabled bindings (Run Analysis /
+               Extract Metadata / Generate Proposals) read this store; the 5s
+               /pipeline/stats poll pushes fresh values via x-init on its OOB count +
+               busy-seed paragraphs so the buttons un-disable the instant a scan
+               surfaces files OR a queued run drains WITHOUT the poll ever re-rendering
+               (and clobbering) the interactive button subtree.
+               discovered/analyzed/metadataExtracted are "files ready" stage counts;
+               agentBusy/controllerBusy are the live SAQ queue depths that gate the
+               buttons against double-enqueue. All five are seeded from the
+               server-rendered counts at page load (see the DAG canvas seeds) and refreshed
+               by the poll OOB nodes, so every :disabled binding has a defined default
+               before the first poll tick (never reads undefined).
+               Phase 35 (35-04) DAG-canvas extension: per-node sub-keys feeding the
+               node-edge pipeline graph (35-05). EVERY key is seeded to 0 here so no
+               node binding ever reads `undefined` before the first /pipeline/stats
+               poll tick. done/total/active come from the server context (35-04 router)
+               and are refreshed by the OOB x-init seeds in stats_bar.html on each 5s
+               poll. The Phase-34 keys (discovered/analyzed/metadataExtracted/agentBusy/
+               controllerBusy) are PRESERVED — the existing button :disabled gating reads
+               them.
+               phaze-s8xtd: the defaults below are only the FALLBACK. The server renders its own numbers into
+               `pipeline_seed` (routers/shell/store_seed.py -- the same functions the poll uses) and they are merged
+               OVER these defaults right after the store is created (Object.assign below), so the first paint shows real counts. When the seed could not be measured
+               (`pipeline_seed` is null) `seedKnown` stays 0 and every count display shows an em-dash instead of
+               these zeros -- a zero on this screen must always mean "measured zero". `orphanKnown` is the same
+               contract for the Discover recovery panel's "none detected" claim. #}
             Alpine.store('pipeline', {
                 seedKnown: 0, orphanKnown: 0,
                 reviewPending: 0,
                 reviewDedupe: 0,
                 reviewJunk: 0,
-                reviewCue: 0,
+                executeReady: 0,
                 reviewCountsKnown: 0, attentionCount: 0, attentionKnown: 0,
                 analyzeFailed: 0,
                 analyzeStalled: 0,
@@ -136,68 +166,68 @@
                 queuedBehindQuota: 0,
 
                 discovered: 0, analyzed: 0, metadataExtracted: 0, agentBusy: 0, controllerBusy: 0,
-                // t7k FIX2: per-stage in-flight busy counts replace the single global agentBusy
-                // gate so each agent enqueue button gates on its OWN stage (run in parallel).
-                // agentBusy is kept — the queue_progress card path still reads agent_busy server-side.
+                {# t7k FIX2: per-stage in-flight busy counts replace the single global agentBusy
+                   gate so each agent enqueue button gates on its OWN stage (run in parallel).
+                   agentBusy is kept — the queue_progress card path still reads agent_busy server-side. #}
                 metadataBusy: 0, metadataQueued: 0, metadataActive: 0, metadataQueueKnown: 0, analyzeBusy: 0,
-                // Phase 40 (REQ-40-3): online-agent count ("Needs agent" when 0) gates the per-agent
-                // DAG nodes — same seed/OOB poll.
+                {# Phase 40 (REQ-40-3): online-agent count ("Needs agent" when 0) gates the per-agent
+                   DAG nodes — same seed/OOB poll. #}
                 agentOnline: 0,
-                // Phase 41 (REQ-41-3): match_tracklist_to_discogs in-flight count gates the DAG Match
-                // trigger node ("Matching…") — same seed/OOB poll. phaze-2akf dropped the searchBusy /
-                // scrapeBusy siblings with the two legacy tasks they counted.
+                {# Phase 41 (REQ-41-3): match_tracklist_to_discogs in-flight count gates the DAG Match
+                   trigger node ("Matching…") — same seed/OOB poll. phaze-2akf dropped the searchBusy /
+                   scrapeBusy siblings with the two legacy tasks they counted. #}
                 matchBusy: 0,
                 metadataDone: 0, metadataTotal: 0, metadataFailed: 0,
                 metadataStatusDone: 0, metadataStatusFailed: 0, metadataStatusMissing: 0, metadataStatusTotal: 0, metadataStatusKnown: 0,
                 metadataEligible: 0, metadataEligibleKnown: 0,
                 analyzeDone: 0, analyzeTotal: 0, analyzeActive: 0,
-                // phaze-lwz8n: the Analyze header's running / waiting figures, seeded by #analyze-queue
-                // on each poll. null is an explicit unknown (rendered as an em-dash), never a fabricated 0.
+                {# phaze-lwz8n: the Analyze header's running / waiting figures, seeded by #analyze-queue
+                   on each poll. null is an explicit unknown (rendered as an em-dash), never a fabricated 0. #}
                 analyzeRunning: null, analyzeWaiting: null,
                 tracklistDone: 0,
                 matchDone: 0, matchTotal: 0,
                 proposalsDone: 0, proposalsTotal: 0,
                 approved: 0,
                 executedDone: 0, executedTotal: 0,
-                // Phase 38 (38-03): per-stage pause/priority live state (REQ-38-4). Seeded
-                // to int 0 so no control binding reads `undefined` before the first poll;
-                // the dag.items() OOB loop in stats_bar.html pushes the real values each 5s.
+                {# Phase 38 (38-03): per-stage pause/priority live state (REQ-38-4). Seeded
+                   to int 0 so no control binding reads `undefined` before the first poll;
+                   the dag.items() OOB loop in stats_bar.html pushes the real values each 5s. #}
                 metadataPaused: 0, metadataPriority: 0,
                 analyzePaused: 0, analyzePriority: 0,
-                // Phase 58: derived workspace sub-counts seeded to int 0 so no x-text binding
-                // reads `undefined` on initial shell paint (Discover sub-count / A1 lane capacity);
-                // the dag.items() OOB loop pushes real values onto dag-seed-notYetEnriched /
-                // dag-seed-computeOnline each 5s poll (58-02, 58-04 — WORK-01/03/05).
+                {# Phase 58: derived workspace sub-counts seeded to int 0 so no x-text binding
+                   reads `undefined` on initial shell paint (Discover sub-count / A1 lane capacity);
+                   the dag.items() OOB loop pushes real values onto dag-seed-notYetEnriched /
+                   dag-seed-computeOnline each 5s poll (58-02, 58-04 — WORK-01/03/05). #}
                 notYetEnriched: 0, computeOnline: 0,
-                // COMPUTE-02: count of ACTIVE compute lanes, used with agentOnline for the activity dot.
-                // A read-only derived int seeded onto the dag dict server-side;
-                // rides the existing dag.items() OOB loop onto dag-seed-computeLanesActive.
+                {# COMPUTE-02: count of ACTIVE compute lanes, used with agentOnline for the activity dot.
+                   A read-only derived int seeded onto the dag dict server-side;
+                   rides the existing dag.items() OOB loop onto dag-seed-computeLanesActive. #}
                 computeLanesActive: 0,
                 laneCount: 0, clusterCount: 0, clusterCountKnown: 0,
                 visibleAgentCount: 0, visibleAgentCountKnown: 0,
-                // phaze-uvmcr.5: Phase 87 (87-08, UI-05) per-enrich-stage orphaned/stuck
-                // (recovery-candidate) counts. These two keys lived only in the now-deleted
-                // base.html, which never had a live caller once audit/agents moved onto this
-                // shell -- an oversight that would have re-created the exact "rail renders
-                // server-side 0 forever" defect CONSOLE-02 already fixed once (rail.html's
-                // the Analyze workspace's recovery card and the Discover workspace's recovery
-                // alert bind $store.pipeline.{metadata,analyze}Orphan (the rail no longer shows an
-                // orphan bubble: phaze-640na) and would silently stick at their seed value).
-                // Seeded to int 0 so no x-show/x-text binding ever reads `undefined` before the
-                // first /pipeline/stats poll tick; the dag.items() OOB loop in stats_bar.html
-                // pushes the real values each 5s poll via dag-seed-metadataOrphan /
-                // dag-seed-analyzeOrphan (tests/shared/core/test_workspace_poll_seeds.py).
+                {# phaze-uvmcr.5: Phase 87 (87-08, UI-05) per-enrich-stage orphaned/stuck
+                   (recovery-candidate) counts. These two keys lived only in the now-deleted
+                   base.html, which never had a live caller once audit/agents moved onto this
+                   shell -- an oversight that would have re-created the exact "rail renders
+                   server-side 0 forever" defect CONSOLE-02 already fixed once (rail.html's
+                   the Analyze workspace's recovery card and the Discover workspace's recovery
+                   alert bind $store.pipeline.{metadata,analyze}Orphan (the rail no longer shows an
+                   orphan bubble: phaze-640na) and would silently stick at their seed value).
+                   Seeded to int 0 so no x-show/x-text binding ever reads `undefined` before the
+                   first /pipeline/stats poll tick; the dag.items() OOB loop in stats_bar.html
+                   pushes the real values each 5s poll via dag-seed-metadataOrphan /
+                   dag-seed-analyzeOrphan (tests/shared/core/test_workspace_poll_seeds.py). #}
                 metadataOrphan: 0, analyzeOrphan: 0,
-                // Summary Recent Activity uses null as an explicit degraded/unknown value.
+                {# Summary Recent Activity uses null as an explicit degraded/unknown value. #}
                 summaryRecentLive: null, summaryRecentToday: null, summaryRecentLifetime: null,
-                // phaze-2dv18: the Summary flow card's figures, pushed by the same poll (null = not yet pushed / unmeasured).
+                {# phaze-2dv18: the Summary flow card's figures, pushed by the same poll (null = not yet pushed / unmeasured). #}
                 summaryFlow: null
             });
-            // phaze-s8xtd: merge the server's numbers over the defaults above, before any binding evaluates. (Double quotes on
-            // purpose: test_theme_and_store_preserved counts the single-quoted literal to prove the store is defined ONCE.)
+            {# phaze-s8xtd: merge the server's numbers over the defaults above, before any binding evaluates. (Double quotes on
+               purpose: test_theme_and_store_preserved counts the single-quoted literal to prove the store is defined ONCE.) #}
             Object.assign(Alpine.store("pipeline"), {{ (pipeline_seed or {}) | tojson }});
-            // Files row density is client-only. The shell store survives table swaps independently
-            // of column widths, and unexpected or inaccessible storage falls back to comfortable.
+            {# Files row density is client-only. The shell store survives table swaps independently
+               of column widths, and unexpected or inaccessible storage falls back to comfortable. #}
             Alpine.store('filesDensity', {
                 _key: 'phaze-files-density',
                 mode: (() => {
@@ -213,25 +243,26 @@
                     try {
                         localStorage.setItem(this._key, this.mode);
                     } catch {
-                        // Keep the current view usable when browser storage is unavailable.
+                        {# Keep the current view usable when browser storage is unavailable. #}
                     }
                 }
             });
-            // phaze-cvn6.3: pipeline files-table column widths. A page-level singleton (mirrors the
-            // theme store's localStorage shape above) is what lets a dragged width survive every
-            // htmx sort/filter/pager swap of #files-table-view -- that swap replaces the WHOLE
-            // colgroup/thead/tbody subtree (see files_table_view.html), so anything held in a
-            // per-swap Alpine component's local state would reset on the very next click. The store
-            // is untouched by the swap; the fresh markup's `:style` bindings just re-read it.
+            {# phaze-cvn6.3: pipeline files-table column widths. A page-level singleton (mirrors the
+               theme store's localStorage shape above) is what lets a dragged width survive every
+               htmx sort/filter/pager swap of #files-table-view -- that swap replaces the WHOLE
+               colgroup/thead/tbody subtree (see files_table_view.html), so anything held in a
+               per-swap Alpine component's local state would reset on the very next click. The store
+               is untouched by the swap; the fresh markup's `:style` bindings just re-read it. #}
             Alpine.store('colResize', {
                 _key: 'phaze-pipeline-col-widths',
-                // Defaults are content-fitted per column (phaze-6ezaw): Tracklist holds the stored-state
-                // badges (phaze-1r6x4). Keep in step with the <col data-default-width> attrs in
-                // files_table_view.html (a test pins the two together);
-                // mins are the narrowest a column can go: under `table-fixed` (phaze-6ezaw) nothing else
-                // floors a column, so the stage mins hold their widest content plus cell padding.
-                defaults: { Type: 72, Metadata: 164, Analyze: 164, Tracklist: 200, Propose: 144, Review: 144, Execute: 144 },
-                mins: { File: 140, Type: 64, Metadata: 164, Analyze: 164, Tracklist: 200, Propose: 144, Review: 144, Execute: 144 },
+                {# Defaults are content-fitted per column (phaze-6ezaw), measured for the one-row-per-file
+                   table (phaze-1cbyn): a stage column holds its header label, the sort caret and a glyph
+                   pill (plus the icon Retry on Metadata/Analyze). Keep in step with the <col
+                   data-default-width> attrs in files_table_view.html (a test pins the two together);
+                   mins are the narrowest a column can go: under `table-fixed` (phaze-6ezaw) nothing else
+                   floors a column. File's 320 is the readable-name floor the review asked for. #}
+                defaults: { Metadata: 96, Analyze: 86, Tracklist: 100, Propose: 84, Review: 76, Execute: 86, 'Current state': 140, Details: 113 },
+                mins: { File: 320, Metadata: 96, Analyze: 86, Tracklist: 100, Propose: 84, Review: 76, Execute: 86, 'Current state': 140, Details: 113 },
                 legacyKeys: { Metadata: 'Meta', Propose: 'Prop', Review: 'Appr', Execute: 'Exec' },
                 max: 900,
                 widths: (() => {
@@ -254,10 +285,10 @@
                     localStorage.setItem(this._key, JSON.stringify(this.widths));
                 }
             });
-            // The drag behavior itself: registered once as a reusable Alpine.data() component (NOT
-            // inlined via a plain `x-data`) so it re-attaches automatically to the fresh
-            // `x-data="colResizer()"` element every htmx swap re-creates -- Alpine's mutation
-            // observer initializes it from this global registration with no extra wiring needed.
+            {# The drag behavior itself: registered once as a reusable Alpine.data() component (NOT
+               inlined via a plain `x-data`) so it re-attaches automatically to the fresh
+               `x-data="colResizer()"` element every htmx swap re-creates -- Alpine's mutation
+               observer initializes it from this global registration with no extra wiring needed. #}
             Alpine.data('colResizer', () => ({
                 startResize(event, col) {
                     const startX = event.clientX;
@@ -280,18 +311,26 @@
 </head>
 <body class="bg-white dark:bg-phaze-bg text-gray-900 dark:text-gray-200 h-screen overflow-hidden flex flex-col transition-colors duration-200">
 
-    <!-- Skip link → the stable swap target (Focus/ARIA baseline) -->
+    {# Skip link → the stable swap target (Focus/ARIA baseline) #}
     <a href="#stage-workspace" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:bg-action-brand focus:text-white focus:px-4 focus:py-2 focus:rounded focus:z-50">Skip to workspace</a>
 
-    <!-- Header (h-14): wave logo · ⌘K affordance · D-05 agent status strip · theme toggle. -->
+    {# phaze-efzqq: shown only by window.phazeAssetFailed (see <head>) when a script failed to load. Plain HTML and an inline
+       onclick, because htmx and Alpine may be the scripts that are missing. After the skip link, which must stay the first
+       focusable element in <body>. #}
+    <div id="asset-load-notice" hidden class="flex flex-wrap items-center gap-3 border-b border-red-300 bg-red-50 px-4 py-2 text-sm text-red-900 dark:border-red-800 dark:bg-red-950 dark:text-red-100">
+        <p class="min-w-0 flex-1">Phaze could not load part of its interface (<span data-asset-names></span>), so buttons and live updates on this page may not work. Reload the page. If this keeps happening, check that the phaze server is running and reachable.</p>
+        <button type="button" onclick="window.location.reload()" class="rounded border border-red-400 px-3 py-1 font-semibold hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900">Reload</button>
+    </div>
+
+    {# Header (h-14): wave logo · ⌘K affordance · D-05 agent status strip · theme toggle. #}
     {% include "shell/partials/header.html" %}
 
-    <!-- Three-column body row. Each column scrolls independently. -->
+    {# Three-column body row. Each column scrolls independently. #}
     <div class="flex flex-1 min-h-0">
-        <!-- DAG rail (w-[280px]): the nav spine + live counts (SHELL-02). -->
+        {# DAG rail (w-[280px]): the nav spine + live counts (SHELL-02). #}
         {% include "shell/partials/rail.html" %}
 
-        <!-- Center workspace — the single stable swap target every rail node innerHTML-swaps. -->
+        {# Center workspace — the single stable swap target every rail node innerHTML-swaps. #}
         <main class="flex-1 min-w-0 bg-white dark:bg-phaze-bg">
             {# phaze-mrg1c: `relative` is the shell's backstop for ADR-0009 (responsive accessibility baseline)'s "the page never scrolls
                sideways". `overflow-y-auto` already makes this a scroll container on BOTH axes (a
@@ -303,7 +342,7 @@
                a future wrapper omission can do is scroll THIS pane, which the markup sweep still
                catches. `position: fixed` descendants (the drawer, the force-skip dialog) are
                unaffected -- they resolve against the viewport regardless. #}
-            <div id="stage-workspace" data-stage="{{ stage }}" data-document-title="{{ document_title }}" class="relative h-full overflow-y-auto">{% include stage_partial %}</div>
+            <div id="stage-workspace" data-stage="{{ stage }}" data-document-title="{{ document_title }}" class="stage-column relative h-full overflow-y-auto">{% include stage_partial %}</div>
         </main>
 
         {# phaze-7u4sy (C3): the non-modal docked record inspector (Files at xl+). Outside both
@@ -311,24 +350,24 @@
         {% include "shell/partials/record_dock.html" %}
     </div>
 
-    <!-- Toast container -->
+    {# Toast container #}
     <div id="toast-container" aria-live="polite" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2"></div>
     <div id="incident-announcement-seed" hidden></div>
     <p id="incident-announcement" role="status" aria-live="polite" aria-atomic="true" class="sr-only"></p>
     {% include "shell/partials/action_feedback.html" %}
 
-    <!-- ⌘K skeleton command palette (D-04). Its x-init also reads the `palette` query param
-         (the /search → /?palette=1 rename target, Plan 04) to auto-open on load (A3). -->
+    {# ⌘K skeleton command palette (D-04). Its x-init also reads the `palette` query param
+         (the /search → /?palette=1 rename target, Plan 04) to auto-open on load (A3). #}
     {% include "shell/partials/cmdk_modal.html" %}
 
-    <!-- Phase 61 (RECORD-01 / D-01): the persistent full-record slide-in host. A sibling of the
+    {# Phase 61 (RECORD-01 / D-01): the persistent full-record slide-in host. A sibling of the
          cmdk modal, it lives OUTSIDE #stage-workspace so a rail swap never re-renders or destroys
          it. Opened via the `record:open` window event ($dispatch from a file row / ⌘K Files row);
          its #record-body is the HTMX innerHTML swap target for GET /record/{file_id}. It replaces
-         the former empty 350px right <aside> detail pane (removed in Phase 62 / CUT-01). -->
+         the former empty 350px right <aside> detail pane (removed in Phase 62 / CUT-01). #}
     {% include "shell/partials/record_host.html" %}
 
-    <!-- Single persistent live-refresh poll (WORK-05 / R-2 / R-3). Lives in chrome OUTSIDE
+    {# Single persistent live-refresh poll (WORK-05 / R-2 / R-3). Lives in chrome OUTSIDE
          #stage-workspace, so a rail swap never re-renders, duplicates, or stops it — there is
          exactly ONE /pipeline/stats poll for the whole shell (the v7.0 shell had no live poll
          element before this; the only prior poll lived in the never-rendered legacy
@@ -340,13 +379,13 @@
          R-3 shed: the `[document.visibilityState === 'visible']` trigger filter makes htmx skip
          the request on every tick while the tab is backgrounded (the interval keeps running but
          no fetch fires — a SINGLE poll element, never a second loop); the visibilitychange
-         listener below resumes immediately on foreground. -->
-    <!-- Phase 88 (88-01, DRILL-03 / D-02, RESEARCH OQ-2): carry the pushed ?lane= onto this single
+         listener below resumes immediately on foreground. #}
+    {# Phase 88 (88-01, DRILL-03 / D-02, RESEARCH OQ-2): carry the pushed ?lane= onto this single
          persistent lane poll. htmx 2.0.10 does NOT auto-append the pushed URL's query to the poll
          hx-get, so the selected lane id is sent explicitly via hx-vals. This is globally safe: on any
          page other than /s/analyze?lane=…, location.search has no `lane`, so hx-vals sends lane:null
          and pipeline_stats_partial highlights nothing (lookup-in-known-set miss). The _analyze_lanes
-         grid then re-emits aria-current + the selected ring for the matching card on every 5s swap. -->
+         grid then re-emits aria-current + the selected ring for the matching card on every 5s swap. #}
     <div id="pipeline-stats"
          hx-get="/pipeline/stats"
          hx-trigger="every 5s [document.visibilityState === 'visible'], refresh"
@@ -354,21 +393,21 @@
          hx-swap="innerHTML"
          class="hidden"></div>
 
-    <!-- History restore + focus-to-heading re-init (Phase 57 Focus/ARIA baseline).
+    {# History restore + focus-to-heading re-init (Phase 57 Focus/ARIA baseline).
          htmx snapshots #stage-workspace innerHTML into its history cache and restores it on
          back/forward, firing htmx:historyRestore (htmx 2.0.10). Alpine does NOT auto-init
          restored DOM, so re-bind the swapped subtree and re-mark the active rail node. After
          a rail swap (htmx:afterSwap) and on restore, move focus to the stage <h1> so
-         keyboard/SR users land in the new content. syncRailSelection is completed in Plan 03. -->
+         keyboard/SR users land in the new content. syncRailSelection is completed in Plan 03. #}
     <script>
         function syncRailSelection(path) {
-            // Re-apply aria-current="page" to the rail node matching `path`; the active
-            // visual (blue tint + inset bar) follows from that attribute via the rail's
-            // aria-[current=page] variant. Map: "/" → summary (the landing node, matching what
-            // GET / renders server-side since quick 260707-sq3 SQ3-02 repointed the default
-            // landing from Analyze to Summary); "/s/<id>" → <id>. data-rail-stage is the
-            // rail-node hook (distinct from #stage-workspace's own data-stage marker, so the
-            // workspace div is never mis-selected).
+            {# Re-apply aria-current="page" to the rail node matching `path`; the active
+               visual (blue tint + inset bar) follows from that attribute via the rail's
+               aria-[current=page] variant. Map: "/" → summary (the landing node, matching what
+               GET / renders server-side since quick 260707-sq3 SQ3-02 repointed the default
+               landing from Analyze to Summary); "/s/<id>" → <id>. data-rail-stage is the
+               rail-node hook (distinct from #stage-workspace's own data-stage marker, so the
+               workspace div is never mis-selected). #}
             var stage = null;
             if (path === '/' || path === '') {
                 stage = 'summary';
@@ -384,13 +423,13 @@
                 }
             });
         }
-        // Returns whether focus actually LANDED on the heading, not merely whether one was found.
-        // phaze-bdeih: rail.html's closeNav('stage') calls this after the off-canvas drawer has
-        // closed and needs to fall back to the drawer trigger when it did not land -- and it can
-        // fail to land silently, which is the whole defect: .focus() on an element inside a
-        // `visibility: hidden` or otherwise inert subtree is a no-op that throws nothing. Reading
-        // document.activeElement back is the only honest answer; a `heading !== null` return would
-        // reintroduce the same false success one level up.
+        {# Returns whether focus actually LANDED on the heading, not merely whether one was found.
+           phaze-bdeih: rail.html's closeNav('stage') calls this after the off-canvas drawer has
+           closed and needs to fall back to the drawer trigger when it did not land -- and it can
+           fail to land silently, which is the whole defect: .focus() on an element inside a
+           `visibility: hidden` or otherwise inert subtree is a no-op that throws nothing. Reading
+           document.activeElement back is the only honest answer; a `heading !== null` return would
+           reintroduce the same false success one level up. #}
         function _focusStageHeading() {
             const ws = document.getElementById('stage-workspace');
             if (!ws) return false;
@@ -415,28 +454,28 @@
             _focusStageHeading();
         });
         document.body.addEventListener('htmx:beforeSwap', function (event) {
-            // GET /record/{id} returns a friendly 404 fragment (record_not_found.html) when a
-            // file was de-duplicated/removed between render and click. htmx does NOT swap non-2xx
-            // by default, so opt the record panel back in for its 404 so the fragment shows
-            // instead of the click silently doing nothing (WR-01).
+            {# GET /record/{id} returns a friendly 404 fragment (record_not_found.html) when a
+               file was de-duplicated/removed between render and click. htmx does NOT swap non-2xx
+               by default, so opt the record panel back in for its 404 so the fragment shows
+               instead of the click silently doing nothing (WR-01). #}
             const d = event.detail;
             if (d && d.xhr && d.xhr.status === 404 && d.target && d.target.id === 'record-body') {
                 d.shouldSwap = true;
                 d.isError = false;
             }
-            // phaze-l1j35: a review decision refused because the item changed after it was rendered
-            // answers 409 with the REFRESHED item plus the reason (the junk review's group cards and
-            // its bulk result). Swap it so the refusal is visible -- but only into a target that opts
-            // in with data-conflict-swap; every other 409 keeps htmx's default of not swapping.
+            {# phaze-l1j35: a review decision refused because the item changed after it was rendered
+               answers 409 with the REFRESHED item plus the reason (the junk review's group cards and
+               its bulk result). Swap it so the refusal is visible -- but only into a target that opts
+               in with data-conflict-swap; every other 409 keeps htmx's default of not swapping. #}
             if (d && d.xhr && d.xhr.status === 409 && d.target && d.target.hasAttribute && d.target.hasAttribute('data-conflict-swap')) {
                 d.shouldSwap = true;
                 d.isError = false;
             }
-            // PUT /tracklists/tracks/{id}/edit/{field} answers an over-width inline-edit value
-            // (timestamp > varchar(20)) with a 422 that re-renders the SAME edit input, the
-            // operator's typed value preserved, plus an inline reason -- not a bare rejection that
-            // blanks what they just typed (phaze-81au). Same WR-01 opt-in shape as the 404 case
-            // above: htmx does not swap non-2xx by default, so opt this one response back in.
+            {# PUT /tracklists/tracks/{id}/edit/{field} answers an over-width inline-edit value
+               (timestamp > varchar(20)) with a 422 that re-renders the SAME edit input, the
+               operator's typed value preserved, plus an inline reason -- not a bare rejection that
+               blanks what they just typed (phaze-81au). Same WR-01 opt-in shape as the 404 case
+               above: htmx does not swap non-2xx by default, so opt this one response back in. #}
             if (d && d.xhr && d.xhr.status === 422 && typeof d.xhr.responseURL === 'string' &&
                 /\/tracklists\/tracks\/[^/]+\/edit\/[^/]+$/.test(d.xhr.responseURL)) {
                 d.shouldSwap = true;
@@ -465,47 +504,47 @@
                     .find(function (candidate) { return candidate.id === response.id; });
                 if (replacement) {
                     replacement.innerHTML = response.innerHTML;
-                    // Retained action feedback was already announced on the action response.
-                    // Recreating it for an unrelated health poll must remain silent.
+                    {# Retained action feedback was already announced on the action response.
+                       Recreating it for an unrelated health poll must remain silent. #}
                     replacement.querySelectorAll('[role="alert"], [role="status"], [aria-live]').forEach(function (message) {
                         message.setAttribute('aria-live', 'off');
                     });
                 }
             });
         }
-        // Phase 95 (phaze-zqvh.3): bound the 5s poll's per-tick DOM churn on the #analyze-lanes grid.
-        // Every /pipeline/stats tick re-emits the whole N-lane grid out-of-band (stats_bar.html). When the
-        // lane state is UNCHANGED (a long-lived, mostly-idle tab -- the soak scenario), destroy-and-
-        // recreating that grid + re-running Alpine.initTree over it every 5s is pure churn. htmx fires a
-        // cancelable htmx:oobBeforeSwap on the CURRENT element before each OOB swap (htmx 2.0.10), with
-        // event.detail.fragment carrying the incoming replacement; set detail.shouldSwap=false to SKIP the
-        // swap (the mounted grid + its Alpine scope are preserved untouched). We skip ONLY when the incoming
-        // data-lanes-hash equals what is already mounted -- so a real lane-state change (or the selected-lane
-        // highlight) still swaps. This touches NOTHING else: the single poll, the ~35 store-seed OOB writes
-        // ($store.pipeline keys still update every tick), and all cloud-card OOB swaps are unaffected.
+        {# Phase 95 (phaze-zqvh.3): bound the 5s poll's per-tick DOM churn on the #analyze-lanes grid.
+           Every /pipeline/stats tick re-emits the whole N-lane grid out-of-band (stats_bar.html). When the
+           lane state is UNCHANGED (a long-lived, mostly-idle tab -- the soak scenario), destroy-and-
+           recreating that grid + re-running Alpine.initTree over it every 5s is pure churn. htmx fires a
+           cancelable htmx:oobBeforeSwap on the CURRENT element before each OOB swap (htmx 2.0.10), with
+           event.detail.fragment carrying the incoming replacement; set detail.shouldSwap=false to SKIP the
+           swap (the mounted grid + its Alpine scope are preserved untouched). We skip ONLY when the incoming
+           data-lanes-hash equals what is already mounted -- so a real lane-state change (or the selected-lane
+           highlight) still swaps. This touches NOTHING else: the single poll, the ~35 store-seed OOB writes
+           ($store.pipeline keys still update every tick), and all cloud-card OOB swaps are unaffected. #}
         document.body.addEventListener('htmx:oobBeforeSwap', function (event) {
             const current = event.target;
             if (!current) return;
             const incoming = incomingOobRoot(event, current);
             if (!incoming) return;
-            // Recovery requests target descendants of this OOB card. Replacing their source/target
-            // mid-flight detaches the response sink and loses the acknowledgement, so defer this
-            // observational refresh for one tick. The next poll catches up after the request settles.
+            {# Recovery requests target descendants of this OOB card. Replacing their source/target
+               mid-flight detaches the response sink and loses the acknowledgement, so defer this
+               observational refresh for one tick. The next poll catches up after the request settles. #}
             if (current.id === 'analysis-health-card' &&
                 (current.matches('.htmx-request') || current.querySelector('.htmx-request'))) {
                 event.detail.shouldSwap = false;
                 return;
             }
-            // OOB replacement must not collapse operator-open detail or erase a recovery response.
-            // State is copied into the incoming fragment before htmx installs it, avoiding another
-            // poll loop or an after-swap race.
+            {# OOB replacement must not collapse operator-open detail or erase a recovery response.
+               State is copied into the incoming fragment before htmx installs it, avoiding another
+               poll loop or an after-swap race. #}
             if (current.id === 'analysis-health-card' || current.id === 'analyze-lanes') {
                 transferPollState(current, incoming);
             }
             if (current.id !== 'analyze-lanes') return;
             const nextHash = incoming.getAttribute('data-lanes-hash');
             const curHash = current.getAttribute('data-lanes-hash');
-            // Both non-empty AND equal => the grid is byte-identical to what's mounted: skip the swap.
+            {# Both non-empty AND equal => the grid is byte-identical to what's mounted: skip the swap. #}
             if (nextHash && curHash && nextHash === curHash) {
                 event.detail.shouldSwap = false;
             }
@@ -519,29 +558,29 @@
             if (replacement) replacement.focus({ preventScroll: true });
         });
         document.body.addEventListener('htmx:afterSwap', function (event) {
-            // htmx:afterSwap exposes the request target as event.detail.target (htmx 2.0.10);
-            // fall back to event.target for the element the bubbling event fired on.
+            {# htmx:afterSwap exposes the request target as event.detail.target (htmx 2.0.10);
+               fall back to event.target for the element the bubbling event fired on. #}
             const tgt = (event.detail && event.detail.target) || event.target;
             if (tgt && tgt.id === 'stage-workspace') {
-                // A rail swap only replaces #stage-workspace; the rail itself is not
-                // re-rendered, so re-sync the active node from the just-pushed URL
-                // (hx-push-url has updated location.pathname by afterSwap).
+                {# A rail swap only replaces #stage-workspace; the rail itself is not
+                   re-rendered, so re-sync the active node from the just-pushed URL
+                   (hx-push-url has updated location.pathname by afterSwap). #}
                 syncRailSelection(location.pathname);
                 syncDocumentTitle();
                 _focusStageHeading();
             }
         });
-        // R-3 visibilitychange shed (WORK-05): the single #pipeline-stats poll's hx-trigger
-        // filter `[document.visibilityState === 'visible']` already sheds the request on every
-        // tick while the tab is backgrounded (htmx keeps the interval but skips the fetch — no
-        // second loop). On return to foreground, fire ONE immediate refresh so the live values
-        // catch up instead of sitting stale for up to the next 5s tick.
-        // phaze-ircc: fire the poll element's own `refresh` hx-trigger (via htmx.trigger) instead
-        // of a source-less htmx.ajax() call. htmx.ajax() with no `source` element substitutes
-        // document.body as the attribute-inheritance root (htmx 2.0.10 issueAjaxRequest), so the
-        // element's hx-vals (the selected `lane`) was silently dropped on every foreground-resume
-        // refresh -- htmx.trigger() dispatches through the element itself, so hx-vals (and any
-        // other hx-* the element declares) is honored exactly as the declarative 5s tick is.
+        {# R-3 visibilitychange shed (WORK-05): the single #pipeline-stats poll's hx-trigger
+           filter `[document.visibilityState === 'visible']` already sheds the request on every
+           tick while the tab is backgrounded (htmx keeps the interval but skips the fetch — no
+           second loop). On return to foreground, fire ONE immediate refresh so the live values
+           catch up instead of sitting stale for up to the next 5s tick.
+           phaze-ircc: fire the poll element's own `refresh` hx-trigger (via htmx.trigger) instead
+           of a source-less htmx.ajax() call. htmx.ajax() with no `source` element substitutes
+           document.body as the attribute-inheritance root (htmx 2.0.10 issueAjaxRequest), so the
+           element's hx-vals (the selected `lane`) was silently dropped on every foreground-resume
+           refresh -- htmx.trigger() dispatches through the element itself, so hx-vals (and any
+           other hx-* the element declares) is honored exactly as the declarative 5s tick is. #}
         document.addEventListener('visibilitychange', function () {
             const pollEl = document.getElementById('pipeline-stats');
             if (!document.hidden && window.htmx && pollEl) {
@@ -550,7 +589,7 @@
         });
     </script>
 
-    <!-- phaze-uvmcr.4 (H2): BLOCKER-2's htmx:responseError/htmx:sendError/htmx:afterSwap listener
+    {# phaze-uvmcr.4 (H2): BLOCKER-2's htmx:responseError/htmx:sendError/htmx:afterSwap listener
          for the Compute/Agents pane's "Refresh failed" banner, relocated here from the retired
          admin/agents.html page-load <script>. That script used to run once per full-page load of
          /admin/agents; hosted instead inside a rail-swapped #stage-workspace fragment, it would
@@ -569,7 +608,7 @@
          every OTHER stage -- so this is a harmless no-op there, not a pane-presence assumption.
          The banner MARKUP itself (role=alert, the localStorage-driven Alpine footer) is untouched
          -- it still lives in admin/partials/agents_table.html and keeps working whether the pane
-         was reached by a full load or a rail swap. -->
+         was reached by a full load or a rail swap. #}
     <script>
     (function () {
         var TARGET_ID = 'agents-table-section';
@@ -581,12 +620,12 @@
         function recordFailure(evt) {
             if (!isOurTarget(evt)) return;
             try { localStorage.setItem(STORAGE_KEY, new Date().toISOString()); }
-            catch (e) { /* private-mode/quota: degrade silently */ }
+            catch (e) { {# private-mode/quota: degrade silently #} }
         }
         function clearFailureOnSuccess(evt) {
             if (!isOurTarget(evt)) return;
             try { localStorage.removeItem(STORAGE_KEY); }
-            catch (e) { /* ignore */ }
+            catch (e) { {# ignore #} }
         }
         document.body.addEventListener('htmx:responseError', recordFailure);
         document.body.addEventListener('htmx:sendError', recordFailure);

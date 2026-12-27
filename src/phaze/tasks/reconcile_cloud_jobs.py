@@ -1,6 +1,6 @@
-"""Narrow every-minute in-flight K8s reconcile cron (Phase 54, Plan 06 -- KSUBMIT-02..06, D-01..D-08).
+"""Narrow every-minute in-flight K8s reconcile cron (KSUBMIT-02..06, D-01..D-08).
 
-THE SAFETY NET THAT OWNS THE KUEUE JOB LIFECYCLE. ``submit_cloud_job`` (Plan 05) does ONE fast kube
+THE SAFETY NET THAT OWNS THE KUEUE JOB LIFECYCLE. ``submit_cloud_job`` does ONE fast kube
 POST and returns; the one-shot pod runs the analysis and PUTs its result back through the existing
 ``/api/internal/agent/analysis/{file_id}`` callback -- which is the SOLE authoritative result writer
 (KSUBMIT-03). This cron NEVER writes an analysis result. It is a cron-only POLL (D-01): every tick it
@@ -10,8 +10,7 @@ Iteration source (D-02): ``SELECT cloud_job WHERE status IN (SUBMITTED, RUNNING)
 ``cloud_job`` sidecar is the in-flight registry, NOT a kube watch and NOT ``recover_orphaned_work``.
 For each row it reads the Job (succeeded/failed -- the most direct terminal signal) and, when the Job
 is not yet terminal, the paired Kueue Workload (admission state: Pending vs Inadmissible vs Evicted vs
-Admitted) and maps the ``(type, status, reason)`` condition tuples to an outcome (RESEARCH
-§Status->Outcome Mapping).
+Admitted) and maps the ``(type, status, reason)`` condition tuples to an outcome.
 
 The load-bearing correctness property is the delete-after-record ordering (D-04): on a terminal
 outcome phaze records the result in the DB and COMMITS *before* it deletes the Job, so the status read
@@ -35,19 +34,17 @@ Workload itself). Only "confirmed vanished" and "terminal" burn a re-drive attem
 
 phaze-1q4g -- A NODE-LOSS RE-DRIVE IS BOUNDED, NOT FREE. ``cloud_job.attempts`` is the file's ANALYZE
 retry budget; a re-drive taken because the pod died WITH ITS NODE does not charge it (an
-infrastructure fault is not the file's fault). "Not charged" had silently become "NOT BOUNDED": one
-pathological file produced EIGHT pods over five days against a cap of three, taking the burst node
-down on every one (spike ``phaze-wcrb`` §5). That path now spends its OWN counter,
-``cloud_job.node_loss_redrives``, against its OWN (tightest) ceiling ``cloud_node_loss_max_redrives``
--- so the cases stay distinguishable on the row itself, and the total pods one row can ever produce
-is ``1 + cloud_submit_max_attempts + cloud_node_loss_max_redrives``. At the node-loss ceiling the row
-takes the SAME terminal as the attempts cap (spill to ``'awaiting'`` with ``attempts=cap``): out of
-IN_FLIGHT, cloud-ineligible, drain-owned, routed to the local safety net -- never left SUBMITTED or
-RUNNING, which is the shape that strands. The other half of the same defect is in
-``kube_staging.build_job_manifest``: ``backoffLimit: 0`` bounds *counted failures*, not *pod
-creations*, so the default ``podReplacementPolicy: TerminatingOrFailed`` was free to mint replacement
-pods for a pod stuck Terminating on a dead node -- a re-drive phaze never made and could not count.
-``podReplacementPolicy: Failed`` closes it.
+infrastructure fault is not the file's fault), but "not charged" must never mean "not bounded": a
+node-killing file re-drives into the same node again (``docs/k8s-burst.md`` has the incident). That
+path spends its OWN counter, ``cloud_job.node_loss_redrives``, against its OWN (tightest) ceiling
+``cloud_node_loss_max_redrives``, so the cases stay distinguishable on the row and one row can produce
+at most ``1 + cloud_submit_max_attempts + cloud_node_loss_max_redrives`` pods. At the node-loss ceiling
+the row takes the SAME terminal as the attempts cap (spill to ``'awaiting'`` with ``attempts=cap``): out
+of IN_FLIGHT, cloud-ineligible, drain-owned, routed to the local safety net -- never left SUBMITTED or
+RUNNING, which is the shape that strands. ``kube_staging.build_job_manifest`` holds the other half:
+``backoffLimit: 0`` bounds *counted failures*, not *pod creations*, so the Job must carry
+``podReplacementPolicy: Failed``; the default ``TerminatingOrFailed`` mints replacement pods for a pod
+stuck Terminating on a dead node, a re-drive phaze never made and cannot count.
 
 AUDIT (phaze-1q4g acceptance -- can any OTHER branch re-drive without charging a budget?). Every
 re-drive path in the system was walked; findings, including the negatives:
@@ -66,39 +63,28 @@ re-drive path in the system was walked; findings, including the negatives:
 * ``KueueBackend._reap_stranded_staging`` -- charges ``min(attempts + 1, cap)``. Bounded.
 * ``submit_cloud_job`` SAQ retries -- idempotent (deterministic Job name + 409->refresh + a CAS'd
   upsert), so N retries converge on ONE Job. Not a pod multiplier.
-* **A REAL SECOND BYPASS, found here and FIXED by phaze-2mwyo (migration 055).** ``attempts`` lived only
-  on the ``cloud_job`` row, and ``routers/agent_analysis``'s D-14 reaper DELETES that row
-  (``DELETE FROM cloud_job WHERE file_id = ... AND status = 'awaiting'``) on BOTH analyze-terminal
-  seams -- the analysis-result PUT and the analysis-failure POST. A file that spent its cloud budget,
-  spilled to local, and then failed locally therefore lost its entire attempt history: a later
-  re-analysis of the same file started a FRESH chain with ``attempts = 0``, and the ceiling this bead
-  bounds reset with it. That is consistent with the production evidence -- ``713a368e``'s eight pods
-  are two chains of four, 07-24..07-25 and 07-29, with a four-day gap between them, while the other
-  three files show exactly one chain of four each. Fixing it was NOT a one-line WHERE-clause change:
-  the reaper exists to stop ``ix_cloud_job_awaiting`` scanning a monotonically growing dead set at
-  200K rows, and simply retaining budget-spent rows recreates the phaze-9sqa head-of-line poison the
-  drain was paginated to walk past. So the reaper is UNCHANGED and the budget moved instead: the
-  ``cloud_budget`` table (``models/cloud_budget.py``) is a durable per-file ledger the reaper has no
-  reason to touch, folded exactly once per chain by ``hold_awaiting_cloud`` -- including the at-ceiling
-  spill below -- and read by ``select_backend`` alongside this row's ``attempts``. This file's ceiling
-  still bounds ONE chain; that ledger bounds how many chains there may be.
+* **The sidecar row's own lifetime** (phaze-2mwyo). ``routers/agent_analysis``'s D-14 reaper DELETES
+  the ``cloud_job`` row on BOTH analyze-terminal seams, so a budget kept only on the row would reset to
+  ``attempts = 0`` on every re-analysis. The budget therefore also lives in ``cloud_budget``
+  (``models/cloud_budget.py``), a per-file ledger the reaper never touches, folded exactly once per
+  chain by ``hold_awaiting_cloud`` (including the at-ceiling spill below) and read by ``select_backend``
+  alongside ``attempts``. This file's ceiling bounds ONE chain; that ledger bounds how many chains. The
+  reaper must keep deleting: retaining budget-spent rows regrows the dead set ``ix_cloud_job_awaiting``
+  scans, the head-of-line poison the drain is paginated to walk past (phaze-9sqa).
 
 phaze-202e -- NO WALL CLOCK MAY KILL A RUN. There is no ``activeDeadlineSeconds`` on the Job by
 default and no age-based terminal for a Job-backed row anywhere in this file. A wedged row is found by
 POD STATE (:func:`_pod_wedge_reason` -> ``kube_staging.classify_job_pods``): a fatal container waiting
 reason, scheduling that has failed past a probe, or an un-suspended Job with no pod at all. A pod that
-is Running is NEVER terminalized, at any age. The one surviving age rule bounds SUBMIT machinery, not
-work: a row with no ``kueue_workload`` has no pod anywhere, so
-:data:`PENDING_SUBMIT_CONFIRMATION_SECONDS` can only reclaim bookkeeping, never kill an analyze. This
-reverses phaze-1b39's deadline-and-slack design, which killed every 2-6 h concert-set analyze at
-exactly 3h and burned each file's whole cloud attempt budget (incident 2026-07-28); the wedged-pod
-protection 1b39 wanted is preserved, the collateral damage is not.
+is Running is NEVER terminalized, at any age. The one age rule bounds SUBMIT machinery, not work: a row
+with no ``kueue_workload`` has no pod anywhere, so :data:`PENDING_SUBMIT_CONFIRMATION_SECONDS` can only
+reclaim bookkeeping, never kill an analyze. A wall clock cannot tell a 2-6 h concert-set analyze from a
+hang: phaze-1b39's deadline killed every one at exactly 3h and burned each file's cloud budget.
 
-phaze-d28sn -- A CHARGED RE-DRIVE WAITS OUT A BACKOFF, HOLDING ITS SLOT. The re-drive used to enqueue its
-fresh submit in the same tick that saw the failure, so a file spent one submit and three re-drives in
-about three minutes and any fault longer than that exhausted every in-flight file (spike
-``phaze-79mu7``). A re-drive that charges ``attempts`` or ``node_loss_redrives`` now deletes the failed
-Job, charges the counter and stamps ``cloud_job.redrive_after`` = ``last_failed_at`` + the
+phaze-d28sn -- A CHARGED RE-DRIVE WAITS OUT A BACKOFF, HOLDING ITS SLOT. Re-driving on the tick that saw
+the failure spends one submit and three re-drives in about three minutes, so any fault longer than
+that exhausts every in-flight file (spike ``phaze-79mu7``). A re-drive that charges ``attempts`` or
+``node_loss_redrives`` deletes the failed Job, charges the counter and stamps ``cloud_job.redrive_after`` = ``last_failed_at`` + the
 ``cloud_redrive_backoff_sec`` entry for that re-drive (default 2 / 10 / 30 min), and enqueues nothing;
 :func:`_reconcile_backoff` enqueues it on the first tick past that instant. The wait is not an attempt:
 the counter moved once, for the failure, and a waiting tick writes nothing.
@@ -209,21 +195,12 @@ def redrive_backoff_seconds(schedule: Sequence[int], redrive_number: int) -> int
 
 @dataclass(frozen=True, slots=True)
 class _RowReconcile:
-    """The per-row reconcile unit's shared environment (phaze-bk9el.8, primitive_obsession).
-
-    ``ctx``, ``session``, ``cloud_job``, ``cap``, ``tally`` and ``kube`` travelled together, unchanged,
-    through nearly every helper below -- CodeScene's 11 primitive_obsession findings in this file were
-    almost entirely this one recurring group. Bundling it names the concept it always was: "this row's
-    reconcile execution context". A helper that does not need one of the fields simply does not read
-    it -- that is cheaper than re-deriving the six-parameter list per call site, and matches the ``ctx``
-    dict pattern already used everywhere else in ``phaze.tasks``.
+    """The per-row reconcile unit's shared environment (phaze-bk9el.8): fields constant for one row's reconcile.
 
     Deliberately NOT folded in: ``name`` (the row's current Job name -- cleared mid-reconcile by a
     re-drive), ``job`` / ``workload`` (read fresh, per tick, from the kube seam), and
     ``node_loss_reason`` / ``probe_node_loss`` (classification results, not environment). Each of those
-    varies within a single row's reconcile, so folding them in would blur "the environment this call
-    runs in" with "what this particular call computed" -- the distinction the bead's AC 3 draws between
-    parameters that model one concept and ones that do not.
+    varies within a single row's reconcile.
     """
 
     ctx: dict[str, Any]
@@ -247,9 +224,8 @@ async def _terminal_node_loss_reason(name: str, kube: KubeConfig) -> str | None:
     letting a kube hiccup escape would abort that terminal, hand the row to the per-row rollback guard,
     and leave it in-flight holding a burst-lane slot -- trading a bounded retry for a wedged row.
     ``contextlib.suppress`` therefore degrades any failure to None, i.e. "cannot prove node loss" ->
-    charge the ordinary attempt budget, which is exactly the pre-phaze-1q4g behaviour. Being wrong in
-    that direction costs one retry; being wrong the other way would hand a node-killing file the looser
-    of the two budgets, which is the whole defect this bead closes.
+    charge the ordinary attempt budget. Being wrong in that direction costs one retry; being wrong
+    the other way would hand a node-killing file the looser of the two budgets.
     """
     return await observe_terminal_node_loss_reason(name, kube)
 
@@ -294,11 +270,9 @@ def _row_age_seconds(cloud_job: CloudJob) -> float:
     in-flight branch below mutates only when a field actually changes -- so a row re-affirmed RUNNING
     tick after tick keeps the timestamp of the transition INTO RUNNING.
 
-    phaze-202e narrowed the ONE caller of this to the pending-confirmation (no ``kueue_workload``)
-    branch. It is deliberately NOT consulted for a row that has a Job: a Job-backed row's liveness is
-    decided by POD STATE (:func:`_pod_wedge_reason`), because a wall clock cannot tell a legitimate
-    2-6 h concert-set analyze from a hang -- and when phaze-1b39 asked it to, it killed every long
-    recording at exactly 3h.
+    Its ONE caller is the pending-confirmation (no ``kueue_workload``) branch (phaze-202e). It must NOT
+    be consulted for a row that has a Job: a Job-backed row's liveness is POD STATE
+    (:func:`_pod_wedge_reason`), because a wall clock cannot tell a 2-6 h concert-set analyze from a hang.
 
     models/base.py declares the timestamp columns without ``timezone=True``, so ``create_all`` yields
     naive datetimes while a TIMESTAMPTZ migration column hands asyncpg tz-aware ones. Match the row's
@@ -345,11 +319,9 @@ async def _job_gone(name: str | None, kube: KubeConfig) -> bool:
 async def _pod_wedge_reason(job: Any, name: str, kube: KubeConfig) -> Wedge | None:
     """Return a :class:`Wedge` when ``job``'s pod is PROVABLY not working, else None (phaze-202e).
 
-    THE REPLACEMENT FOR THE WALL CLOCK. phaze-1b39 answered "is this row wedged?" with
-    ``activeDeadlineSeconds + slack``, which cannot distinguish a 4h concert-set analyze from a hang --
-    so in production it killed every long recording at exactly 3h and burned the file's whole cloud
-    attempt budget (incident 2026-07-28). This asks the pod instead, and only ever terminalizes on
-    positive proof that no work is happening:
+    NEVER A WALL CLOCK: ``activeDeadlineSeconds + slack`` cannot distinguish a 4h concert-set analyze
+    from a hang, and kills every long recording (phaze-1b39). This asks the pod instead, and only ever
+    terminalizes on positive proof that no work is happening:
 
     * **the pod died WITH ITS NODE** (phaze-1q4g -- ``PodLiveness.NODE_LOST``: a node-scoped
       ``status.reason`` or a ``DisruptionTarget`` condition). Returned with ``node_loss=True`` so the
@@ -373,7 +345,7 @@ async def _pod_wedge_reason(job: Any, name: str, kube: KubeConfig) -> Wedge | No
     EMPTY (not merely un-alive), the Job must independently report ``status.active == 0``, must be
     un-suspended, and must carry a readable ``status.startTime`` older than the probe. Any of those
     being unreadable holds the row instead (an in-flight row that is merely un-observable is left for
-    a later tick -- the pre-1b39 behaviour, minus the permanence).
+    a later tick).
     """
     return await observe_pod_wedge_reason(job, name, kube)
 
@@ -470,18 +442,14 @@ async def _spill_to_awaiting(cfg: ControlSettings, row: _RowReconcile, name: str
     with contextlib.suppress(Exception):
         if bucket is not None:
             await s3_staging.delete_staged_object(file_id, bucket)  # MKUE-04: under the still-held lock, BEFORE the commit.
-    # D-04/D-12: swap the retired FileRecord.state write + FAILED pre-mutation for the SINGLE go-forward
-    # awaiting writer in spill mode (reconcile is its FOURTH caller, alongside agent_s3/agent_push). The
-    # rowcount-guarded CAS OWNS the status write (UPDATE cloud_job ... WHERE status IN (SUBMITTED,RUNNING)),
-    # so we do NOT pre-mutate cloud_job.status here -- an autoflush of a dirty status would make the CAS
-    # miss its own row (RESEARCH Landmine 3). On the at-ceiling path ``attempts=cap`` is the budget-spent
-    # MARKER (a set, NOT an increment), so the next drain tick's ``select_backend`` sees ``attempts >= cap``
-    # and routes the file to local; on the phaze-j0ixx breaker hold it is the row's own unchanged value, so
-    # the file stays cloud-eligible. ``clear_cloud_phase=True`` nulls cloud_phase (WR-01, off the "Running" tile). Unlike the
-    # agent_s3/agent_push siblings (which KEEP the gated FileRecord dual-write, 83 D-00c), reconcile writes
-    # NO FileRecord.state at all (D-04): the spilled kueue file stays at its prior PUSHED state, which
-    # satisfies the loosened pushed/pushing shadow invariants -- fixing the HARD state=AWAITING_CLOUD +
-    # cloud_job.status=FAILED shadow violation live on main today.
+    # D-04/D-12: the SINGLE awaiting writer in spill mode. Its rowcount-guarded CAS OWNS the status write
+    # (UPDATE cloud_job ... WHERE status IN (SUBMITTED,RUNNING)), so cloud_job.status must NOT be
+    # pre-mutated here: an autoflush of a dirty status would make the CAS miss its own row. On the
+    # at-ceiling path ``attempts=cap`` is the budget-spent MARKER (a set, NOT an increment), so the next
+    # drain's ``select_backend`` routes the file to local; on the phaze-j0ixx breaker hold it is the row's
+    # own unchanged value, so the file stays cloud-eligible. ``clear_cloud_phase=True`` takes it off the
+    # "Running" tile. Reconcile writes NO FileRecord.state at all (D-04): the spilled kueue file stays at
+    # its prior PUSHED state, which the pushed/pushing shadow invariants allow.
     from phaze.services.backends import hold_awaiting_cloud  # noqa: PLC0415 -- deferred to break the backends<->reconcile_cloud_jobs import cycle
 
     # The helper's spill-mode CAS dereferences file.id (it does NOT write file.state); load the FileRecord.
@@ -534,24 +502,16 @@ async def _redrive_under_ceiling(
     if name is not None:  # phaze-1b39: a phantom row (kueue_workload IS NULL) has no Job to delete.
         await kube_staging.delete_job(name, row.kube)
     if not await _job_gone(name, row.kube):
-        # phaze-nq3c: COMMIT before returning. This deferral path makes no OTHER DB mutation worth persisting
-        # (only a kube-side delete_job ran), but the per-row unit acquired pg_advisory_xact_lock(5_000_504) at
-        # the top of KueueBackend.reconcile and the design (SCHED-02 / Pitfall 2) RELIES on _reconcile_one
-        # committing per row to auto-release that transaction-scoped lock at row granularity. Returning without
-        # a commit was the ONLY non-committing exit in this file -- it leaked the lock past the row boundary
-        # until some later row's commit (or session close if this was the last in-flight row), stalling a
-        # concurrent stage_cloud_window drain tick that blocks on the same key. Commit to end the txn and
-        # release the lock, matching every other no-op path here (lines with 'release the per-row advisory
-        # lock (Pitfall 2)').
+        # COMMIT before returning, like every exit here (phaze-nq3c): KueueBackend.reconcile holds
+        # pg_advisory_xact_lock(5_000_504) per row, and only the per-row commit releases it. Returning
+        # without one leaks the lock past the row and stalls a concurrent stage_cloud_window tick that
+        # blocks on the same key.
         #
-        # phaze-mwbz3: DO persist the node-loss verdict, though -- ``effective_node_loss_reason`` is the ONLY
-        # durable copy of "this terminal's cause was NODE_LOST", and it dies with this stack frame otherwise.
-        # If the Job finally vanishes before the NEXT tick, ``_reconcile_one`` re-enters through the
-        # vanished-Job branch, which has no pods left to classify and passes no ``node_loss_reason`` argument
-        # at all -- without this, that re-entry would silently charge ``attempts`` instead of the tighter
-        # ``node_loss_redrives`` ceiling (the whole defect phaze-1q4g exists to prevent). A ``None`` here
-        # (ordinary, non-node-loss cause) correctly clears any stale marker from an earlier, unrelated Job
-        # under this same deterministic name.
+        # Persist the node-loss verdict (phaze-mwbz3): it is the ONLY durable copy of "this terminal's
+        # cause was NODE_LOST". If the Job vanishes before the next tick, ``_reconcile_one`` re-enters
+        # through the vanished-Job branch, which has no pods to classify, and would charge ``attempts``
+        # instead of the tighter ``node_loss_redrives`` ceiling. A ``None`` (ordinary cause) clears any
+        # stale marker from an earlier Job under this same deterministic name.
         cloud_job.node_loss_pending = effective_node_loss_reason
         # phaze-1xngw: persist the exit status for the same reason -- this deferral just deleted the Job, so
         # its pods may be gone by the next tick. ``failed_at=None`` is the pending record
@@ -582,9 +542,8 @@ async def _redrive_under_ceiling(
     cloud_job.inadmissible = False  # CR-01: re-driving a failed Job clears any stale Inadmissible flag.
     cloud_job.node_loss_pending = None  # phaze-mwbz3: verdict spent -- the NEXT Job under this name starts fresh.
     # phaze-32wz: clear the (now-deleted) Job's name so the NEXT tick reads this row as "pending
-    # confirmation" (the phantom-row branch's fresh-hold path), not as a fresh no-callback terminal
-    # against the OLD, already-confirmed-gone name -- this is what stops the enqueue-time attempt bump
-    # above from being immediately re-charged before the re-submitted Job even exists.
+    # confirmation", not as a fresh no-callback terminal against the OLD name; otherwise the attempt
+    # charged above is charged again before the re-submitted Job even exists.
     cloud_job.kueue_workload = None
     failed_at = datetime.now(UTC)
     _record_failure(cloud_job, failure, failed_at=failed_at)  # phaze-1xngw: the Job is already deleted.
@@ -630,20 +589,18 @@ async def _handle_no_callback_terminal(
     """Failed/Evicted (no-callback terminal): bounded re-drive under cap, spill the sidecar to 'awaiting' at cap (D-08/SCHED-03).
 
     At cap (``attempts + 1 > cloud_submit_max_attempts``) the ordering is the load-bearing terminal
-    sequence (MKUE-04 clean-before-flip, D-01/D-03/D-04): capture the OLD (backend_id, staging_bucket)
+    sequence (MKUE-04 clean-before-flip): capture the OLD (backend_id, staging_bucket)
     identity, ``delete_staged_object`` the old object UNDER the still-held per-row advisory lock (before
     the spill commit) -> re-stamp the cloud_job sidecar ``status='awaiting'`` via the single spill-mode
     writer (``hold_awaiting_cloud``, D-04/D-12 -- reconcile writes NO ``FileRecord.state``) + clear
     ``staging_bucket`` + COMMIT (which releases the lock) -> ``delete_job`` (post-commit). Deleting the old
-    object before the commit that makes the file a drain candidate closes Pitfall 9: a concurrent drain
+    object before the commit that makes the file a drain candidate matters because a concurrent drain
     tick cannot re-dispatch + re-stage a new object under the same ``file_id`` key until this txn commits,
     so the trailing delete can never destroy the new owner's object. The file is NOT hard-failed on cloud
     flakiness (SCHED-03): because ``cloud_job.attempts`` already equals ``cap``, the next drain tick's
     ``select_backend`` excludes every cloud backend (``attempts >= cap``) and routes the file to the local
     safety net -- ANALYSIS_FAILED then comes only from a local failure (D-04), never from this branch. The
-    spilled kueue file stays at its prior ``PUSHED`` state (reconcile no longer touches ``FileRecord``),
-    which satisfies the loosened pushed/pushing shadow invariants -- fixing the HARD ``state=AWAITING_CLOUD``
-    + ``cloud_job.status=FAILED`` shadow violation that is live on ``main`` today.
+    spilled kueue file stays at its prior ``PUSHED`` state (reconcile never touches ``FileRecord``).
 
     Under cap it is a re-drive: delete the prior Job and CONFIRM it is gone (the race guard) BEFORE
     incrementing ``attempts`` + committing and enqueuing the fresh ``submit_cloud_job``. If the prior
@@ -655,23 +612,15 @@ async def _handle_no_callback_terminal(
     vanished-Job branch's blind spot. The staged S3 object is PRESERVED on the re-drive path (the
     re-submitted Job still needs it); it is deleted only on the genuinely-terminal at-cap path.
 
-    phaze-32wz (pending-vs-vanished, the TOCTOU this closes): ``_enqueue_resubmit`` only ENQUEUES the
-    fresh ``submit_cloud_job`` -- the actual re-create-and-stamp is asynchronous and runs later, on the
-    controller queue. Between this commit and that later run, ``cloud_job`` reads ``status=SUBMITTED``
-    with NO Job under its (deterministic, unchanged) name -- indistinguishable from a genuinely-vanished
-    terminal unless something records "a resubmit is in flight". Rather than inferring that purely from
-    elapsed time, this clears ``cloud_job.kueue_workload`` to ``None`` in the SAME commit as the attempts
-    bump: a cleared ``kueue_workload`` on a SUBMITTED/RUNNING row is the durable, explicit
-    pending-confirmation record (mirrors ``NULL`` s3_key et al -- state IS the record here, no extra
-    column/migration needed). The very next ``_reconcile_one`` tick then reads ``name is None`` and takes
-    the SAME phantom-row branch already built for "a submit that crashed between insert and workload
-    stamp, or is mid-flight right now" (below) -- which holds quietly (no attempt charged) while fresh,
-    and only escalates to ``_handle_no_callback_terminal`` again (a NEW, independently-charged attempt)
-    once the pending resubmit has been silent past ``PENDING_SUBMIT_CONFIRMATION_SECONDS``, i.e. is now CONFIRMED vanished
-    rather than merely pending. Once the enqueued ``submit_cloud_job`` actually runs, its upsert
-    re-stamps ``kueue_workload`` to the fresh Job name (unchanged deterministic string) -- exiting the
-    pending state and resuming the normal get_job read on the next tick. No new attempt is burned for
-    the SAME re-drive merely waiting on its own enqueue to execute.
+    phaze-32wz (pending vs vanished): ``_enqueue_resubmit`` only ENQUEUES the fresh ``submit_cloud_job``;
+    the re-create-and-stamp runs later on the controller queue. Until then ``cloud_job`` reads
+    ``status=SUBMITTED`` with NO Job under its deterministic name, which looks exactly like a vanished
+    terminal. So this clears ``cloud_job.kueue_workload`` to ``None`` in the SAME commit as the attempts
+    bump: a cleared ``kueue_workload`` on a SUBMITTED/RUNNING row IS the pending-confirmation record. The
+    next tick takes the phantom-row branch, which holds quietly (no attempt charged) while fresh and
+    terminalizes again (a NEW, independently charged attempt) only once the pending resubmit is silent
+    past ``PENDING_SUBMIT_CONFIRMATION_SECONDS``. When the submit runs, its upsert re-stamps
+    ``kueue_workload`` and the normal get_job read resumes.
 
     phaze-1q4g -- THE SECOND BUDGET. ``node_loss_reason`` (set when the pod died WITH ITS NODE:
     ``PodLiveness.NODE_LOST``) switches WHICH counter this re-drive spends: ``node_loss_redrives``
@@ -682,15 +631,11 @@ async def _handle_no_callback_terminal(
     in what has to happen next.
 
     Why a SEPARATE counter rather than making node loss charge ``attempts``: a node reboot is not the
-    file's fault, and spending the file's analyze budget on infrastructure is the mistake phaze-1b39
-    made in the other direction (a wall clock burned every long recording's whole cloud budget). Why a
-    counter AT ALL, when this path used to charge nothing: "not charged" had silently become "not
-    bounded", and a node-loss re-drive is the single case most likely to RECUR -- whatever killed the
-    node is still there and the same file is about to meet it again. One file used that to produce
-    EIGHT pods over five days against a cap of three, taking the burst node down every time (spike
-    ``phaze-wcrb`` §5). The ceiling is deliberately the tightest of the three budgets (default 1): one
-    free retry for the genuinely-transient case, and no more. Total pods a row can ever produce is
-    therefore ``1 + cloud_submit_max_attempts + cloud_node_loss_max_redrives``.
+    file's fault, and infrastructure must not spend the file's analyze budget. Why a counter AT ALL: a
+    node-loss re-drive is the case most likely to RECUR -- whatever killed the node is still there and
+    the same file is about to meet it again (the module docstring; ``docs/k8s-burst.md`` has the
+    incident). The ceiling is deliberately the tightest of the three budgets (default 1): one free retry
+    for the genuinely transient case, and no more.
 
     **The at-ceiling terminal is the SAME terminal as the at-cap one, deliberately** -- spill the
     sidecar to ``'awaiting'`` with ``attempts=cap`` (the budget-spent marker), taking the row OUT of
@@ -713,17 +658,10 @@ async def _handle_no_callback_terminal(
     if failure.exit_code == backend_breaker.UNREACHABLE_EXIT_CODE:
         await _hold_control_plane_unreachable(cfg, row, name, failure=failure)
         return
-    # phaze-mwbz3: the still-terminating deferral below commits with NO other DB mutation, so a FRESH
-    # node-loss verdict computed for THIS call (``node_loss_reason`` not None) must be persisted across
-    # it -- otherwise it dies with this stack frame and, once the Job finally vanishes, the NEXT tick
-    # re-enters through the vanished-Job branch (:631) with no pods left to classify and no
-    # ``node_loss_reason`` argument at all, silently charging ``attempts`` instead of
-    # ``node_loss_redrives`` (the tighter, deliberately-1 ceiling phaze-1q4g exists to enforce).
-    # ``cloud_job.node_loss_pending`` is that durable record, one row per file, scoped to the CURRENT
-    # Job (cleared below whenever this call actually spends a budget or the row leaves in-flight). A
-    # fresh classification always wins; when this call's own classification is unavailable (``None`` --
-    # either a genuinely non-node-loss cause, or a caller that structurally cannot classify), fall back
-    # to whatever an earlier deferral on this SAME Job already stashed.
+    # phaze-mwbz3: ``cloud_job.node_loss_pending`` carries a node-loss verdict across the
+    # still-terminating deferral (see _redrive_under_ceiling), scoped to the CURRENT Job. A fresh
+    # classification wins; when this call has none (an ordinary cause, or a caller that cannot
+    # classify), fall back to what an earlier deferral on this SAME Job stashed.
     effective_node_loss_reason = node_loss_reason if node_loss_reason is not None else cloud_job.node_loss_pending
     # phaze-1q4g: pick the budget this re-drive spends. The counter, its ceiling and its log label move
     # together; every line below is otherwise cause-agnostic.
@@ -759,8 +697,8 @@ async def _handle_no_callback_terminal(
 async def _hold_control_plane_unreachable(cfg: ControlSettings, row: _RowReconcile, name: str | None, *, failure: TerminalFailure) -> None:
     """The ``EXIT_CONTROL_PLANE_UNREACHABLE`` terminal: charge nothing, feed the backend breaker (phaze-j0ixx).
 
-    Spike phaze-79mu7: two infrastructure faults made every burst pod fail its presign request, and
-    charging each of those against ``attempts`` spent 302 healthy files' whole cloud budget. Neither
+    A control-plane fault fails every burst pod alike, so charging ``attempts`` spends healthy files'
+    whole cloud budget (spike phaze-79mu7; ``docs/k8s-burst.md`` has the incident). Neither
     ``attempts`` nor ``node_loss_redrives`` moves here, in either branch.
 
     * **Breaker closed** (the rule in ``services/backend_breaker.py`` did not trip on this exit): re-drive
@@ -829,14 +767,13 @@ async def _finalize_or_redrive(
     advancing ``cloud_job.status``. So a Job that reads vanished / Failed / Evicted AFTER its own
     success callback completed is a SUCCESS whose bookkeeping is merely lagging: re-driving it
     re-submits a pod that 404s the now-deleted staged object (EXIT_DOWNLOAD) and re-fails, burning the
-    whole cap. Finalize it as the success it is instead. This helper is the single copy of that guard;
-    the four callers below differ only in what they had already proved before reaching it.
+    whole cap. Finalize it as the success it is instead. This helper is the single copy of that guard.
 
     ``probe_node_loss`` (phaze-1q4g) asks the pods WHICH budget the re-drive spends. It is probed only
     on the not-already-completed path -- ``_terminal_node_loss_reason`` is a kube read and must not run
     for a row that is about to be recorded a success -- and only for the two branches that still have a
     real Job whose pods can be classified (Job Failed, Workload Evicted). The phantom-row and
-    vanished-Job callers have no pods left to ask and leave it False, exactly as before.
+    vanished-Job callers have no pods left to ask and leave it False.
 
     phaze-1xngw: the same two branches also read the pods' terminated exit status; every caller names
     the ``no_pod_marker`` recorded instead when there is no pod to read it from.
@@ -886,20 +823,13 @@ async def _reconcile_backoff(row: _RowReconcile) -> None:
 async def _reconcile_pending_confirmation(row: _RowReconcile) -> None:
     """A row with NO ``kueue_workload``: hold while the pending submit is fresh, terminalize past the bound."""
     cloud_job = row.cloud_job
-    # phaze-1b39 / phaze-32wz: this row has PENDING CONFIRMATION, not a Job to read, so no terminal
-    # signal can arrive for it yet -- the pre-1b39 behaviour (warn + skip) re-logged the same line
-    # every tick forever while the row kept its burst-lane cap slot: a permanent phantom. Two
-    # equally-legitimate ways a row lands here with status in {SUBMITTED, RUNNING}: (a) the FIRST
-    # submit crashed between the row insert and the workload stamp, or is mid-flight right now; (b) a
-    # no-callback-terminal RE-DRIVE just cleared ``kueue_workload`` (phaze-32wz, above) after
-    # confirming the OLD Job gone, and its freshly-enqueued ``submit_cloud_job`` has not yet run to
-    # re-stamp a new one. Both are "pending confirmation", explicitly recorded by the cleared column
-    # rather than inferred from elapsed time -- bound ONLY the "how long is too long" question by
-    # age. Fresh -> hold quietly, so a live/pending submit is never stolen and NO attempt is charged
-    # for a submit that simply hasn't run yet. Past the pending-submit bound the pending resubmit is
-    # CONFIRMED VANISHED (not merely pending) -> terminalize through the SAME no-callback path
-    # everything else uses (bounded re-drive under cap -- a NEW, independently-charged attempt --
-    # spill to local at cap), which is what returns the cap slot without operator surgery.
+    # PENDING CONFIRMATION, not a Job to read (phaze-1b39 / phaze-32wz): no terminal signal can arrive,
+    # so warn-and-skip would hold the burst-lane slot forever. Two ways a row lands here: (a) the FIRST
+    # submit crashed between the row insert and the workload stamp, or is mid-flight; (b) a re-drive
+    # cleared ``kueue_workload`` and its enqueued ``submit_cloud_job`` has not run yet. Age bounds only
+    # "how long is too long". Fresh -> hold quietly, charging nothing. Past the bound the resubmit is
+    # CONFIRMED VANISHED -> terminalize through the same no-callback path (a NEW, charged attempt
+    # under cap, spill to local at cap), which returns the slot without operator surgery.
     age_seconds = _row_age_seconds(cloud_job)
     if classify_pending_confirmation(age_seconds) is PendingConfirmationDisposition.FRESH:
         logger.warning("reconcile_cloud_jobs: cloud_job missing kueue_workload; skipping", cloud_job_id=str(cloud_job.id))
@@ -946,20 +876,13 @@ async def _terminalize_if_wedged(row: _RowReconcile, job: Any, name: str) -> boo
     Admission state alone says nothing about progress: an admitted Workload whose pod never runs
     (ImagePullBackOff / CreateContainerConfigError from a missing operator ConfigMap/Secret) leaves the
     Job non-terminal, so the caller below would stamp RUNNING and return -- every tick, forever -- while
-    the row holds its burst-lane cap slot. That is the phaze-1b39 failure, and it is still covered here.
+    the row holds its burst-lane cap slot (phaze-1b39).
 
-    What changed is HOW. phaze-1b39 answered it with a wall clock (activeDeadlineSeconds + slack) and
-    phaze-uui9 then had to bolt on a "only if already observed RUNNING" gate to stop that clock from
-    killing a pod the instant it was admitted after a long healthy quota wait. Both were fighting the
-    same unfixable ambiguity: elapsed time cannot distinguish a 2-6 h concert-set analyze from a hang. In
-    production it resolved that ambiguity the wrong way -- every long recording SIGTERM'd at exactly 3h,
-    the whole cloud attempt budget burned, 14 files permanently barred from Kueue (incident 2026-07-28).
-
-    ``_pod_wedge_reason`` asks the POD instead. It returns a reason ONLY on positive proof that no work
-    is happening (fatal container waiting reason, persistent unschedulable, or an un-suspended Job with
-    no pod at all) and returns None for a Running pod at ANY age. No wall clock bounds a run, so the
-    uui9 status gate is no longer needed and is GONE: pod state is equally valid on a row's first
-    admitted tick and on its thousandth.
+    Never with a wall clock: elapsed time cannot distinguish a 2-6 h concert-set analyze from a hang.
+    ``_pod_wedge_reason`` asks the POD. It returns a reason ONLY on positive proof that no work is
+    happening (fatal container waiting reason, persistent unschedulable, or an un-suspended Job with no
+    pod at all) and returns None for a Running pod at ANY age, so the check is equally valid on a row's
+    first admitted tick and on its thousandth.
 
     The analysis-result guard stays: the callback (KSUBMIT-03) keys off file_id, so a row whose result
     already landed is finalized by the normal terminal paths, never re-driven.
@@ -992,7 +915,7 @@ def _quota_hold_reason(quota_reserved: dict[str, Any] | None) -> Any:
 
     ``None`` whenever the condition is absent or is not False, so neither hold can fire on it. Keeping this
     one resolution here is what lets ``_reconcile_workload_state`` read as the mapping table it is
-    (RESEARCH Status->Outcome Mapping) rather than re-deriving the same three-part condition per branch.
+    rather than re-deriving the same three-part condition per branch.
     """
     return _observe_quota_hold_reason(quota_reserved)
 
@@ -1047,7 +970,7 @@ async def _advance_admitted(row: _RowReconcile, job: Any, name: str, *, admitted
 
 
 async def _reconcile_workload_state(row: _RowReconcile, job: Any, workload: Any, name: str) -> None:
-    """Map the paired Kueue Workload's admission conditions to this row's outcome (RESEARCH Status->Outcome Mapping)."""
+    """Map the paired Kueue Workload's admission conditions to this row's outcome."""
     disposition = classify_workload(workload)
     # Evicted/deactivated -> no-callback terminal (re-drive under cap).
     if disposition is WorkloadDisposition.EVICTED:
@@ -1074,9 +997,8 @@ async def _reconcile_workload_state(row: _RowReconcile, job: Any, workload: Any,
     # phaze-pe41d: an unrecognised condition set -- the reason vocabulary this reconciler pins
     # (tasks/cloud_reconcile_observation.py's ``_REASON_PENDING`` / ``_REASON_INADMISSIBLE``) drifted
     # or a Kueue upgrade added a state phaze has never seen. The row is still HELD for a later tick
-    # (this reconciler holds when it cannot prove anything, by design -- see D-08's "no wall clock may
-    # kill a run"), but that hold must be LOUD, not the silent commit it used to be: a drift here
-    # strands the in-flight registry with nothing failing. ``conditions`` is the raw
+    # (this reconciler holds when it cannot prove anything, by design -- no wall clock may kill a run),
+    # but that hold must be LOUD: a drift here strands the in-flight registry with nothing failing. ``conditions`` is the raw
     # ``(type, status, reason)`` tuple list for the operator log, not re-derived from any of the
     # named literals above (this branch is reached exactly when none of them matched).
     cloud_job = row.cloud_job
@@ -1095,19 +1017,10 @@ async def _reconcile_workload_state(row: _RowReconcile, job: Any, workload: Any,
 async def _reconcile_one(ctx: dict[str, Any], session: AsyncSession, cloud_job: CloudJob, cap: int, tally: dict[str, int], kube: KubeConfig) -> None:
     """Reconcile a single in-flight ``cloud_job`` row against its Job + Kueue Workload on ``kube``'s cluster.
 
-    Phase 70 (MKUE-01/D-04): ``kube`` is THIS row's owning backend ``KubeConfig`` (threaded from
-    ``KueueBackend.reconcile``), so every ``get_job`` / ``get_workload_for`` / ``delete_job`` targets the
-    file's own cluster.
-
-    phaze-vu88k.7: this is the same decision tree in the same order as before it was split into helpers
-    (``_reconcile_pending_confirmation``, ``_finalize_or_redrive``, ``_reconcile_job_terminal_signal``,
-    ``_reconcile_workload_state`` and its holds) -- a pure decomposition, not a behaviour change. Each
-    step's own incident history moved WITH it, into the helper that owns that branch.
-
-    phaze-bk9el.8: the six parameters below (unchanged from the caller's perspective, ``kueue.py``
-    threads them positionally) are bundled ONCE, here, into a :class:`_RowReconcile` and passed as that
-    single object to every helper from this point down -- see the class docstring for which fields were
-    deliberately left OUT and why.
+    ``kube`` is THIS row's owning backend ``KubeConfig`` (threaded from ``KueueBackend.reconcile``), so
+    every ``get_job`` / ``get_workload_for`` / ``delete_job`` targets the file's own cluster. The six
+    parameters (``kueue.py`` passes them positionally) are bundled once, here, into a
+    :class:`_RowReconcile` for every helper below.
     """
     row = _RowReconcile(ctx=ctx, session=session, cloud_job=cloud_job, cap=cap, tally=tally, kube=kube)
     name = cloud_job.kueue_workload
@@ -1156,10 +1069,9 @@ async def _reconcile_one(ctx: dict[str, Any], session: AsyncSession, cloud_job: 
 async def reconcile_cloud_jobs(ctx: dict[str, Any]) -> dict[str, int]:
     """Reconcile every backend's in-flight ``cloud_job`` rows per-backend; return an aggregate tally.
 
-    The every-minute cron body (D-01/D-03; phaze-i3pkb.1), Phase-69 SCHED-05 form: dispatch reconcile PER-BACKEND
-    (``for b in resolve_backends(cfg): await b.reconcile(session, ctx)``) instead of a single global
-    ``select(CloudJob WHERE status IN {SUBMITTED, RUNNING})`` query. Removing that global un-scoped query
-    closes the double-owner vector: a compute ``cloud_job`` row's PRIMARY terminalization stays its
+    The every-minute cron body (D-01/D-03): dispatch reconcile PER-BACKEND
+    (``for b in resolve_backends(cfg): await b.reconcile(session, ctx)``), never one global
+    ``select(CloudJob WHERE status IN {SUBMITTED, RUNNING})`` query, which would give a row two owners: a compute ``cloud_job`` row's PRIMARY terminalization stays its
     ``/pushed``/``/mismatch``/``/failed`` callback path -- ``ComputeAgentBackend.reconcile`` only reaps
     the AGE-STRANDED rows those callbacks never reach (phaze-j7m18); ``LocalBackend.reconcile`` stays a
     genuine no-op (local completion is synchronous). The Kueue rows are owned by

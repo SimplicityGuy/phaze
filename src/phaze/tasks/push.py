@@ -1,10 +1,9 @@
-"""SAQ task: push_file -- rsync-over-SSH push of a media file to the compute scratch dir (Phase 50).
+"""SAQ task: push_file -- rsync-over-SSH push of a media file to the compute scratch dir.
 
 The file-server agent (which owns the media mount) rsyncs a cloud-routed long file to the compute
 agent's scratch directory over SSH-over-Tailscale, then reports success through a control-side
 callback (the agent is Postgres-free, so the push -> process_file handoff goes via HTTP, NOT a
-direct enqueue -- RESEARCH §Critical Finding 1). The file-server initiates; the compute agent only
-receives (CLOUDPIPE-02 directional invariant).
+direct enqueue). The file-server initiates; the compute agent only receives (CLOUDPIPE-02).
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy. Enforced by
 tests/shared/core/test_task_split.py (D-25 import boundary). It carries ONLY stdlib (asyncio/subprocess/
@@ -12,7 +11,7 @@ pathlib/tempfile), phaze.config (AgentSettings narrowing), phaze.schemas (PushFi
 phaze.services.media_path_resolve (stdlib-only NFC/NFD fallback, phaze-9pg11), and
 references PhazeAgentClient via ctx["api_client"] at runtime.
 
-Transport invariants (RESEARCH §"rsync-over-SSH from asyncio", D-06/D-07):
+Transport invariants (D-06/D-07):
 - argv is a Python list spawned via ``asyncio.create_subprocess_exec`` -- NEVER a shell
   (no shell-injection surface; the remote path is the server UUID, never the untrusted filename).
 - the SSH host key is PINNED: ``StrictHostKeyChecking=yes`` + a fixed ``UserKnownHostsFile``;
@@ -21,7 +20,8 @@ Transport invariants (RESEARCH §"rsync-over-SSH from asyncio", D-06/D-07):
   ``--inplace`` (which would let a reader see a half-written file). ``--partial-dir`` keeps a
   resumable partial out of the final-name space; ``--timeout`` bounds an I/O stall.
 - ``-z``/``-c``/``-a`` are omitted: audio is already compressed, the app-level sha256 verify
-  (Plan 50-04) covers integrity, and perms/owner preservation is irrelevant for ephemeral scratch.
+  (``process_file``'s ``_verify_scratch_integrity``) covers integrity, and perms/owner preservation
+  is irrelevant for ephemeral scratch.
 - a missing rsync/ssh binary is a clear TERMINAL error -- the task NEVER falls back to local
   analysis (CLOUDROUTE-02 invariant).
 """
@@ -55,24 +55,17 @@ _STDERR_SNIPPET_MAX = 500
 # case rsync itself wedges without honoring --timeout (mirrors the process_file inner<outer pattern).
 _OUTER_TIMEOUT_BUFFER_SEC = 30
 
-# phaze-2qpn: rsync's --timeout is an I/O-INACTIVITY timeout, NOT a total-transfer bound -- a healthy
-# but long transfer never trips it. The old outer guard was a FIXED total wall-clock cap
-# (push_timeout_sec + buffer, ~630s), so any healthy transfer longer than that (a multi-GB concert
-# file over a home uplink) was killed mid-flight. Instead derive the total wall-clock budget from the
-# file size and a conservative minimum-throughput floor: rsync's --timeout remains the primary
-# I/O-stall kill; this budget is only the belt-and-suspenders cap for a genuine wedge. The floor is
-# intentionally low (~8 Mbps) so a healthy transfer is never killed; a real stall trips rsync's
-# --timeout long before this budget elapses.
+# rsync's --timeout is an I/O-INACTIVITY timeout, not a total-transfer bound, and stays the primary
+# stall kill. The outer cap is derived from the file size over a minimum-throughput floor, because a
+# fixed cap kills a healthy multi-GB transfer over a home uplink mid-flight (phaze-2qpn). The floor is
+# deliberately low (~8 Mbps) so a healthy transfer is never killed; a real stall trips --timeout first.
 _MIN_PUSH_THROUGHPUT_BYTES_PER_SEC = 1_000_000
 
-# WR-03: the SAQ job-net timeout a producer MUST stamp on a push_file enqueue. It has to sit strictly
-# ABOVE the asyncio outer guard so SAQ never cancels the coroutine before that guard fires -- a SAQ
-# timeout cancels via CancelledError (NOT TimeoutError), and only the asyncio guard reaps the rsync
-# child before the secret-shredding finally. Both the outer guard and the SAQ net are now size-derived
-# (see push_transfer_budget_sec / push_file_saq_timeout_sec) so they scale together. Producers live on
-# the CONTROL plane (which does not see the agent's AgentSettings.push_timeout_sec), so the size-derived
-# floor uses the documented default push_timeout_sec (600). An operator who raises PHAZE_PUSH_TIMEOUT_SEC
-# past the small-file floor is caught by the loud _require_push_config layering check.
+# WR-03: the SAQ job-net timeout a producer MUST stamp on a push_file enqueue sits strictly ABOVE the
+# asyncio outer guard: a SAQ timeout cancels via CancelledError (not TimeoutError), and only the asyncio
+# guard reaps the rsync child before the secret-shredding finally. Both are size-derived so they scale
+# together. Producers run on the control plane, which cannot see the agent's push_timeout_sec, so the
+# floor uses the default (600); raising PHAZE_PUSH_TIMEOUT_SEC past it is caught by _require_push_config.
 _SAQ_JOB_TIMEOUT_MARGIN_SEC = 30
 
 
@@ -80,7 +73,7 @@ def push_transfer_budget_sec(file_size_bytes: int, *, io_stall_timeout_sec: int)
     """Total wall-clock budget for a HEALTHY push of ``file_size_bytes`` (the asyncio outer guard).
 
     Derived from the file size divided by a conservative minimum-throughput floor, never below the
-    single-transfer I/O-stall timeout (so small files keep the historical ~630s cap). rsync's
+    single-transfer I/O-stall timeout (so small files keep a ~630s cap). rsync's
     ``--timeout`` (I/O inactivity) remains the primary stall kill; this budget only bounds a genuine
     wedge. Scaling with size is what stops healthy long transfers from being killed (phaze-2qpn).
     """
@@ -128,17 +121,11 @@ def build_scratch_path(scratch_dir: str, file_id: uuid.UUID, file_type: str) -> 
     ``push_file``'s rsync destination (this module's ``_build_rsync_argv``, below) and
     ``process_file``'s ``ProcessFilePayload.scratch_path`` (stamped by
     ``routers/agent_push.py``'s ``report_pushed`` handler when it enqueues ``process_file``) name
-    the SAME landed file on the SAME compute scratch dir. Before this function they were built by
-    two independent f-strings in two different files -- one on the fileserver agent, one on the
-    control plane -- with nothing to notice a format divergence between them (a trailing slash, a
-    different join, an extension-separator change): `docs/spikes/
-    phaze-d2hgv.6-artifact-seam-inventory-2026-08-20.md` row A6, "not crossed, self-declared ...
-    Producer side asserts argv; consumer side asserts a separate literal." A divergence here does
-    not corrupt data (the sha256 verify in ``_verify_scratch_integrity`` still gates analysis) but
-    presents as an endless silent push/mismatch re-push loop, because a wrong-format
-    ``scratch_path`` reads as "the pushed copy is missing" (``tasks/functions.py``'s own comment on
-    that ``FileNotFoundError`` branch names this exact failure mode) rather than "the two sides
-    disagree on how to spell the path."
+    the SAME landed file on the SAME compute scratch dir, one on the fileserver agent and one on
+    the control plane (`docs/spikes/phaze-d2hgv.6-artifact-seam-inventory-2026-08-20.md` row A6).
+    A format divergence between them (a trailing slash, a different join) does not corrupt data,
+    since the sha256 verify still gates analysis, but shows as an endless silent push/mismatch
+    re-push loop: a wrong-format ``scratch_path`` reads as "the pushed copy is missing".
 
     Both callers MUST derive the path from this function rather than re-deriving it locally.
     """
@@ -164,13 +151,11 @@ def _build_rsync_argv(
 
     D-04 (MCOMP-03): the host + scratch dir + user come from the payload (``dest_host`` /
     ``dest_scratch_dir`` / ``dest_ssh_user``) so N compute agents each receive files at their OWN
-    destination, resolved per file. The fileserver's single-global remote-target env
-    (``cfg.push_ssh_host`` + ``cfg.cloud_scratch_dir``) is retired here -- it is no longer read.
-    ``dest_ssh_user=None`` falls back to ``cfg.push_ssh_user`` (preserves ≤1-compute behavior
-    byte-identical).
+    destination, resolved per file; ``cfg.push_ssh_host`` and ``cfg.cloud_scratch_dir`` are not
+    read here. ``dest_ssh_user=None`` falls back to ``cfg.push_ssh_user``.
 
-    ``source_path`` (phaze-9pg11): the rsync SOURCE operand. Defaults to ``payload.original_path``
-    (byte-identical to every pre-existing caller/test), but the real ``push_file`` call site passes
+    ``source_path`` (phaze-9pg11): the rsync SOURCE operand. Defaults to ``payload.original_path``,
+    but the real ``push_file`` call site passes
     the ``resolve_media_path``-resolved on-disk path instead, so a stored NFC path that no longer
     matches an NFD directory entry does not rsync a nonexistent source.
     """
@@ -180,10 +165,9 @@ def _build_rsync_argv(
         f"-o ConnectTimeout={cfg.push_connect_timeout_sec}"
     )
     ssh_user = payload.dest_ssh_user or cfg.push_ssh_user
-    # WR-02: fail fast on a destination-less payload rather than building a broken `...@None:None/...`
-    # remote spec. A push_file payload MUST carry its dest_host/dest_scratch_dir (stamped by
-    # ComputeAgentBackend.dispatch or the /mismatch re-drive); a None here is a producer bug and matches
-    # the phase's "never a destination-less payload" must-have (Landmine 1).
+    # Fail fast on a destination-less payload rather than build a broken `...@None:None/...` remote
+    # spec: ComputeAgentBackend.dispatch and the /mismatch re-drive always stamp both, so a None here
+    # is a producer bug.
     if payload.dest_host is None or payload.dest_scratch_dir is None:
         raise ValueError(f"push payload for {payload.file_id} is missing dest_host/dest_scratch_dir (destination-less push)")
     remote_dest = f"{ssh_user}@{payload.dest_host}:{build_scratch_path(payload.dest_scratch_dir, payload.file_id, payload.file_type)}"
@@ -202,15 +186,13 @@ def _build_rsync_argv(
 def _require_push_config(cfg: AgentSettings) -> None:
     """Fail fast (clear terminal error) if the operator-provisioned push config is incomplete.
 
-    D-04: the remote target (``push_ssh_host`` + ``cloud_scratch_dir``) is now carried per file on the
-    payload (``dest_host`` / ``dest_scratch_dir``), so it is NO LONGER part of the required set -- the
-    fileserver's single-global remote-target read is retired. What stays required is the SSH secret
-    material (``push_ssh_key`` + ``push_known_hosts``, D-03) plus ``push_ssh_user`` (the
-    ``dest_ssh_user=None`` fallback source). Note: ``cloud_scratch_dir`` is dropped only from THIS
-    (fileserver) required set -- the AgentSettings field itself survives because the compute agent's
-    OWN local janitor (agent_worker.py) still reads it (Landmine 2).
+    D-04: the remote target travels per file on the payload (``dest_host`` / ``dest_scratch_dir``),
+    so it is not required here. Required: the SSH secret material (``push_ssh_key`` +
+    ``push_known_hosts``, D-03) and ``push_ssh_user`` (the ``dest_ssh_user=None`` fallback).
+    ``cloud_scratch_dir`` is not required HERE, but the AgentSettings field must stay: the compute
+    agent's own janitor (agent_worker.py) reads it.
     """
-    # IN-01 (73-REVIEW): `not` (not `is None`) so an operator-set empty string (e.g.
+    # `not` (not `is None`) so an operator-set empty string (e.g.
     # PHAZE_PUSH_SSH_USER="") fails fast the same as a missing value -- an empty push_ssh_user would
     # otherwise fall through as the `dest_ssh_user or cfg.push_ssh_user` source and build a broken
     # "@host:..." remote spec.
@@ -218,13 +200,11 @@ def _require_push_config(cfg: AgentSettings) -> None:
     if missing:
         msg = f"push_file missing required push config: {', '.join(missing)} (operator-provisioned)"
         raise RuntimeError(msg)
-    # WR-03: the timeout layering MUST stay inner(rsync) < outer(asyncio) < SAQ-net, otherwise a SAQ
+    # WR-03: the layering MUST stay inner(rsync) < outer(asyncio) < SAQ-net, otherwise a SAQ
     # CancelledError reaps the rsync child before the asyncio guard's secret-shredding finally runs.
-    # PUSH_FILE_SAQ_TIMEOUT_SEC is a control-side module constant derived from the DEFAULT
-    # push_timeout_sec; the control plane cannot see this agent's AgentSettings.push_timeout_sec. So
-    # an operator who raises PHAZE_PUSH_TIMEOUT_SEC on the agent without bumping the control-side net
-    # would silently invert the layering (SAQ cancels healthy long transfers minutes early). Turn that
-    # silent footgun into a loud fail-fast at the agent's first push.
+    # PUSH_FILE_SAQ_TIMEOUT_SEC is derived on the control plane from the DEFAULT push_timeout_sec, so
+    # raising PHAZE_PUSH_TIMEOUT_SEC on the agent alone would silently invert it and SAQ would cancel
+    # healthy long transfers early. Fail loudly at the first push instead.
     outer_guard = cfg.push_timeout_sec + _OUTER_TIMEOUT_BUFFER_SEC
     if outer_guard >= PUSH_FILE_SAQ_TIMEOUT_SEC:
         msg = (
@@ -247,18 +227,13 @@ async def push_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     duration of the transfer and shredded in ``finally`` -- their paths/contents are never logged
     (T-50-secret-leak).
 
-    phaze-c53x: every raise here (destination-less payload, missing push config, missing binary,
-    a wedged/killed transfer, a non-zero rsync exit) is now acked. On the NON-retryable attempt
-    (``ctx["job"].retryable`` False -- SAQ has exhausted ``PUSH_FILE_SAQ_RETRIES``, or a
-    config/binary error that will fail identically on every attempt) it calls
-    ``api.report_push_failed(file_id, detail)`` BEFORE re-raising, mirroring the
-    ``job = ctx.get('job'); if job is not None and not job.retryable`` guard every sibling
-    file-keyed task (``process_file``, ``extract_file_metadata``, ``fingerprint_file``,
-    ``scan_live_set``, ``s3_upload``) already uses -- without it ``cloud_job`` stayed ``SUBMITTED``
-    forever with no reconciler and no recovery path short of manual SQL. A retryable attempt
-    reports NOTHING (the in-place SAQ retry + rsync ``--partial`` resume owns recovery); a SAQ
-    job-net cancellation (``asyncio.CancelledError``) also reports nothing (SAQ owns whatever
-    comes next, mirrors ``upload_file_s3``'s discipline).
+    Every raise here (destination-less payload, missing push config, missing binary, a
+    wedged/killed transfer, a non-zero rsync exit) is acked on the NON-retryable attempt
+    (``ctx["job"].retryable`` False) with ``api.report_push_failed(file_id, detail)`` before
+    re-raising, the same guard every sibling file-keyed task uses. Without the ack ``cloud_job``
+    stays ``SUBMITTED`` forever with no reconciler (phaze-c53x). A retryable attempt reports
+    NOTHING (the in-place SAQ retry + rsync ``--partial`` resume owns recovery); a SAQ job-net
+    cancellation (``asyncio.CancelledError``) also reports nothing (SAQ owns whatever comes next).
     """
     payload = PushFilePayload.model_validate(kwargs)
     api: PhazeAgentClient = ctx["api_client"]
@@ -286,21 +261,13 @@ async def push_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
             argv = _build_rsync_argv(cfg, payload, key_path=str(key_path), known_hosts_path=str(known_hosts_path), source_path=source_path)
 
-            # phaze-2qpn: size-derived total wall-clock budget so a healthy long transfer is never killed.
-            # rsync's --timeout (I/O inactivity) is the primary stall kill; this outer guard only reaps a
-            # genuine wedge. A failed stat (rare -- the source is on the local mount) falls back to 0, i.e.
-            # the small-file floor, so we never build a shorter-than-default budget from a missing size.
-            # phaze-2yjf: off-loaded -- same class as the s3_upload.py open() fix. original_path is the
-            # media mount (typically NFS/SMB), so a plain on-loop .stat() can block the event loop (and
-            # the Phase-46 liveness heartbeat with it) for the duration of a stall, same as an on-loop read.
-            # phaze-piqai: this MUST run BEFORE the subprocess spawn below, not after. file_size has no
-            # data dependency on proc, and hoisting it here restores the zero-await invariant between
-            # create_subprocess_exec and the guarded proc.communicate() -- the ONLY region the WR-03
-            # comment above promises is safe from an unreaped SAQ cancellation. A SAQ job-net
-            # cancellation landing on this stat's await (a real risk: the comment above documents it can
-            # block for the duration of a media-mount stall, and a stall is exactly when the SAQ net
-            # timeout fires) bypasses the proc.kill()/proc.wait() reap entirely, leaking a running rsync
-            # child out from under the finally that shreds its SSH secrets.
+            # A failed stat falls back to 0, the small-file floor, so a missing size never shortens the
+            # budget. Off-loaded because the media mount is typically NFS/SMB and an on-loop .stat()
+            # would block the event loop, and the liveness heartbeat with it, for a whole stall
+            # (phaze-2yjf). It MUST run BEFORE the subprocess spawn (phaze-piqai): there must be no await
+            # between create_subprocess_exec and the guarded proc.communicate(), because a SAQ
+            # cancellation landing on an await there skips the proc.kill()/proc.wait() reap and leaks a
+            # running rsync child past the finally that shreds its SSH secrets.
             try:
                 file_size = (await asyncio.to_thread(Path(source_path).stat)).st_size
             except OSError:
@@ -317,7 +284,7 @@ async def push_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 )
             except FileNotFoundError as exc:
                 # rsync (or ssh) is not installed/on PATH. TERMINAL -- surface clearly and NEVER fall
-                # back to local analysis (T-50-no-fallback / CLOUDROUTE-02). Provisioned in Phase 51.
+                # back to local analysis (CLOUDROUTE-02).
                 missing = exc.filename or "rsync/ssh"
                 msg = f"push_file: required binary {missing!r} not found; cannot push (no local fallback)"
                 raise RuntimeError(msg) from exc
@@ -347,10 +314,8 @@ async def push_file(ctx: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         # in flight). SAQ owns the re-drive; no premature terminal report (mirrors upload_file_s3).
         raise
     except Exception as exc:
-        # phaze-c53x: report ONLY on the terminal attempt (SAQ has exhausted its retries), matching
-        # every sibling file-keyed task. A retryable attempt reports nothing -- the in-place SAQ retry
-        # (plus rsync --partial resume) is the recovery path, and a premature report here would let a
-        # transient rsync/ssh blip spill a file to local that the very next attempt would have pushed.
+        # Report ONLY on the terminal attempt: a premature report would let a transient rsync/ssh blip
+        # spill a file to local that the next attempt would have pushed (phaze-c53x).
         job = ctx.get("job")
         if job is not None and not job.retryable:
             # Best-effort: a failure delivering the FAILURE report must not mask the original error.

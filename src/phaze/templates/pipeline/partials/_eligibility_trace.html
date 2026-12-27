@@ -3,7 +3,9 @@
 
    Context (from routers/pipeline.eligibility_trace):
      * unavailable  -- truthy → the degrade line ("Trace unavailable this tick."); nothing else.
-     * verdict      -- "{Stage} — eligible (in the pending set)" | "{Stage} — NOT eligible".
+     * verdict      -- "{Stage}: {state} — eligible (in the pending set)" | "{Stage}: {state} — NOT eligible".
+                       {state} is the Files table's own word for the stage (phaze-1cbyn), so the two agree.
+     * state        -- the Files table's display bucket for this stage (data-trace-state).
      * eligible     -- bool; tints the verdict green (eligible) or amber (blocked).
      * conjuncts    -- ordered list of {question, ok (bool ✓/✕), phrase, blocker (bool)}.
 
@@ -16,7 +18,7 @@
 {% if unavailable %}
     <p class="text-muted ">Trace unavailable this tick.</p>
 {% else %}
-    <p class="font-semibold {{ 'text-ok ' if eligible else 'text-warn ' }}">{{ verdict }}</p>
+    <p class="font-semibold {{ 'text-ok ' if eligible else 'text-warn ' }}" data-trace-state="{{ state }}">{{ verdict }}</p>
     <ul class="mt-2 space-y-1 font-mono text-[13px]">
     {% for c in conjuncts %}
         <li class="flex items-baseline gap-2 {{ 'font-semibold text-gray-900 dark:text-gray-100' if c.blocker else 'text-muted ' }}">

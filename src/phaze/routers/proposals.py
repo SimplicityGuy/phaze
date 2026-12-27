@@ -43,6 +43,7 @@ from phaze.services.proposal_queries import (
     ProposalEditRefusedError,
     ProposalPendingConflictError,
     ProposalReviewToken,
+    ProposalSetAsideError,
     ProposalStaleWriteError,
     ProposalTransitionError,
     bulk_approve_selected_with_tokens,
@@ -63,6 +64,7 @@ from phaze.services.review_changes import (
     extension_change_for,
     proposal_reason,
     scan_root_text,
+    set_aside_note,
 )
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
@@ -115,6 +117,8 @@ async def _guarded_status_update(
     except ProposalPendingConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProposalStaleWriteError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProposalSetAsideError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -323,6 +327,13 @@ async def _diff_row_response(
     context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()))
     if collides:
         context["conflicts"] = [COLLISION_CONFLICT_MESSAGE]
+        context["show_approve"] = False
+    # phaze-hlvrl.5: a copy set aside on the Duplicates page after the page loaded answers as the page render shows it,
+    # set aside with its note and no control, whatever the action was (an undo, an edit, a repeated approve).
+    note = await set_aside_note(session, proposal)
+    if note is not None:
+        row_state = context["row_state"] = "set_aside"
+        context["set_aside"] = note
         context["show_approve"] = False
     template = "pipeline/partials/_diff_row.html"
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":

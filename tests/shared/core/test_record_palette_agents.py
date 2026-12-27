@@ -124,8 +124,8 @@ async def test_record_pending_approvals_defer_to_changes_review(  # type: ignore
     assert "1 decision needing review." in body
 
     # (2) The canonical queue link, with htmx wiring onto a container the shell really renders.
-    assert 'hx-get="/s/rename?status=needs_review"' in body
-    assert 'href="/s/rename?status=needs_review"' in body, "degrades to a plain link without htmx"
+    assert 'hx-get="/s/rename?status=needs_review&amp;q=' in body
+    assert 'href="/s/rename?status=needs_review&amp;q=' in body, "degrades to a plain link without htmx"
     assert 'hx-target="#stage-workspace"' in body, "shell.html:#stage-workspace is the stage container the rail swaps"
 
     # (3) No inline approval path. The proposal id is the load-bearing check: _diff_row builds every
@@ -145,7 +145,7 @@ async def test_record_pending_approvals_defer_to_changes_review(  # type: ignore
     assert r2.status_code == 200
     assert "needing review." not in r2.text, "no proposal needing review → no count"
     assert "No proposed changes awaiting review" in r2.text
-    assert "/s/rename?status=needs_review" not in r2.text, "nothing to review → no queue link"
+    assert "status=needs_review" not in r2.text, "nothing to review → no needs-review queue link"
 
 
 def test_history_sort_key_tolerates_mixed_tz_awareness() -> None:
@@ -230,10 +230,15 @@ async def test_cmdk_grouped_results(client: AsyncClient, seed_distinct_artists) 
     # Selectable rows are role="option"; group headers are role="presentation" (skipped by roving nav).
     assert 'role="option"' in body
     assert 'role="presentation"' in body
-    # Domain results share Files; route links and mutations have distinct groups.
-    for group in ("Navigate", "Files", "Commands"):
-        assert group in body
+    # Domain results share Files. phaze-ga13v: Navigate and Commands only list rows matching the query,
+    # so they are absent for 'bonobo' and present for an empty query.
+    assert "Files" in body
+    for group in ("Navigate", "Commands"):
+        assert group not in body
     assert ">Artists<" not in body
+    empty = (await client.get("/search/", headers={"HX-Request": "true"})).text
+    for group in ("Navigate", "Commands"):
+        assert group in empty
 
 
 @pytest.mark.asyncio
@@ -256,7 +261,7 @@ async def test_distinct_artists_query(session: AsyncSession, seed_distinct_artis
 async def test_cmdk_current_navigation_and_mutation_commands(client: AsyncClient, seed_distinct_artists) -> None:  # type: ignore[no-untyped-def]
     """RECORD-02: current route links and confirmed mutation commands replace the retired command set."""
     await seed_distinct_artists()
-    r = await client.get("/search/", params={"q": "bonobo"}, headers={"HX-Request": "true"})
+    r = await client.get("/search/", headers={"HX-Request": "true"})
     assert r.status_code == 200
     body = r.text
     for row_id in ("cmdk-nav-summary", "cmdk-nav-rename", "cmdk-nav-agents", "cmdk-cmd-analyze", "cmdk-cmd-metadata"):

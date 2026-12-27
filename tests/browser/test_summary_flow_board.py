@@ -41,7 +41,7 @@ _PROBE_JS = r"""
     const svg = board && board.querySelector('svg');
     const contrasts = [];
     if (svg && visible(svg)) {
-        for (const group of svg.querySelectorAll('g[data-flow-node]')) {
+        for (const group of svg.querySelectorAll('a[data-flow-node]')) {
             const fill = getComputedStyle(group.querySelector('rect')).fill;
             for (const label of group.querySelectorAll('text')) {
                 contrasts.push({node: group.dataset.flowNode, text: label.textContent.trim(), fg: getComputedStyle(label).fill, bg: fill, ratio: ratio(getComputedStyle(label).fill, fill)});
@@ -52,7 +52,7 @@ _PROBE_JS = r"""
     // would otherwise run across an edge or into the next node.
     const spills = [];
     if (svg && visible(svg)) {
-        for (const group of svg.querySelectorAll('g[data-flow-node]')) {
+        for (const group of svg.querySelectorAll('a[data-flow-node]')) {
             const box = group.querySelector('rect').getBBox();
             for (const label of group.querySelectorAll('text')) {
                 const t = label.getBBox();
@@ -62,11 +62,11 @@ _PROBE_JS = r"""
             }
         }
     }
-    const outlined = svg ? [...svg.querySelectorAll('g[data-bottleneck] rect')].map(r => ({
+    const outlined = svg ? [...svg.querySelectorAll('a[data-bottleneck] > rect:first-of-type')].map(r => ({
         node: r.parentElement.dataset.flowNode, width: getComputedStyle(r).strokeWidth,
     })) : [];
     const flowSection = document.querySelector('section[aria-labelledby="pipeline-flow-title"]');
-    const cards = [...flowSection.querySelectorAll('a[href="/s/metadata"], a[href="/s/analyze"], a[href="/s/propose"], a[href="/s/tracklist"]')];
+    const cards = [...flowSection.querySelectorAll('[data-flow-cards] a[href="/s/metadata"], [data-flow-cards] a[href="/s/analyze"], [data-flow-cards] a[href="/s/propose"], [data-flow-cards] a[href="/s/tracklist"]')];
     const text = document.querySelector('[data-flow-text]');
     const attention = document.querySelector('section[aria-labelledby="needs-attention-title"]');
     const topAttention = attention.querySelector('ol li h3');
@@ -76,13 +76,14 @@ _PROBE_JS = r"""
         boardVisible: visible(svg),
         boardRight: svg && visible(svg) ? Math.round(svg.getBoundingClientRect().right) : 0,
         viewport: doc.clientWidth,
-        nodeCount: svg ? svg.querySelectorAll('g[data-flow-node]').length : 0,
+        nodeCount: svg ? svg.querySelectorAll('a[data-flow-node]').length : 0,
         edgeCount: svg ? svg.querySelectorAll('path[data-flow-edge]').length : 0,
         contrasts,
         spills,
         outlined,
         cards: cards.map(a => ({visible: visible(a), text: a.innerText.replace(/\s+/g, ' ').trim(), right: Math.round(a.getBoundingClientRect().right)})),
         textItems: text ? [...text.querySelectorAll('li')].map(li => li.textContent.replace(/\s+/g, ' ').trim()) : [],
+        textDisplay: text ? getComputedStyle(text).display : null,
         textClipped: text ? getComputedStyle(text).clipPath !== 'none' || getComputedStyle(text).clip !== 'auto' : false,
         callout: (document.querySelector('[data-flow-bottleneck]') || {}).textContent || '',
         callVisible: visible(document.querySelector('[data-flow-bottleneck]')),
@@ -120,19 +121,22 @@ async def test_flow_board_holds_its_layout_values_and_contrast(viewport: str, th
         )
         expected_outline = [{"node": "Metadata", "width": "3px"}]
 
-    # The text equivalent: every node and edge, at every width, visually hidden.
-    assert len(probe["textItems"]) == 7 + 8, f"{where}: text equivalent has {probe['textItems']}"
+    # The text equivalent carries every node and edge; it is visually hidden, and shown to assistive technology
+    # only where the picture is (xl+), so each width announces the pipeline once.
+    assert len(probe["textItems"]) == 8, f"{where}: text equivalent has {probe['textItems']}"
     assert probe["textClipped"], f"{where}: the text equivalent is not visually hidden"
+    assert (probe["textDisplay"] == "none") is (viewport == "phone"), f"{where}: text list display={probe['textDisplay']}"
 
-    # The cards remain the links and carry complete values at every width.
-    assert probe["cards"] and all(card["visible"] for card in probe["cards"]), f"{where}: stage cards hidden: {probe['cards']}"
-    assert all(card["right"] <= probe["viewport"] + 1 for card in probe["cards"]), f"{where}: a stage card overflows: {probe['cards']}"
+    # Each width shows the pipeline once: the cards below xl (and then ONLY the cards), the picture from xl.
+    assert all(card["visible"] for card in probe["cards"]) is (viewport == "phone"), f"{where}: stage cards: {probe['cards']}"
+    assert probe["cards"], f"{where}: no stage cards in the DOM"
+    assert all(card["right"] <= probe["viewport"] + 1 for card in probe["cards"] if card["visible"]), f"{where}: a stage card overflows"
     assert any("/" in card["text"] for card in probe["cards"]), f"{where}: cards show no done/total values: {probe['cards']}"
 
     if viewport == "phone":
-        assert not probe["boardVisible"], f"{where}: the picture must give way to the card grid below md"
+        assert not probe["boardVisible"], f"{where}: the picture must give way to the card grid below xl"
     else:
-        assert probe["boardVisible"], f"{where}: the flow board is not visible at md+"
+        assert probe["boardVisible"], f"{where}: the flow board is not visible at xl+"
         assert probe["boardRight"] <= probe["viewport"], f"{where}: the board overruns the viewport"
         assert (probe["nodeCount"], probe["edgeCount"]) == (7, 8)
         assert probe["outlined"] == expected_outline, f"{where}: outlined {probe['outlined']}"

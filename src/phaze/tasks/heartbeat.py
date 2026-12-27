@@ -1,4 +1,4 @@
-"""Agent liveness heartbeat (Phase 29 D-07..D-10; Phase 46 background-task refactor).
+"""Agent liveness heartbeat (D-07..D-10).
 
 The heartbeat POSTs the agent's current state to the control plane so the
 liveness classifier keeps the agent ``alive``. It is built around a single
@@ -12,29 +12,24 @@ Reads from the SAQ ctx (populated by phaze.tasks.agent_worker.startup):
     - ctx["runtime_config_store"]: RuntimeConfigStore (phaze-mvq8z.9; absence degrades to
       "skip the config poll and omit effective_config" -- see ``_poll_runtime_config``)
 
-phaze-mvq8z.9 -- ADR-0019 (runtime config hot-reload) §14: a remote agent has no Postgres reachability of its own, so it
-cannot install the DB-override layer directly the way the api process and control worker do. Each
+A remote agent cannot reach Postgres, so it cannot install the DB-override layer the way the api
+process and control worker do (docs/design/0019-runtime-config-hot-reload.md §14, phaze-mvq8z.9). Each
 tick, ``send_heartbeat`` polls ``GET /api/internal/agent/config`` (``_poll_runtime_config``) and
 reloads the agent's LOCAL ``RuntimeConfigStore`` only when the returned digest changed, then rides
 that store's resolved snapshot on the SAME beat as ``HeartbeatRequest.effective_config`` (ADR §15)
 so an operator can see, per agent, what is ACTUALLY in force -- not merely what was last intended.
 
-Phase 46 — why a background task, not a SAQ CronJob:
-    The previous ``heartbeat_tick`` ran as a SAQ ``CronJob`` and so competed for
-    the same ``worker_max_jobs`` dispatch slots as multi-hour ``process_file``
-    analysis jobs. When all slots were saturated, the heartbeat could not get a
-    slot for ~50 min, blowing past the 300s DEAD threshold and marking a healthy
-    busy agent DEAD. ``process_file`` runs essentia in a dedicated child process
-    (Phase 101's exec'd-child model, ``services.analysis_exec``; formerly a pebble
-    ProcessPool prior to Phase 101), so the event loop is free — a plain asyncio
-    background task ticks reliably regardless of dispatch saturation. ``send_heartbeat`` is the single
-    implementation; ``_heartbeat_loop`` calls it every
-    ``AGENT_HEARTBEAT_INTERVAL_SECONDS``; ``heartbeat_tick`` remains a thin shim.
+Why a background task, never a SAQ CronJob: a CronJob competes for the same ``worker_max_jobs``
+dispatch slots as multi-hour ``process_file`` jobs, so on a saturated agent the beat waits past the
+300s DEAD threshold and a healthy busy agent reads DEAD. ``process_file`` runs essentia in a child
+process (``services.analysis_exec``), so the event loop stays free and a plain asyncio task ticks
+regardless of dispatch saturation. ``send_heartbeat`` is the single implementation;
+``_heartbeat_loop`` calls it every ``AGENT_HEARTBEAT_INTERVAL_SECONDS``; ``heartbeat_tick`` is a thin shim.
 
 Failure policy (D-09): catch AgentApiError, log WARNING, return. The loop fires
-again on the next tick. Mirrors Phase 28 D-16 fire-and-forget posture.
+again on the next tick.
 
-IMPORT-BOUNDARY INVARIANT (Phase 26 D-25, extended by Phase 29):
+IMPORT-BOUNDARY INVARIANT (D-25):
 this module MUST NOT transitively import phaze.database,
 phaze.tasks.session, or sqlalchemy.ext.asyncio. It runs inside the agent
 SAQ worker process which has no Postgres reachability. Enforced by
@@ -63,7 +58,14 @@ from phaze.runtime_config_agent import (
     poll_agent_runtime_config,
     rejection_backoff_ticks,
 )
-from phaze.schemas.agent_heartbeat import LAST_RELOAD_ERROR_MAX_LENGTH, EffectiveConfig, EffectiveConfigLastReload, HeartbeatRequest
+from phaze.schemas.agent_heartbeat import (
+    LAST_RELOAD_ERROR_MAX_LENGTH,
+    OPTIONAL_CAPABILITIES,
+    EffectiveConfig,
+    EffectiveConfigLastReload,
+    HeartbeatRequest,
+)
+from phaze.services.agent_capabilities import execute_lane
 from phaze.services.agent_client import AgentApiClientError, AgentApiError
 
 
@@ -77,7 +79,7 @@ Deliberately a SEPARATE constant from ``AGENT_HEARTBEAT_INTERVAL_SECONDS`` rathe
 reusing it inline, even though it takes the same default. Cadence ("how often do we
 beat") and deadline ("how long may one beat take") are different concerns: tuning the
 cadence -- or patching it to 0 to make a test fast -- must never silently disable the
-hang protection this bead exists to add.
+hang protection.
 """
 
 QUEUE_INFO_TIMEOUT_SECONDS = 5.0
@@ -94,7 +96,7 @@ CONFIG_POLL_TIMEOUT_SECONDS = DEFAULT_CONFIG_POLL_TIMEOUT_SECONDS
 
 Same shape as ``QUEUE_INFO_TIMEOUT_SECONDS`` and for the same reason: the poll runs inside
 ``send_heartbeat`` BEFORE the POST, under the one per-beat ``BEAT_TIMEOUT_SECONDS``, so without its
-own bound a GET that hangs had the whole beat cancelled before the POST that keeps the agent alive.
+own bound a GET that hangs gets the whole beat cancelled before the POST that keeps the agent alive.
 The client makes this call as a single attempt (``PhazeAgentClient.get_config``); a missed poll is
 simply retried on the next tick.
 """
@@ -106,9 +108,8 @@ RUNTIME_CONFIG_REJECT_BACKOFF_MAX_TICKS = DEFAULT_REJECT_BACKOFF_MAX_TICKS
 HEARTBEAT_INFO_LOG_EVERY = 20
 """Emit one INFO every Nth beat (phaze-kaf2).
 
-Success was DEBUG-only, so a frozen loop and a healthy loop produced byte-identical
-logs (nothing) -- during the 2026-07-18 nox incident there was no way to tell them
-apart. At the 30s cadence this is ~1 line / 10 min: readable, not a flood.
+Success logs at DEBUG, so without this a frozen loop and a healthy loop log the same
+thing (nothing) and cannot be told apart. At the 30s cadence this is ~1 line / 10 min.
 """
 
 
@@ -138,7 +139,7 @@ async def _probe_broker_for_queued_jobs(ctx: dict[str, Any]) -> int:
 
     Every failure yields depth 0 and never raises -- a broker blip must not crash the heartbeat.
 
-    Pitfall 8: ctx["queue"] is NOT a valid key -- SAQ exposes the Queue on the Worker instance
+    ctx["queue"] is NOT a valid key -- SAQ exposes the Queue on the Worker instance
     only. The Worker may not be attached yet when the loop first ticks; that is a startup race,
     not evidence the broker is unreachable, so it counts NO probe failure -- nothing was probed.
     """
@@ -146,16 +147,14 @@ async def _probe_broker_for_queued_jobs(ctx: dict[str, Any]) -> int:
     if worker is None:
         return 0
     try:
-        # phaze-kaf2: `queue.info()` is UNBOUNDED without this deadline. A hung psycopg
-        # pool acquire/query blocks here forever; the except-Exception below only fires
-        # on a RAISE, never on a hang, so the beat silently never completes and the agent
-        # is classified DEAD while still processing jobs.
+        # `queue.info()` is UNBOUNDED without this deadline (phaze-kaf2): a hung psycopg pool
+        # acquire blocks forever, the except below fires only on a RAISE, and the agent is
+        # classified DEAD while still processing jobs.
         info = await asyncio.wait_for(worker.queue.info(), timeout=QUEUE_INFO_TIMEOUT_SECONDS)
         queue_depth = int(info.get("queued", 0))
         ctx["_broker_probe_failures"] = 0
     except TimeoutError:
-        # Distinct from the generic failure below: a HANG is the phaze-kaf2 signature and
-        # an operator needs to see it named, not folded into "queue.info() failed".
+        # Named separately from the generic failure below so an operator can see a HANG.
         logger.warning("heartbeat: queue.info() timed out after %.1fs; defaulting depth to 0", QUEUE_INFO_TIMEOUT_SECONDS)
         ctx["_broker_probe_failures"] = ctx.get("_broker_probe_failures", 0) + 1
         return 0
@@ -229,14 +228,13 @@ async def send_heartbeat(ctx: dict[str, Any]) -> None:
       (phaze-xuec1): see below.
     * AgentApiError (any subclass) -> WARNING, return; the loop retries next tick.
 
-    phaze-xuec1 -- liveness must reflect the ability to CONSUME the queue, not just that
-    the process can reach the control-plane API. The 2026-08-08 nox incident: the
-    heartbeat POST is independent HTTP traffic and kept succeeding every 30s for 1h41m
-    while the worker's psycopg3 broker pool was unusable and it dequeued nothing.
-    ``queue.info()`` exercises that SAME pool ``_dequeue()`` needs, so this function now
-    tracks consecutive probe failures in ``ctx["_broker_probe_failures"]`` (reset to 0 on
-    any success) and, once the count reaches ``AGENT_BROKER_UNHEALTHY_BEATS``, WITHHOLDS
-    the POST entirely instead of reporting the agent alive -- ``last_seen_at`` goes stale
+    Liveness must reflect the ability to CONSUME the queue, not just that the process can
+    reach the control-plane API (phaze-xuec1): the POST is independent HTTP traffic and keeps
+    succeeding while a broken psycopg3 broker pool dequeues nothing. ``queue.info()``
+    exercises that SAME pool ``_dequeue()`` needs, so this function tracks consecutive probe
+    failures in ``ctx["_broker_probe_failures"]`` (reset to 0 on any success) and, once the
+    count reaches ``AGENT_BROKER_UNHEALTHY_BEATS``, WITHHOLDS the POST entirely instead of
+    reporting the agent alive -- ``last_seen_at`` goes stale
     and the EXISTING ``phaze.services.agent_liveness.classify`` thresholds degrade the
     agent through stale -> dead exactly as if the process had died. If the pool never
     recovers, ``AGENT_BROKER_EXIT_BEATS`` later the worker terminates itself loudly
@@ -286,20 +284,24 @@ async def send_heartbeat(ctx: dict[str, Any]) -> None:
         effective_config=_build_effective_config(runtime_config_store) if runtime_config_store is not None else None,
         selected_cue_v1=True if ctx.get("agent_lane") in {None, "meta"} else None,
         cue_write_log_v1=True if ctx.get("agent_lane") in {None, "meta"} else None,
+        # phaze-xxmru: this build re-checks each proposal's claim before moving its file, so the lane that
+        # runs execute jobs says so; the controller sends execute jobs only to an agent whose lane does.
+        execute_claim_v1=True if ctx.get("agent_lane") in {None, execute_lane()} else None,
     )
+    optional_fields = ("effective_config", *OPTIONAL_CAPABILITIES)
     try:
         try:
             await client.heartbeat(payload)
         except AgentApiClientError:
-            if payload.effective_config is None and payload.selected_cue_v1 is None and payload.cue_write_log_v1 is None:
+            if all(getattr(payload, field) is None for field in optional_fields):
                 raise
             # phaze-mvq8z.20: a control plane older than `effective_config` 422s every beat that
             # carries it, and agents may upgrade first. The snapshot is optional; liveness is not --
             # so re-send the core beat without it. Tried again with the snapshot on every tick, so
             # the panel fills in by itself once the control plane catches up.
             logger.warning("heartbeat: control plane rejected effective_config; re-sending the beat without it")
-            await client.heartbeat(payload.model_copy(update={"effective_config": None, "selected_cue_v1": None, "cue_write_log_v1": None}))
-        # DEBUG only by design (PR3): the 30s cadence fires constantly, so an INFO
+            await client.heartbeat(payload.model_copy(update=dict.fromkeys(optional_fields)))
+        # DEBUG only by design: the 30s cadence fires constantly, so an INFO
         # here would flood operational logs -- heartbeat liveness lives at DEBUG.
         logger.debug("heartbeat sent", agent=identity.agent_id, queue_depth=queue_depth)
     except AgentApiError as exc:
@@ -309,17 +311,16 @@ async def send_heartbeat(ctx: dict[str, Any]) -> None:
 async def _heartbeat_loop(ctx: dict[str, Any]) -> None:
     """Background loop: POST a heartbeat every ``AGENT_HEARTBEAT_INTERVAL_SECONDS``.
 
-    Phase 46: launched as an asyncio task in the agent worker startup hook so the
-    heartbeat runs OUTSIDE the SAQ dispatch pool and cannot be starved by saturated
-    ``worker_max_jobs`` slots. Each iteration is wrapped so a single failed beat
-    never kills the loop (a dead loop = a silently DEAD agent);
-    ``asyncio.CancelledError`` is re-raised so shutdown can cancel + await cleanly.
+    Launched as an asyncio task in the agent worker startup hook so the heartbeat runs
+    OUTSIDE the SAQ dispatch pool and cannot be starved by saturated ``worker_max_jobs`` slots.
+    Each iteration is wrapped so a single failed beat never kills the loop (a dead loop = a
+    silently DEAD agent); ``asyncio.CancelledError`` is re-raised so shutdown can cancel + await
+    cleanly.
 
-    phaze-kaf2 -- the try/except above catches RAISES, not HANGS. An ``await`` that never
-    returns is not an exception, so before the per-iteration deadline below a single
-    wedged await froze liveness permanently with zero log evidence while the worker kept
-    processing jobs. ``asyncio.wait_for`` bounds every beat: a hung one is cancelled,
-    named in the log, and the NEXT tick still fires.
+    The try/except catches RAISES, not HANGS: without the per-iteration deadline one wedged
+    await freezes liveness permanently with no log evidence while the worker keeps processing
+    jobs (phaze-kaf2). ``asyncio.wait_for`` bounds every beat: a hung one is cancelled, named
+    in the log, and the NEXT tick still fires.
     """
     beats = 0
     while True:
@@ -328,8 +329,7 @@ async def _heartbeat_loop(ctx: dict[str, Any]) -> None:
         except asyncio.CancelledError:
             raise
         except TimeoutError:
-            # The phaze-kaf2 failure mode, now survivable and visible. WARNING (not DEBUG):
-            # silence is exactly what made the original incident unreadable.
+            # WARNING, not DEBUG: a silent hang is unreadable.
             logger.warning("heartbeat timed out after %ss; cancelled, continuing", BEAT_TIMEOUT_SECONDS)
         except Exception:
             # One bad iteration must not kill the loop -- log and keep ticking.
@@ -348,10 +348,9 @@ async def _config_poll_loop(ctx: dict[str, Any]) -> None:
     """Background loop: the runtime-config poll alone, for a worker that sends no heartbeat (phaze-mvq8z.21).
 
     ``PHAZE_AGENT_HEARTBEAT=false`` exists to stop a worker REPORTING liveness (one authoritative
-    ``last_seen`` per agent), not to stop it RECEIVING configuration -- but ``send_heartbeat`` was
-    the only caller of :func:`_poll_runtime_config`, so a heartbeat-disabled worker that still runs
-    jobs (the worker-drain all-mode worker runs ``process_file``) never saw an admin override. This
-    loop runs the SAME single-attempt, individually bounded poll on the SAME cadence, decoupled
+    ``last_seen`` per agent), not to stop it RECEIVING configuration: a heartbeat-disabled worker
+    that still runs jobs (the worker-drain all-mode worker runs ``process_file``) must still see an
+    admin override. This loop runs the SAME single-attempt, individually bounded poll on the SAME cadence, decoupled
     from the POST. It does not report ``effective_config``: that rides a heartbeat, and this worker
     sends none.
 
@@ -373,7 +372,7 @@ async def _config_poll_loop(ctx: dict[str, Any]) -> None:
 async def heartbeat_tick(ctx: dict[str, Any]) -> None:
     """Back-compat shim: a directly-callable wrapper delegating to send_heartbeat.
 
-    Retained for the documented public surface and the existing direct-call tests;
-    it is no longer registered as a SAQ function or CronJob (Phase 46).
+    Kept for the documented public surface and the direct-call tests; it is never registered
+    as a SAQ function or CronJob (see the module docstring).
     """
     await send_heartbeat(ctx)

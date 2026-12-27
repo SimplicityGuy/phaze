@@ -63,6 +63,7 @@ from phaze.enums.stage import Stage
 from phaze.models.agent import Agent
 from phaze.models.deployment import Deployment
 from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract, SortState
+from phaze.services.agent_capabilities import agent_versions
 from phaze.services.agent_liveness import ComputeLane, classify, derive_compute_lane_identities, get_compute_lane_running_jobs
 from phaze.services.pg_text import contains_pg_invalid_chars
 from phaze.services.pipeline import _agent_stage_buckets, get_agent_lane_depths, get_agent_recent_scans
@@ -265,6 +266,8 @@ class TableRow:
         last_seen: ``agent.last_seen_at``, or ``None`` for a lane (no heartbeat concept at all — always
             renders as an em-dash, never the "never" a ``None`` agent value would render).
         scan_roots: ``len(agent.scan_roots)``, or ``None`` for a lane (renders as an em-dash).
+        versions: Every distinct ``agent_version`` the agent's lanes last reported (phaze-xxmru), so a
+            half-finished rollout shows both images; empty for a lane or an agent that never reported.
         detail_url: The ``hx-get`` target for the expanded row's body slot.
         selection_param: The query-string param this row's selection travels under — ``"agent"`` or
             ``"clane"`` — so the two channels stay disjoint exactly as the pre-merge two-panel page
@@ -288,6 +291,7 @@ class TableRow:
     selection_param: Literal["agent", "clane"]
     secondary_id: str | None = None
     selected: bool = False
+    versions: tuple[str, ...] = ()
 
     @property
     def trigger_id(self) -> str:
@@ -414,6 +418,7 @@ def _agent_table_row(agent: Agent, *, selected_agent: str | None) -> TableRow:
         selection_param="agent",
         secondary_id=agent.id,
         selected=selected_agent == agent.id,
+        versions=tuple(agent_versions(agent.last_status)),
     )
 
 

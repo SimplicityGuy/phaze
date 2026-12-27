@@ -13,8 +13,10 @@ Exports:
   ``dict[str, list[ExecuteBatchProposalItem]]``. Read-only: the Execute preflight's
   view of what the next dispatch would claim.
 - :func:`get_approved_dispatch_selection` -- that read, plus the approved rows the dispatch leaves
-  unclaimed, plus the selection's ``version`` (phaze-np6nr): a digest of every row and what the
-  dispatch would do with it, which the Execute confirm dialog posts back.
+  unclaimed: a destination that breaks a rule (phaze-1o8sm), an agent that has not reported the
+  pre-move claim check (phaze-xxmru, :mod:`phaze.services.agent_capabilities`), or a copy set aside
+  on the Duplicates page (phaze-lolyg); plus the selection's ``version`` (phaze-np6nr): a digest of
+  every row and what the dispatch would do with it, which the Execute confirm dialog posts back.
 - :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
   ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
   ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
@@ -42,12 +44,13 @@ not unique, so without it a tied block orders arbitrarily (heap order).
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 import hashlib
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
-from sqlalchemy import ARRAY, CursorResult, bindparam, exists, func, select, update
+from sqlalchemy import ARRAY, CursorResult, String, bindparam, exists, func, select, update
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import DBAPIError
 import structlog
@@ -56,7 +59,9 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
+from phaze.services.agent_capabilities import execute_capable_agent_ids
 from phaze.services.destination_validation import DestinationViolation, source_name_of, validate_proposed_destination
+from phaze.services.stage_status import dedup_resolved_clause
 
 
 if TYPE_CHECKING:
@@ -103,7 +108,8 @@ async def get_approved_proposals_grouped_by_agent(
     warning that ``created_at`` is NOT itself a valid tiebreaker in phaze.
 
     Returns an empty dict when (a) no proposals are ``APPROVED`` OR (b) every
-    approved proposal's Agent is revoked.
+    approved proposal's Agent is revoked OR (c) none of their agents has reported the
+    pre-move claim check (phaze-xxmru) -- the claim's own population, row for row.
     """
     return (await get_approved_dispatch_selection(session)).groups
 
@@ -113,6 +119,10 @@ class DispatchSelection(NamedTuple):
 
     ``groups`` is what it would claim, per agent. ``invalid`` is every row it would leave unclaimed
     because the destination breaks a name or folder rule, with the rules broken (phaze-1o8sm).
+    ``awaiting_upgrade`` counts, per agent, the rows it would leave unclaimed because that agent has not
+    reported the pre-move claim check (phaze-xxmru). ``set_aside`` is every row it would leave unclaimed
+    because its copy was set aside on the Duplicates page (phaze-lolyg). Each row is in exactly one of
+    the four; :func:`_row_outcome` decides which.
     ``version`` is the digest of all of it (:func:`_selection_version`, phaze-np6nr): the Execute
     confirm dialog posts it back, and :func:`claim_listed_selection` claims only while it still holds.
 
@@ -121,10 +131,12 @@ class DispatchSelection(NamedTuple):
 
     groups: dict[str, list[ExecuteBatchProposalItem]]
     invalid: list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]
+    awaiting_upgrade: dict[str, int]
+    set_aside: list[ExecuteBatchProposalItem]
     version: str
 
 
-RowOutcome = Literal["claim", "invalid"]
+RowOutcome = Literal["claim", "invalid", "awaiting_upgrade", "set_aside"]
 """What the next dispatch does with one approved row. :func:`_row_outcome` is the one place that decides it.
 
 phaze-np6nr: the outcome is part of each row's entry in the selection ``version``, so a row that moves
@@ -134,7 +146,7 @@ here, its branch in :func:`_row_outcome`, and its :class:`DispatchSelection` fie
 ``tests/review/services/test_execute_selection_version.py`` fails while a field has no tag.
 """
 
-OUTCOME_FIELDS: dict[str, RowOutcome] = {"groups": "claim", "invalid": "invalid"}
+OUTCOME_FIELDS: dict[str, RowOutcome] = {"groups": "claim", "invalid": "invalid", "awaiting_upgrade": "awaiting_upgrade", "set_aside": "set_aside"}
 """Each :class:`DispatchSelection` outcome field and the tag its rows carry in the version."""
 
 
@@ -143,8 +155,17 @@ class _RowOutcome(NamedTuple):
     violations: tuple[DestinationViolation, ...]
 
 
-def _row_outcome(row: _DispatchRow) -> _RowOutcome:
-    """What the next dispatch does with ``row``: claim it, or leave it unclaimed and why. The single classifier."""
+def _row_outcome(row: _DispatchRow, *, set_aside: bool = False, capable: Collection[str] | None = None) -> _RowOutcome:
+    """What the next dispatch does with ``row``: claim it, or leave it unclaimed and why. The single classifier.
+
+    The claim's own predicates, in the order the preflight reports them: a set-aside copy (phaze-lolyg) first,
+    then an agent that has not reported the claim check (phaze-xxmru), then a destination that breaks a rule.
+    ``capable=None`` treats every agent as capable.
+    """
+    if set_aside:
+        return _RowOutcome("set_aside", ())
+    if capable is not None and row.agent_id not in capable:
+        return _RowOutcome("awaiting_upgrade", ())
     violations = _row_violations(row)
     return _RowOutcome("invalid" if violations else "claim", violations)
 
@@ -187,10 +208,11 @@ def _selection_version(entries: Iterable[tuple[_RowOutcome, _DispatchRow, dateti
 async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool = False) -> DispatchSelection:
     """The approved rows the next dispatch would claim, plus the approved rows it would leave unclaimed (phaze-1o8sm).
 
-    One read, one classifier (:func:`_row_outcome`, built on the predicate the claim applies), so the
-    Execute confirm dialog's list and the dispatch cannot disagree about which rows move. ``invalid``
-    is every approved row on a non-revoked agent whose destination breaks a name or folder rule, with
-    the rules it breaks, in the same order as ``groups``.
+    One read, one classifier (:func:`_row_outcome`, built on the claim's own predicates: the set-aside
+    marker, :func:`~phaze.services.agent_capabilities.execute_capable_agent_ids` and :func:`_row_violations`),
+    so the Execute confirm dialog's list and the dispatch cannot disagree about which rows move. ``invalid``
+    is every approved row on a capable, non-revoked agent whose destination breaks a name or folder rule,
+    with the rules it breaks, in the same order as ``groups``.
 
     ``lock=True`` (phaze-np6nr) reads the same rows ``FOR UPDATE OF proposals``, in the same order, so
     no approve, undo, edit or reject can change one of them before this transaction ends. Only
@@ -198,7 +220,10 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
 
     An approved row on a REVOKED agent is not in the selection and not in its version: it never moves
     and the dialog only counts it, so a change among those rows runs the listed batch as it was shown.
+    Set-aside and awaiting-upgrade rows ARE in the version, each under its own tag: the dialog names
+    both, so a copy set aside or undone, or an agent upgraded, after the page rendered refuses the click.
     """
+    capable = await execute_capable_agent_ids(session)
     # Plain columns, never the whole proposal row: its stored ``context_used`` is most of a row's bytes and nothing here reads it.
     stmt = (
         select(
@@ -211,6 +236,8 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
             FileRecord.current_path,
             FileRecord.sha256_hash,
             Agent.scan_roots,
+            # phaze-lolyg: the claim's own predicate (``~dedup_resolved_clause()``), read for the preflight.
+            dedup_resolved_clause().label("set_aside"),
         )
         .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
@@ -229,13 +256,20 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
             _DispatchRow(row.id, row.proposed_path, row.proposed_filename, row.file_id, row.agent_id, row.current_path, row.sha256_hash),
             row.updated_at,
             row.scan_roots or [],
+            bool(row.set_aside),
         )
         for row in result.all()
     ]
-    classified = [(_row_outcome(row), row, updated_at, scan_roots) for row, updated_at, scan_roots in read]
+    classified = [(_row_outcome(row, set_aside=marked, capable=capable), row, updated_at, scan_roots) for row, updated_at, scan_roots, marked in read]
+    awaiting_upgrade: dict[str, int] = defaultdict(int)
+    for outcome, row, _at, _roots in classified:
+        if outcome.tag == "awaiting_upgrade":
+            awaiting_upgrade[row.agent_id] += 1
     return DispatchSelection(
         groups=_group_items(row for outcome, row, _at, _roots in classified if outcome.tag == "claim"),
         invalid=[(_wire_item(row), outcome.violations) for outcome, row, _at, _roots in classified if outcome.tag == "invalid"],
+        awaiting_upgrade=dict(awaiting_upgrade),
+        set_aside=[_wire_item(row) for outcome, row, _at, _roots in classified if outcome.tag == "set_aside"],
         version=_selection_version(classified),
     )
 
@@ -252,9 +286,57 @@ class _DispatchRow(NamedTuple):
     sha256_hash: str
 
 
+def _destination_violations(proposed_filename: str, proposed_path: str | None, current_path: str) -> tuple[DestinationViolation, ...]:
+    """The name or folder rules one stored destination breaks. The single rule call every dispatch read shares."""
+    return validate_proposed_destination(proposed_filename, proposed_path, source_name_of(current_path))
+
+
 def _row_violations(row: _DispatchRow) -> tuple[DestinationViolation, ...]:
     """The name or folder rules one approved row breaks (phaze-vecbf). Such a row is never dispatched."""
-    return validate_proposed_destination(row.proposed_filename, row.proposed_path, source_name_of(row.current_path))
+    return _destination_violations(row.proposed_filename, row.proposed_path, row.current_path)
+
+
+# Rows between two hand-backs of the event loop while counting (the rules are pure Python, about 80 ms per 10,000 rows).
+_YIELD_EVERY = 500
+
+
+class ReadyCandidates(NamedTuple):
+    """What the rail's ready count needs from the database: the approved rows' four columns and the agents that may receive work."""
+
+    rows: list[tuple[str, str, str | None, str]]
+    capable: frozenset[str]
+
+
+async def read_ready_candidates(session: AsyncSession) -> ReadyCandidates:
+    """Read, as plain columns, every approved proposal on a non-revoked agent (phaze-ejxke). Reads only; ends with the fetch.
+
+    Never the full proposal row with its stored ``context_used``: that is what made the Execute page's own read cost
+    about four times as much with 10,000 approved rows.
+    """
+    capable = await execute_capable_agent_ids(session)
+    stmt = (
+        select(FileRecord.agent_id, RenameProposal.proposed_filename, RenameProposal.proposed_path, FileRecord.current_path)
+        .select_from(RenameProposal)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause())
+    )
+    return ReadyCandidates([(a, f, p, c) for a, f, p, c in (await session.execute(stmt)).all()], capable)
+
+
+async def count_ready(candidates: ReadyCandidates) -> int:
+    """How many of ``candidates`` the next dispatch would send: capable agent, destination breaking no rule.
+
+    Needs no session, so a caller can release its connection first. It hands the event loop back every
+    ``_YIELD_EVERY`` rows, because the rules are pure Python.
+    """
+    ready = 0
+    for index, (agent_id, proposed_filename, proposed_path, current_path) in enumerate(candidates.rows):
+        if agent_id in candidates.capable and not _destination_violations(proposed_filename, proposed_path, current_path):
+            ready += 1
+        if index % _YIELD_EVERY == _YIELD_EVERY - 1:
+            await asyncio.sleep(0)
+    return ready
 
 
 def _log_refused(batch_id: uuid.UUID, refused: dict[uuid.UUID, tuple[DestinationViolation, ...]]) -> None:
@@ -280,6 +362,8 @@ async def _invalid_approved_ids(session: AsyncSession) -> dict[uuid.UUID, tuple[
         .where(
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
             Agent.revoked_at.is_(None),
+            # phaze-lolyg: a set-aside copy is refused by the claim itself, and reported once, as set aside.
+            ~dedup_resolved_clause(),
         )
     )
     invalid: dict[uuid.UUID, tuple[DestinationViolation, ...]] = {}
@@ -361,7 +445,16 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
     each one is logged with the rules it breaks. Approval already refuses such a row; this is the
     backstop for rows approved before the rules existed. The claimed rows are validated again, and
     one that fails (rewritten between the read and the claim) is put back inside this transaction.
+
+    phaze-lolyg: a row whose copy was set aside on the Duplicates page is left APPROVED and unclaimed;
+    its approval returns if the operator undoes the group there.
+
+    phaze-xxmru: a row whose agent has not reported the pre-move claim check
+    (:func:`~phaze.services.agent_capabilities.execute_capable_agent_ids`) is left APPROVED and unclaimed
+    too. Such an agent runs an image that would move a released or re-reviewed proposal's file, or its
+    execute lane has stopped beating; the Execute preflight names it from the same predicate.
     """
+    capable = await execute_capable_agent_ids(session)
     invalid = await _invalid_approved_ids(session)
     _log_refused(batch_id, invalid)
     stmt = (
@@ -370,8 +463,12 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             RenameProposal.file_id == FileRecord.id,
             FileRecord.agent_id == Agent.id,
             Agent.revoked_at.is_(None),
+            Agent.id == func.any(bindparam("execute_capable_agent_ids", value=sorted(capable), type_=ARRAY(String))),
             RenameProposal.status.in_([status.value for status in allowed_from(ProposalStatus.EXECUTING)]),
             ~(RenameProposal.id == func.any(bindparam("invalid_proposal_ids", value=list(invalid), type_=ARRAY(PGUUID(as_uuid=True))))),
+            # phaze-lolyg: a copy set aside on the Duplicates page is never claimed. It is a predicate of
+            # this UPDATE, so a copy set aside after the reads above is still left APPROVED and unclaimed.
+            ~dedup_resolved_clause(),
         )
         .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, exec_started_at=None, updated_at=func.now())
         .returning(

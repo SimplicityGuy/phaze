@@ -17,6 +17,11 @@ legacy `GET /pipeline/` 302-redirects there):
 - **[Removing fingerprint-era data](#removing-fingerprint-era-data)** — a
   one-time, manual, post-deployment cleanup of the retired `audfprint`/Panako sidecars' on-host
   volumes and published images. Not part of routine operation.
+- **[Back up before every apply](#back-up-before-every-apply)** — `just backup-db` before every
+  Execute, because once a file moves its original path exists only in Postgres.
+- **[Restore a backup](#restore-a-backup)** and **[After a restore](#after-a-restore)** —
+  `just restore-db`, what it does with the backup's unfinished jobs, and what to check before
+  executing anything again.
 - **[One-time exhaustive-analysis re-enqueue backfill](#one-time-exhaustive-analysis-re-enqueue-backfill)**
   — a one-time, manual, post-deployment re-enqueue of every file whose prior analysis was capped
   under the pre-exhaustive pipeline. Not part of routine operation.
@@ -792,6 +797,185 @@ A terminal result reduces the executing count and recomputes the oldest age on t
 minute sample; count and age become zero only when no executing rows remain. General rule:
 prove job absence and file state before retrying a filesystem operation; elapsed age is only a
 prompt to investigate, never a safe retry predicate.
+
+## Back up before every apply
+
+Once Execute moves or renames a file, its original path exists **only in Postgres**
+(`files.original_path`, `execution_log.source_path`). Nothing on disk records where a file came
+from, so a lost database cannot be rebuilt from the archive. **Run a backup before every Execute**,
+on the application server, from the repository checkout:
+
+```bash
+just backup-db
+# backup-db: OK backups/phaze_20261225T120000Z (12345678 bytes of dump)
+```
+
+- It runs `pg_dump` and `pg_dumpall --roles-only` **inside** the compose `postgres` container, so
+  the tools are always the server's own major version, PostgreSQL 18 and 19 alike.
+- It writes one new directory, `backups/<db>_<UTC time>/`: `database.dump` (custom format),
+  `roles.sql` (the cluster roles, `analytics_ro` included, which a plain dump omits), `MANIFEST`
+  and `SHA256SUMS`. It reads the whole dump back with `pg_restore` before it calls the backup good.
+- It never overwrites a backup. A failed or unreadable dump leaves nothing behind: the work happens
+  in a `.partial` directory that is removed on any failure. Only `backup-db: OK` means you have a
+  backup.
+- **The backup is sensitive.** `roles.sql` holds password hashes and the dump holds every real
+  archive path and name. The directory is created `0700` and its files `0600`; `backups/` is
+  ignored by git and kept out of the docker build context. Copy it off the host only to storage you
+  would trust with the database itself, and never to a shared or synced folder.
+  `PHAZE_BACKUP_DIR` writes somewhere other than `./backups`.
+- If it warns that archive-changing jobs were unfinished, an Execute, quarantine, tag write or CUE
+  write was still running. That backup is still usable, but a restore deletes that work (see
+  below), so prefer one taken when nothing is running.
+
+Old backups are never removed for you. Delete the ones you no longer need with `rm -r`.
+
+## Restore a backup
+
+A restore **replaces the whole database** with the backup. Everything recorded after the backup
+leaves the live database: moves, approvals, analysis results.
+
+1. **Stop every client of the database, and leave `postgres` and `redis` running.** Do not use
+   `just down` here: it removes the postgres container too, and restore runs its tools inside that
+   container, so it stops with `could not read POSTGRES_USER from the postgres container`. It also
+   removes Valkey, which [After a restore](#after-a-restore) step 5 reads.
+
+   ```bash
+   docker compose -f docker-compose.yml stop api worker
+   ```
+
+   Then stop every file-server agent stack (`just down-agent` / `just down-cloud-agent` on those
+   hosts). Agents connect to Postgres directly as the SAQ broker. Restore refuses while any session
+   is connected and names them.
+2. **Restore**, then type the database name when asked (or pass it as the second argument):
+
+   ```bash
+   just restore-db backups/phaze_20261225T120000Z
+   ```
+
+   It refuses without that confirmation, with any session connected, or when the backup's
+   checksums or dump do not read back.
+3. **Read what it printed**, then work through [After a restore](#after-a-restore) **before starting
+   the stack again**.
+
+**If postgres is not running** (a fresh host, or after `just down`), start only postgres before the
+restore. `--wait` returns once its healthcheck passes:
+
+```bash
+docker compose -f docker-compose.yml up -d --wait postgres
+```
+
+Start Valkey as well, because [After a restore](#after-a-restore) step 5 reads it:
+
+```bash
+docker compose -f docker-compose.yml up -d --wait redis
+```
+
+Start the rest of the stack only after the restore, at [After a restore](#after-a-restore) step 7.
+
+What it does, in order, with the live database untouched until the last step:
+
+1. Creates the cluster roles from the backup that this server **does not have yet**, with their
+   attributes, passwords and settings, and names each one and whether it can log in. A role that
+   already exists, `analytics_ro` and the superuser included, is left exactly as it is; its password
+   is never overwritten. If the restore fails later, the roles it created are dropped again.
+   It refuses a backup whose `roles.sql` is not one whole statement per line (a role setting holding
+   a newline, which an ordinary role can set for itself), because such a line could carry a
+   statement past the filter to run as the superuser. `backup-db` warns about this when it writes one.
+2. Restores the dump into a new side database that nothing connects to.
+3. In that side database, in one transaction, removes the backup's unfinished archive-changing work
+   (the table below), and prints each count by kind. In the same transaction it takes the agents'
+   credentials from the **live** database, because a backup would bring back a token rotated or an
+   agent revoked since: each agent gets the live token hash and keeps any live revocation, and an
+   agent the live database no longer has is revoked and named. Revocation trusts the live database
+   only when it holds at least one of the backup's own agent rows: the same id, created at the same
+   moment. One that is new, empty or rebuilt (the volume was lost, phaze started and migrated,
+   perhaps a host was registered again, even under its old id) revokes no agent. An agent registered
+   again under its old id still gets its new token, which its host now holds, and like a fresh host
+   restore lists the restored agents that can still log in.
+4. Swaps the names in one transaction: the live database becomes `<db>_pre_restore_<UTC time>` and
+   the side database becomes `<db>`. Postgres refuses to rename a database that anyone is connected
+   to, so a client that connected late still stops the swap. On any failure the side database is
+   dropped and the live database is exactly as it was.
+
+**The replaced database is kept**, as `<db>_pre_restore_<UTC time>`, so you can compare against it
+or go back. It uses as much disk as the database did. Once you are satisfied with the restore, drop
+it (restore prints the exact command):
+
+```bash
+docker compose exec postgres dropdb -U phaze phaze_pre_restore_20261226_093000
+```
+
+### What restore does with the backup's queued jobs
+
+The SAQ queue lives in the same database, so a backup also holds the jobs that were queued or
+running when it was taken, and the `scheduling_ledger` rows that
+`recover_orphaned_work` replays when the controller starts. The ledger is restored to its old state
+too, so the ledger's replay safety cannot be relied on against an old picture of the archive.
+**Restore therefore removes every unfinished job that changes the archive, and its ledger row.**
+Queue again only what is still wanted, after checking the files.
+
+| Job | What it changes | What restore does |
+|---|---|---|
+| `execute_approved_batch` | moves and renames files | deletes the job. It has no ledger row; its proposals stay `executing` until the batch reconciler returns them to approved. It never executes them |
+| `quarantine_companion` | moves a junk companion file into quarantine | deletes the job and its ledger row. The review stays `executing`; restore prints how many, and [Junk-review rows stuck in executing](#junk-review-rows-stuck-in-executing) is the procedure |
+| `write_file_tags` | writes tags into the audio file | deletes the job and its ledger row, and closes the `queued` tag write as `failed`, saying why. A queued row would refuse every new tag write for that file |
+| `write_cue_sheet` | writes a `.cue` file beside the audio | the same as tag writes. A queued row would refuse every new CUE write for that file |
+
+Every other job only reads files or copies them off the host (analysis, metadata, scans, the cloud
+uploads) and is left for the existing recovery to finish. Nothing retries a `failed` tag or CUE write
+on its own: both are written again only from the UI.
+
+## After a restore
+
+The database now describes the archive **as it was at backup time**. Anything that happened after
+the backup is on disk but not in the database. Before you execute anything:
+
+1. **List what changed on disk since the backup**, from the kept database (the backup time is
+   `created_utc` in the backup's `MANIFEST`):
+
+   ```bash
+   docker compose exec postgres psql -U phaze -d phaze_pre_restore_20261226_093000 -c "
+     SELECT executed_at, status, source_path, destination_path FROM execution_log
+     WHERE executed_at > '2026-12-25 12:00:00+00' ORDER BY executed_at;"
+   ```
+
+   Each `completed` row is a file that moved after the backup. The restored database still shows
+   it at its source path, and its proposal may still show as **approved**. Reject or leave those
+   proposals; do not execute them again. The same check applies to `tag_write_log`,
+   `cue_write_log` and `companion_junk_review` rows newer than the backup.
+2. **If an Execute does run on such a proposal**, the move engine finds no file at the source,
+   moves nothing, and marks the proposal **failed** with the reason
+   (`tests/review/tasks/test_execution_cancel_real_task.py::test_a_retried_move_whose_source_is_already_gone_ends_failed_visibly`,
+   `tests/review/tasks/test_execution_batch_orchestration.py::test_execute_approved_batch_tolerates_patch_failed_log_failure`).
+   That is safe, but noisy; step 1 avoids it.
+3. **A closed tag or CUE write may already have reached the file.** The agent may have written it
+   after the backup was taken. Check the file's tags or its `.cue` file before writing again.
+4. **Junk reviews left executing**: follow
+   [Junk-review rows stuck in executing](#junk-review-rows-stuck-in-executing). Prove where the
+   file is before resetting anything.
+5. **Check that no Execute dispatch is still held in Valkey**, which a restore does not touch. Valkey
+   must be running: [Restore a backup](#restore-a-backup) step 1 leaves it up, and after `just down`
+   start it as shown there:
+   `docker compose exec redis redis-cli --no-auth-warning -a "$REDIS_PASSWORD" GET execdispatch:active`
+   should print `(nil)`, as in [deployment.md → The `redis` service runs Valkey](deployment.md#the-redis-service-runs-valkey).
+6. **Check the agents and roles** in what restore printed, before you start the stack.
+   - An agent registered after the backup is not in the restored database: register it again
+     ([deployment.md → Step 3](deployment.md#step-3--register-an-agent-and-mint-a-token)) and give
+     its host the new token.
+   - An agent restore revoked, or one you revoked yourself, that should have access again: if its
+     host still holds the token it had at backup time, clear the revocation,
+
+     ```bash
+     docker compose exec postgres psql -U phaze -d phaze -c "UPDATE agents SET revoked_at = NULL WHERE id = '<agent-id>'"
+     ```
+
+     otherwise register it again under a new id, as above.
+   - When restore listed agents for review (a fresh, empty or rebuilt database), revoke any that
+     should no longer log in: `UPDATE agents SET revoked_at = now() WHERE id = '<agent-id>'`.
+   - A role restore created may be one that was dropped on purpose after the backup. Drop it again
+     if so: `docker compose exec postgres dropuser -U phaze <role>`.
+7. Start the stack (`just up`, then the agents) and confirm the dashboard reads as expected.
+8. Once satisfied, drop the kept `_pre_restore_` database to free its disk space.
 
 ## See also
 

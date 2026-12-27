@@ -17,8 +17,8 @@
    + a :disabled busy-gate on $store.pipeline.controllerBusy (the SEEDED SAQ queue-depth key that
    gates Proposals -- stats_bar.html:66; don't double-enqueue while litellm jobs churn).
 
-   Model column (A1): the CONFIGURED settings.llm_model id (shell._render_stage -> llm_model), NOT a
-   per-row value -- every proposal in a run is produced by the one configured model. Conf tier reuses
+   Model column (phaze-qe6dp): the model RECORDED on each proposal when it was written, or "not recorded"
+   for rows from before that; never the setting at view time. Conf tier reuses
    the Phase-59 confidence palette: >=90 emerald / 70-89 amber / <70 gray.
 
    Rows are inert-but-present (R-1): stable row_id_prefix="propose-row"; the row-body click is UNBOUND
@@ -61,6 +61,22 @@
         {% call ui.banner("Preparation stage", "Generate and inspect candidate filenames and paths here. Approval and rejection happen only in Review.") %}
             {{ ui.status_badge("Proposal provider", "litellm · " ~ llm_model, "accent", "●") }}
         {% endcall %}
+        {# phaze-qe6dp: said in plain words, visible without a click. The list below is built from
+           services/proposal_context.SENT_FIELD_GROUPS, which a test ties to the keys the prompt really carries.
+           Only the model id is shown: never the base URL or the key. #}
+        <div id="propose-llm-disclosure" class="mt-3 rounded-lg border border-gray-200 p-3 dark:border-phaze-border text-sm text-muted ">
+            <p><strong>Sent to an outside service.</strong> Generating proposals sends file names, full file paths, every tag embedded in the file (comments and lyrics included),
+                analysis results and the text of linked companion files
+                {% if llm_provider %}to {{ llm_provider }}, the configured provider, using the configured model <span class="font-mono">{{ llm_model }}</span>.
+                {% else %}to the provider your model setting selects, using the configured model <span class="font-mono">{{ llm_model }}</span>.{% endif %}</p>
+            <details class="mt-2">
+                <summary class="cursor-pointer">Every field that is sent</summary>
+                <ul class="mt-1 list-disc pl-5">
+                    {% for field in llm_sent_fields %}<li>{{ field }}</li>{% endfor %}
+                </ul>
+                <p class="mt-1">Details and limits: docs/configuration.md, “What is sent to the LLM provider”.</p>
+            </details>
+        </div>
     </div>
     {# Trigger response lands here (trigger_response.html branches: count>0 / none ready). #}
     <div id="propose-trigger-response" class="px-6 pt-4 empty:hidden"></div>

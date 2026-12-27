@@ -23,9 +23,9 @@ a module makes the inventory fail until this page is reconciled.
 | `cli/` | 2 | Operator commands, including agent management, projection backfill, companion import and the junk quarantine dispatch |
 | `enums/` | 6 | DB-free shared stage, execution, tag-write, cue-write, junk-review, and tracklist vocabulary |
 | `models/` | 35 | SQLAlchemy application schema, including companion acquisition attempts, resumable import progress and the remote transport ledger, plus the list of database-only objects `alembic check` skips |
-| `routers/` | 68 | FastAPI UI, public, and internal-agent endpoints; includes `pipeline/` and `shell/` packages |
+| `routers/` | 69 | FastAPI UI, public, and internal-agent endpoints; includes `pipeline/` and `shell/` packages |
 | `schemas/` | 31 | Pydantic wire contracts; agent payloads remain ORM-free |
-| `services/` | 171 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
+| `services/` | 174 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
 | `tasks/` | 54 | SAQ controller/agent jobs, periodic junk-review observations, and shared queue policy |
 | `telemetry/` | 12 | OpenTelemetry bootstrap, producer identity, and HTTP, DB, SAQ, and pipeline instrumentation |
 | `utils/` | 2 | Dependency-light general helpers |
@@ -60,7 +60,7 @@ and validation tools, and `tests/` is organized into the buckets documented in
 | Queue policy | `tasks/_shared/queue_factory.py`, `queue_defaults.py`, `deterministic_key.py`, `stage_control.py`, `resilient_queue.py`; `live_worker.py` makes SAQ worker concurrency live-resizable |
 | Settings | `config.py` is the public facade over `config_base.py`, `config_control.py`, `config_agent.py`, and the existing settings-policy collaborators |
 | Proposal generation | `services/proposal.py` is the stable facade over context, parsing, provider, and persistence modules |
-| Review workspaces | `services/review.py` is the stable facade over changes, cue, dedupe, and tag-write read models |
+| Review workspaces | `services/review.py` is the stable facade over changes, cue, dedupe, and tag-write read models; `services/dedupe_wording.py` holds the Duplicates page's words for what resolving does |
 | Approved execution | `tasks/execution.py` orchestrates SAQ and reporting; `tasks/execution_filesystem.py` owns guarded local moves |
 | Recovery orchestration | `tasks/reenqueue.py` is the facade over recovery backfill, policy, queries, and replay modules |
 | Cloud reconciliation | `tasks/reconcile_cloud_jobs.py` owns transitions and effects; `tasks/cloud_reconcile_observation.py` owns observation and classification |
@@ -81,7 +81,7 @@ runtime configuration, and maintained documentation, so it removed none.
 | `phaze.config` | `config_base.py`, `config_control.py`, `config_agent.py`; existing `config_backends.py`, `config_registry_policies.py`, `config_secrets.py`, and `config_redis.py` collaborators | Role dispatch, cached construction, LLM-key export, `Settings` alias, and the import-time control singleton |
 | `phaze.services.review` | `review_changes.py`, `review_tagwrite.py`, `review_dedupe.py`, `review_cue.py` | Router entry points, collaborator injection, bounded-scan patch points, and degrade-safe reader composition |
 | `phaze.services.proposal` | `proposal_context.py`, `proposal_parsing.py`, `proposal_persistence.py`, `proposal_provider.py` | `ProposalService`, provider/persistence injection, supported response models, and literal patch points |
-| `phaze.tasks.execution` | `execution_filesystem.py` | SAQ task identity, API reporting/progress/terminal ordering, and historical filesystem patch points |
+| `phaze.tasks.execution` | `execution_filesystem.py` | SAQ task identity, API reporting/progress/terminal ordering, and the one filesystem-primitives object it hands the engine |
 | `phaze.tasks.reenqueue` | `recovery_backfill.py`, `recovery_policy.py`, `recovery_queries.py`, `recovery_replay.py` | Recovery task identity, transaction sequencing, queue ownership, and service-private query/classification imports |
 | `phaze.tasks.reconcile_cloud_jobs` | `cloud_reconcile_observation.py` | Reconciliation effects, commit/cleanup/redrive ordering, Kueue's `_reconcile_one` import, and the deferred backend cycle break |
 

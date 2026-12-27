@@ -38,7 +38,7 @@
     {% if _rows is none %}
         <p class="px-4 py-3 text-sm text-muted ">Running analyses could not be read this cycle. It refreshes on the next update.</p>
     {% elif not _rows %}
-        <p class="px-4 py-3 text-sm text-muted ">Nothing is running right now.{% if _waiting_total %} {{ _waiting_total | thousands }} file(s) are waiting for a slot.{% endif %}</p>
+        <p class="px-4 py-3 text-sm text-muted ">Nothing is running right now.{% if _waiting_total %} {{ _waiting_total | count_noun('file', verbs=('is', 'are')) }} waiting for a slot.{% endif %}</p>
     {% else %}
     {% call ui.data_table("Analyses running now", id="analyze-running-table") %}
         <thead class="table-head">

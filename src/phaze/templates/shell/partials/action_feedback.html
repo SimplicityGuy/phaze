@@ -14,12 +14,11 @@
         const element = action(event);
         if (!element) return;
         const detail = event.detail || {};
-        // These rows already own guarded refusal/transport feedback and retain original proof.
+        {# These rows already own guarded refusal/transport feedback and retain original proof. #}
         if (element.hasAttribute('data-tag-approve')) return;
         if (detail.xhr && detail.xhr.status === 409 && detail.target && detail.target.hasAttribute('data-conflict-swap')) return;
         if (failures.has(element) && failures.get(element).isConnected) return;
-        // phaze-ggrx5: a row that already showed its own specific refusal (Alpine `proposalError`, set by the row's response-error handler
-        // before this body listener runs) does not also get the generic box: two boxes for one failure read as two failures.
+        {# phaze-ggrx5: a row that already showed its own specific refusal (Alpine `proposalError`, set by the row's response-error handler before this body listener runs) does not also get the generic box: two boxes for one failure read as two failures. #}
         const reviewRow = element.closest('[data-review-row]');
         if (reviewRow && window.Alpine && window.Alpine.$data(reviewRow).proposalError) return;
         const panel = document.createElement('div');
@@ -47,6 +46,19 @@
     ['htmx:responseError', 'htmx:sendError', 'htmx:timeout', 'htmx:targetError'].forEach(function (name) {
         document.body.addEventListener(name, failed);
     });
+    {# phaze-c38fj: a stage navigation whose page failed (database unreachable, not found, server
+       error) answers 4xx/5xx with an error panel for #stage-workspace and the X-Shell-Error-Page
+       header. htmx does not swap a 4xx/5xx by default, so the click would otherwise do nothing.
+       Both conditions are required: row actions, dialogs and polls never get the header, so their
+       errors keep htmx's default and the handlers above. #}
+    document.body.addEventListener('htmx:beforeSwap', function (event) {
+        const d = event.detail || {};
+        if (d.xhr && d.xhr.status >= 400 && d.xhr.getResponseHeader('X-Shell-Error-Page')
+            && d.target && d.target.id === 'stage-workspace') {
+            d.shouldSwap = true;
+            d.isError = false;
+        }
+    });
     document.body.addEventListener('htmx:afterRequest', function (event) {
         const element = action(event);
         if (!element || !event.detail.successful) return;
@@ -64,7 +76,7 @@
         if (seed.dataset.known !== 'true') {
             if (known !== false) live.textContent = 'Attention status unavailable. A fresh measurement is required.';
             known = false;
-            return; // Degradation is not recovery; preserve prior identities.
+            return; {# Degradation is not recovery; preserve prior identities. #}
         }
         let items;
         try { items = JSON.parse(seed.dataset.incidents || '[]'); } catch (_) { return; }

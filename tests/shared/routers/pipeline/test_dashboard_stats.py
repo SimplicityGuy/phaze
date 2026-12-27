@@ -367,7 +367,7 @@ async def test_unavailable_failure_read_does_not_render_zero_as_no_terminal_fail
     assert ("Incident status unavailable" in card.get_text()) is (not snapshot_known)
     assert bool(card.select('[data-incident-id="analysis-failed"]')) is snapshot_known
     if snapshot_known:
-        assert "3 file(s) reached terminal failure" in card.get_text()
+        assert "3 files reached terminal failure" in card.get_text()
     assert "Refresh the measurement before deciding whether failures need retry" in card.get_text()
     assert "No terminal failures" not in card.get_text()
     assert card.select_one("#analysis-health-details") is not None
@@ -382,7 +382,7 @@ async def test_dashboard_seeds_analysis_failed_count(client: AsyncClient, sessio
     response = await client.get("/pipeline/stats")
     assert response.status_code == 200
     assert response.text.count('data-incident-id="analysis-failed"') == 1
-    assert "3 file(s) reached terminal failure" in response.text
+    assert "3 files reached terminal failure" in response.text
     assert 'href="/s/files?stage=analyze&amp;bucket=failed&amp;scope=media"' in response.text
 
 
@@ -395,7 +395,7 @@ async def test_dashboard_seeds_analysis_stalled_count(client: AsyncClient, sessi
     response = await client.get("/pipeline/stats")
     assert response.status_code == 200
     assert response.text.count('data-incident-id="analysis-failed"') == 1
-    assert "2 file(s) reached terminal failure; 1 stopped by the progress watchdog" in response.text
+    assert "2 files reached terminal failure; 1 stopped by the progress watchdog" in response.text
 
 
 @pytest.mark.asyncio
@@ -406,7 +406,7 @@ async def test_stats_partial_seeds_counts_and_oob_card(client: AsyncClient, sess
     response = await client.get("/pipeline/stats")
     assert response.status_code == 200
     assert 'id="analysis-health-card" hx-swap-oob="true"' in response.text
-    assert "2 file(s) reached terminal failure; 2 stopped by the progress watchdog" in response.text
+    assert "2 files reached terminal failure; 2 stopped by the progress watchdog" in response.text
 
 
 def test_queue_progress_percent_formula() -> None:

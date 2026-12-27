@@ -6,7 +6,7 @@
    carried no copy of the listener, so on /files/{id} the "Skip stage" button stayed `disabled`
    forever. One partial, included by both, so a third full-page host cannot silently miss it again.
    Include it at the END of <body>: it binds on document.body. #}
-<!-- phaze-5i74w: release [data-hx-guard] submit buttons once htmx has actually processed them.
+{# phaze-5i74w: release [data-hx-guard] submit buttons once htmx has actually processed them.
      Approval-commit <form>s (the dedupe "Confirm resolution" step and the bulk tag-write
      approval) declare neither `method` nor `action` and rely entirely on htmx intercepting
      their submit -- that interception (and, for the tag-write form, its `hx-confirm` prompt)
@@ -27,7 +27,7 @@
      loads once per tab and survives every #stage-workspace swap, including the very first
      `htmx:load` htmx fires for `document.body` on initial page load. `data-hx-guard-keep` lets
      a button stay disabled for its own business reason (e.g. "no eligible rows") independent
-     of this guard. -->
+     of this guard. #}
 <script>
 (function () {
     function releaseGuards(root) {

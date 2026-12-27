@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import structlog
 
 from phaze.services.bitrate import bps_to_kbps
+from phaze.services.dedupe_wording import DEDUPE_WORDS
 from phaze.utils.humanize import format_count
 
 
@@ -23,7 +24,7 @@ logger = structlog.get_logger(__name__)
 class DedupeReviewReader(Protocol):
     """Consumer-facing port for paginated duplicate-group review reads."""
 
-    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]]: ...
+    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]] | None: ...
 
 
 def _format_size(num_bytes: int | None) -> str:
@@ -62,6 +63,8 @@ def build_dupe_group_card(group: dict[str, Any]) -> dict[str, Any]:
                 "id": file["id"],
                 "name": Path(file["original_path"]).name,
                 "path": file["original_path"],
+                # phaze-8p487: the full path the file is at now; the confirm step lists every copy by it.
+                "current_path": file.get("current_path") or file["original_path"],
                 "quality": _format_quality(file),
                 "duration": file.get("duration"),
                 "tag_label": file.get("tag_label", "None"),
@@ -72,12 +75,18 @@ def build_dupe_group_card(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def dedupe_subcount_text(rendered: int, total: int) -> str:
-    """Render the exact workspace subcount, including partial-page disclosure."""
+def dedupe_subcount_text(rendered: int | None, total: int) -> str:
+    """Render the exact workspace subcount, including partial-page disclosure.
+
+    ``rendered`` is ``None`` when the group read failed (phaze-c38fj): the count of what is on screen is
+    then unknown, so it is a dash, never ``0``.
+    """
+    if rendered is None:
+        return f"Showing {format_count(None)} of {format_count(total)} duplicate groups · the group list could not be read"
     if rendered >= total:
         noun = "group" if total == 1 else "groups"
-        return f"{format_count(total)} duplicate {noun} · pick the keeper, others archived"
-    return f"Showing {format_count(rendered)} of {format_count(total)} duplicate groups · pick the keeper, others archived"
+        return f"{format_count(total)} duplicate {noun} · pick the keeper, others {DEDUPE_WORDS['past']}"
+    return f"Showing {format_count(rendered)} of {format_count(total)} duplicate groups · pick the keeper, others {DEDUPE_WORDS['past']}"
 
 
 class SqlDedupeReviewReader:
@@ -92,7 +101,12 @@ class SqlDedupeReviewReader:
         self._find_duplicate_groups_with_metadata = find_duplicate_groups_with_metadata
         self._score_group = score_group
 
-    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]]:
+    async def get_dedupe_groups(self, session: AsyncSession, *, limit: int, offset: int = 0) -> list[dict[str, Any]] | None:
+        """One page of scored group cards, or ``None`` when the read failed.
+
+        phaze-c38fj: ``None`` means unknown and renders as a dash. It used to be ``[]``, which the workspace
+        showed as "No duplicates found" -- a claim the failed read never made.
+        """
         try:
             async with session.begin_nested():
                 groups = await self._find_duplicate_groups_with_metadata(session, limit=limit, offset=offset)
@@ -103,4 +117,4 @@ class SqlDedupeReviewReader:
                 return cards
         except Exception:
             logger.warning("dedupe_groups_degraded", exc_info=True)
-            return []
+            return None

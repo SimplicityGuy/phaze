@@ -63,6 +63,7 @@ from phaze.routers import (
     tags,
     tracklists,
 )
+from phaze.routers.shell.error_pages import install_error_handlers
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.runtime_config import get_runtime_config_store
 from phaze.runtime_config_backends import build_backends_registry_reloader
@@ -386,6 +387,8 @@ def create_app() -> FastAPI:
     app.add_middleware(TelemetryMiddleware)
     for router in _ROUTERS:
         app.include_router(router)
+    # phaze-c38fj: database-down, not-found and unexpected-error pages inside the shell.
+    install_error_handlers(app)
     # Matching content fingerprints may cache forever; stale or absent versions revalidate.
     app.mount("/static", RevalidatingStaticFiles(directory=STATIC_DIR, version=STATIC_VERSION), name="static")
     return app

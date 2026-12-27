@@ -60,7 +60,7 @@ _SET_DURATION_SEC = 7_200.0
 _EXPECTED_BPM_HI = "130"
 _EXPECTED_BPM_LO = "120"
 
-_DESKTOP_TABLE = "#files-table-view .md\\:block"
+_DESKTOP_TABLE = "#files-table-view table.files-matrix"  # phaze-1cbyn: one rendering per file
 
 # Distinguishing ``TagWriteLog.source`` values for ``_seed_two_history_rows`` -- each renders as
 # the row's trailing ``· <detail>`` text in the (closed-by-default) History list.
@@ -325,6 +325,10 @@ async def test_an_unmatched_file_states_its_stored_tracklist_status_without_leak
     assert await page.locator(f'main button[hx-post="/pipeline/tracklists/{unmatched.id}/prioritize"]').count() == 0
 
 
+def _is_htmx_bundle(url: str) -> bool:
+    return "/static/vendor/htmx-" in url
+
+
 async def test_the_canonical_page_is_addressable_on_reload_and_without_htmx(page: Any, seed: Seeder) -> None:
     """``/files/{id}`` is an ordinary page: it survives a reload and needs no client-side navigation.
 
@@ -336,7 +340,9 @@ async def test_the_canonical_page_is_addressable_on_reload_and_without_htmx(page
     """
     target = await _seed_matched_file(seed)
 
-    await page.route("**/htmx*.js", lambda route: route.abort())
+    # phaze-efzqq: the bundle is /static/vendor/htmx-<version>.min.js?v=<hash> now, which a `**/htmx*.js` glob cannot match
+    # through the query string; the SSE extension shares the prefix and is useless without htmx anyway.
+    await page.route(_is_htmx_bundle, lambda route: route.abort())
     await page.goto(f"/files/{target.id}", wait_until="domcontentloaded")
     assert await page.evaluate("() => window.htmx === undefined"), "htmx loaded anyway — this run does not prove the page works without it"
 
@@ -364,7 +370,7 @@ async def test_the_canonical_page_is_addressable_on_reload_and_without_htmx(page
     assert await page.title() == "File not found | Phaze", "a bookmarked missing record does not title itself as missing"
     assert target.current_path not in body, "the not-found page leaked another file's path"
     assert "Traceback" not in body and "sqlalchemy" not in body.lower(), "the not-found page leaked internals"
-    await page.unroute("**/htmx*.js")
+    await page.unroute(_is_htmx_bundle)
 
 
 @pytest.mark.usefixtures("modal_width")

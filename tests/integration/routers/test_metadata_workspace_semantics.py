@@ -329,8 +329,8 @@ async def test_workspace_renders_selection_and_saq_states_without_execution_clai
     assert 'id="metadata-active-value"' in response.text and ">2</span>" in response.text
     assert 'id="metadata-completed-value"' in response.text and ">5</span>" in response.text
     assert 'id="metadata-failed-value"' in response.text and ">1</span>" in response.text
-    assert "SAQ active; may be claimed or executing" in response.text
-    assert "active means claimed by queue processing and does not prove user code is currently executing" in response.text
+    assert "Picked up by a worker" in response.text
+    assert "Active means a worker has taken the job; it may not have started reading the file yet" in response.text
     assert "Metadata: running" not in response.text
 
 
@@ -357,8 +357,8 @@ async def test_workspace_renders_unknown_for_degraded_measurements(
     assert 'id="metadata-eligible-value"' in response.text and ">—</span>" in response.text
     assert 'id="metadata-completed-value"' in response.text and ">—</span>" in response.text
     assert 'id="metadata-failed-value"' in response.text and ">—</span>" in response.text
-    assert "SAQ active; may be claimed or executing" in response.text
-    assert "does not prove user code is currently executing" in response.text
+    assert "Picked up by a worker" in response.text
+    assert "it may not have started reading the file yet" in response.text
     assert "Most recent successful run" not in response.text
 
 
@@ -430,7 +430,7 @@ async def test_shell_rail_marks_metadata_status_unavailable(
     assert "$store.pipeline.metadataStatusKnown ?" in response.text
     assert "$store.pipeline.metadataStatusDone" in response.text
     assert "Metadata status unavailable" in response.text
-    assert ">— / —</span>" in response.text
+    assert ">— of —</span>" in response.text
 
 
 @pytest.mark.asyncio
@@ -468,7 +468,7 @@ async def test_metadata_copy_scopes_processed_and_queue_counts(client: AsyncClie
     assert soup.find(id="metadata-missing-value").get_text() == str(status.missing)
     assert soup.find(id="metadata-failed-value").get_text() == "0"
     assert "Extraction processed" in body
-    assert "Processed describes the extraction stage, not whole-file health" in body
+    assert "Processed is about reading tags only" in body
     assert "SAQ reports no queued or active extraction jobs" in body
     assert "Companion-capture jobs are outside these counts" in body
     assert "no queued or active metadata jobs" not in body

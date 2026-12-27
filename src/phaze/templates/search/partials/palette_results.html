@@ -34,16 +34,18 @@
 {% set head_class = "px-3 pt-3 pb-1 font-jura text-[11px] uppercase tracking-wider text-muted " %}
 {% set badge_base = "shrink-0 text-[11px] px-1.5 py-0.5 rounded" %}
 
-{# phaze-yyfax: EVERY navigable page, under the name the rail uses -- generated from the one page-name
-   table (`palette_pages()`, phaze/web/template_globals.py), so the palette can neither omit a page nor spell
-   one differently from the sidebar. Config is in it: it opens from the header gear, not the rail. The
-   rows are STATIC (shown for every query, empty or not -- tests/browser/test_command_palette_search.py
-   pins that) and stay plain GET links, first in the listbox, so the accidental-Enter default is still
-   an idempotent navigation (see the Commands note below). #}
-<div role="presentation" class="{{ head_class }}">Navigate</div>
-{% for stage, name, href in palette_pages() %}
+{# phaze-yyfax / phaze-ga13v: the Navigate rows are generated from the one page-name table (`palette_pages()`,
+   phaze/web/template_globals.py), so the palette can neither omit a page nor spell one differently from
+   the sidebar (Config opens from the header gear, not the rail). The router passes `nav_pages`: with an
+   empty query every page, in table order, so Summary is first; with a query only the pages whose visible
+   name matches it, prefix/word-start before substring (`rank_navigation`, routers/search.py). The rows
+   are plain GET links placed before everything but the matches themselves, so the accidental-Enter
+   default is still an idempotent navigation (see the Commands note below). tests/browser/
+   test_command_palette_search.py pins both the filtered and the empty-query lists. #}
+{% if nav_pages %}<div role="presentation" class="{{ head_class }}">Navigate</div>{% endif %}
+{% for stage, name, href in nav_pages %}
 <a id="cmdk-nav-{{ stage }}" role="option" aria-selected="false" tabindex="-1" href="{{ href }}" class="{{ row_class }}">
-  <span aria-hidden="true">→</span><span class="flex-1 text-gray-900 dark:text-gray-100">{{ name }}</span>
+  <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg><span class="flex-1 text-gray-900 dark:text-gray-100">{{ name }}</span>
 </a>
 {% endfor %}
 
@@ -61,7 +63,7 @@
          hx-target="#record-body"
          hx-swap="innerHTML"
          @click="$dispatch('record:open', {el: $el})">
-      <span aria-hidden="true">🎵</span>
+      <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
       <span class="flex-1 truncate text-gray-900 dark:text-gray-100">{{ r.title }}</span>
       {% if r.artist %}<span class="shrink-0 text-xs text-muted truncate max-w-[10rem]">{{ r.artist }}</span>{% endif %}
       {% if r.glyph %}<span class="inline-block h-2.5 w-10 shrink-0 align-middle">{{ ui.set_glyph(r, height_class='h-2.5') }}</span>{% endif %}
@@ -78,7 +80,7 @@
        tabindex="-1"
        href="/s/tracklist"
        class="{{ row_class }}">
-      <span aria-hidden="true">📜</span>
+      <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h10a2 2 0 0 1 2 2v14l-3-2-2 2-2-2-2 2-3-2V5a2 2 0 0 1 2-2z"/><path d="M9 8h6M9 12h6"/></svg>
       <span class="flex-1 truncate text-gray-900 dark:text-gray-100">{{ r.title }}</span>
       <span class="{{ badge_base }} bg-green-100 dark:bg-green-950 text-ok ">Tracklist</span>
     </a>
@@ -104,7 +106,7 @@
 {% if discogs_results %}
   {% for r in discogs_results %}
     <div class="{{ row_static_class }}">
-      <span aria-hidden="true">💿</span>
+      <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
       <span class="flex-1 truncate text-gray-900 dark:text-gray-100">{{ r.title }}</span>
       <span class="{{ badge_base }} bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-400">Discogs</span>
     </div>
@@ -125,7 +127,7 @@
        hx-target="#cmdk-results"
        hx-swap="innerHTML"
        class="{{ row_class }}">
-      <span aria-hidden="true">👤</span>
+      <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
       <span class="flex-1 truncate text-gray-900 dark:text-gray-100">{{ a }}</span>
     </a>
   {% endfor %}
@@ -145,26 +147,30 @@
         pattern, so it stays gated even when reached deliberately via ↑/↓.
    Keep any future state-changing command LAST and confirmed; tests/shared/core/
    test_cmdk_palette_default_option.py enforces both by role + htmx verb, not by id. #}
-<div role="presentation" class="{{ head_class }}">Commands</div>
-<button id="cmdk-cmd-analyze" type="button" role="option" aria-selected="false" tabindex="-1"
+{% if commands %}<div role="presentation" class="{{ head_class }}">Commands</div>{% endif %}
+{% if "analyze" in commands %}
+<button id="cmdk-cmd-analyze" data-unsafe="true" type="button" role="option" aria-selected="false" tabindex="-1"
         hx-post="/pipeline/analyze" hx-target="#cmdk-command-result" hx-swap="innerHTML" hx-disabled-elt="this"
         hx-confirm="Route all discovered files into analysis?" aria-describedby="cmdk-command-result"
         class="{{ row_class }} w-full text-left">
-  <span aria-hidden="true">▶</span><span class="flex-1 text-gray-900 dark:text-gray-100">Run analysis</span>
+  <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span class="flex-1 text-gray-900 dark:text-gray-100">Run analysis</span>
 </button>
-<button id="cmdk-cmd-metadata" type="button" role="option" aria-selected="false" tabindex="-1"
+{% endif %}
+{% if "metadata" in commands %}
+<button id="cmdk-cmd-metadata" data-unsafe="true" type="button" role="option" aria-selected="false" tabindex="-1"
         hx-post="/pipeline/extract-metadata" hx-target="#cmdk-command-result" hx-swap="innerHTML" hx-disabled-elt="this"
         hx-confirm="Enqueue metadata extraction for all pending files?" aria-describedby="cmdk-command-result"
         class="{{ row_class }} w-full text-left">
-  <span aria-hidden="true">▶</span><span class="flex-1 text-gray-900 dark:text-gray-100">Extract metadata</span>
+  <svg class="h-4 w-4 shrink-0 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span class="flex-1 text-gray-900 dark:text-gray-100">Extract metadata</span>
 </button>
+{% endif %}
 {# The #cmdk-command-result live region the two buttons above target is NOT rendered here — it is a
    sibling of #cmdk-results in cmdk_modal.html (phaze-jng72). It used to sit right here, which made
    #cmdk-results an invalid listbox AND meant the next keystroke's swap destroyed every announcement
    before it was read. Do not move it back into this fragment: htmx resolves hx-target and ARIA
    resolves aria-describedby document-wide, so the referents work fine from in here. #}
-{% if query and not file_results and not tracklist_results and not discogs_results and not artists %}
+{% if query and not nav_pages and not commands and not file_results and not tracklist_results and not discogs_results and not artists %}
   <div class="px-3 py-6 text-center text-sm text-muted ">
-    No results found for "{{ query }}". Try a different search or one of the commands above.
+    No matches for "{{ query }}".
   </div>
 {% endif %}

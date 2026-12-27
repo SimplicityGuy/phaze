@@ -150,3 +150,22 @@ class HeartbeatRequest(BaseModel):
     controller dispatches a CUE write only to a meta lane that reports this. Same storage and
     rolling-deploy handling as ``selected_cue_v1``.
     """
+    execute_claim_v1: bool | None = None
+    """This lane asks the controller whether each proposal is still claimed before moving its file.
+
+    phaze-xxmru: an agent image older than the claim check (phaze-hbfms, PR #860) moves whatever its
+    queued job names, even a proposal the operator has since released or re-reviewed. The controller
+    sends ``execute_approved_batch`` jobs only to an agent whose execute lane
+    (``lane_for_task("execute_approved_batch")``) reports this within the liveness window
+    (:mod:`phaze.services.agent_capabilities`). Same storage and rolling-deploy handling as
+    ``selected_cue_v1``.
+    """
+
+
+OPTIONAL_CAPABILITIES: tuple[str, ...] = ("selected_cue_v1", "cue_write_log_v1", "execute_claim_v1")
+"""Every optional capability field of :class:`HeartbeatRequest`, named once (phaze-xxmru).
+
+The agent omits an absent one from the wire and sheds them all when an older controller rejects the
+beat; the controller stores a present one with a ``<name>_received_at`` receipt time so a stale claim
+expires (:func:`phaze.services.agent_capabilities.capability_is_current`).
+"""

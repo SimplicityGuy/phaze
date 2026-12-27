@@ -38,6 +38,7 @@ from phaze.services.execution_dispatch import claim_approved_proposals, release_
 from phaze.services.pipeline import get_stage_progress
 from phaze.services.proposal_queries import get_proposal_stats
 from phaze.services.review_changes import _REVIEW_STATUS_FOR, _build_changes_review_row, _changes_review_stats
+from tests._execute_capability import execute_capable_status
 from tests._execute_start import post_execute_start
 from tests._queue_fakes import install_fake_queues
 from tests._same_origin import SAME_ORIGIN_HEADERS
@@ -89,7 +90,15 @@ async def app_client(session: AsyncSession, redis_client: redis_async.Redis) -> 
 async def _agent(session: AsyncSession, agent_id: str = "agent-a", *, revoked: bool = False) -> None:
     from datetime import UTC, datetime
 
-    session.add(Agent(id=agent_id, name=agent_id, scan_roots=["/music"], revoked_at=datetime.now(UTC) if revoked else None))
+    session.add(
+        Agent(
+            id=agent_id,
+            name=agent_id,
+            scan_roots=["/music"],
+            revoked_at=datetime.now(UTC) if revoked else None,
+            last_status=execute_capable_status(),
+        )
+    )
     await session.commit()
 
 

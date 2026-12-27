@@ -1,17 +1,17 @@
-"""SAQ agent_worker settings -- entry point for ``saq phaze.tasks.agent_worker.settings`` (Phase 26 D-01..D-04, D-16, D-25).
+"""SAQ agent_worker settings -- entry point for ``saq phaze.tasks.agent_worker.settings`` (D-16, D-25).
 
 CRITICAL: this module MUST NOT transitively import phaze.database,
 phaze.tasks.session, or sqlalchemy.ext.asyncio. Enforced by tests/shared/core/test_task_split.py
 (subprocess import-boundary test, D-25). The invariant guarantees the agent role
 can run on a host with no Postgres reachability.
 
-Startup sequence (D-16 + B1):
+Startup sequence (D-16):
 1. Models check -- agents need essentia .pb files mounted at MODELS_PATH.
 2. Construct PhazeAgentClient(base_url=agent_api_url, token=agent_token, timeout=30.0).
 3. Call client.whoami() with bounded exponential retry (1s, 2s, 4s, 8s, 16s, 32s
    = up to 63s total) -- raises RuntimeError if still failing.
 4. Assert identity.agent_id matches the operator-supplied PHAZE_AGENT_QUEUE env
-   suffix; if not, raise RuntimeError (anti-misconfiguration probe per Pitfall 1).
+   suffix; if not, raise RuntimeError (anti-misconfiguration probe).
 5. Create CPU-bound essentia process pool.
 
 Queue name resolution (D-16 step 5 + D-18):
@@ -19,19 +19,8 @@ Queue name resolution (D-16 step 5 + D-18):
 - Queue name comes from env var PHAZE_AGENT_QUEUE (operator-supplied; expected
   form `phaze-agent-<agent_id>`).
 - Startup hook then verifies token-derived agent_id matches the env-supplied suffix.
-- This dual-source design (env at import time, /whoami at startup) is the canonical
-  guard against operator misconfig per Pitfall 1.
-
-Docker invocation (Phase 29 docker-compose.agent.yml):
-    services:
-      worker:
-        command: uv run saq phaze.tasks.agent_worker.settings
-        environment:
-          PHAZE_ROLE: agent
-          PHAZE_AGENT_API_URL: http://app-server:8000
-          PHAZE_AGENT_TOKEN: phaze_agent_<...>
-          PHAZE_AGENT_QUEUE: phaze-agent-fileserver-01
-          PHAZE_REDIS_URL: redis://app-server:6379/0
+- This dual-source design (env at import time, /whoami at startup) is the guard against
+  operator misconfig. ``docker-compose.agent.yml`` sets the env.
 """
 
 from __future__ import annotations
@@ -137,10 +126,9 @@ def _sweep_scratch(
 
     The compute-only startup janitor's worker. Bounds scratch disk to entries that can no longer
     be live work: a hard-killed worker can leave a half-pushed file or a ``.rsync-partial``
-    directory behind. The original docstring's safety claim -- "any file still genuinely needed is
-    re-pushed by the staging cron" -- predates Phase 36's move to a durable Postgres SAQ broker:
-    queued/active ``process_file`` jobs now SURVIVE a worker restart and each pins ``scratch_path``
-    to a file this sweep would otherwise delete out from under it (phaze-8z4u).
+    directory behind. Queued/active ``process_file`` jobs SURVIVE a worker restart on the durable
+    Postgres broker, and each pins ``scratch_path`` to a file this sweep would otherwise delete out
+    from under it (phaze-8z4u).
 
     phaze-5cvbz: a fixed ``min_age_sec`` ceiling ALONE is not a safe liveness proxy -- a durable
     job can sit ``queued`` far longer than any finite ceiling (never dequeued behind a
@@ -152,9 +140,8 @@ def _sweep_scratch(
     whose ``<file_id>`` (the filename stem -- ``push.py``'s deterministic ``<file_id>.<file_type>``
     naming) is in ``live_file_ids`` is kept; the ``.rsync-partial`` directory is kept whenever
     ``skip_partial`` is True (a ``push_file`` job is currently live, ANY file). Both default to the
-    empty/False no-probe-result shape so an entry with no confirmed liveness is swept, matching the
-    pre-phaze-5cvbz age-only behavior for callers (and the age-only test coverage) that don't pass
-    them. Tolerates a missing dir; stdlib-only -- keeps this function itself Postgres-free
+    empty/False no-probe-result shape, so for callers that pass neither an age-eligible entry is
+    swept. Tolerates a missing dir; stdlib-only -- keeps this function itself Postgres-free
     (tests/shared/core/test_task_split.py)."""
     for entry in _stale_scratch_entries(scratch_dir, min_age_sec):
         if entry.is_dir():
@@ -186,12 +173,10 @@ an operator than a long silent hang before the eventual failure.
 async def _wait_for_queue_ready() -> None:
     """Bounded-retry probe that the worker can actually reach its broker (phaze-xuec1).
 
-    Design (bead phaze-xuec1, "Startup ordering"): ``startup complete`` must not be logged
-    while the worker is unable to dequeue. SAQ's own queue.connect() proves nothing about
-    that (see ``_QUEUE_READY_BACKOFF_S`` above) -- it is a "Likely context" theory in the
-    2026-08-08 nox incident report that a broker/PgBouncer blip DURING startup (the agent
-    restarted while lux's api/worker were themselves being recreated by the same deploy) left
-    a worker that looked cleanly started but could not consume its queue.
+    ``startup complete`` must not be logged while the worker is unable to dequeue. SAQ's own
+    queue.connect() proves nothing about that (see ``_QUEUE_READY_BACKOFF_S`` above): a broker
+    or PgBouncer blip during startup can leave a worker that looks cleanly started but cannot
+    consume its queue.
 
     ``queue.info()`` exercises the exact same psycopg3 pool ``_dequeue()`` needs (and the one
     the heartbeat's own broker probe re-checks every tick post-startup, see
@@ -232,7 +217,7 @@ def _parse_scratch_file_id(entry: Path) -> uuid.UUID | None:
     ``Path.stem`` splits on the LAST dot, which is exactly right here since ``file_type`` is a bare
     extension (``mp3``, ``mp4``, ...) with no embedded dot. An entry whose stem does not parse as a
     UUID cannot be a legitimate scratch_path this pipeline ever wrote, so it is left unprobed --
-    the caller falls back to the pre-existing age-only deletion for it.
+    the caller falls back to age-only deletion for it.
     """
     try:
         return uuid.UUID(entry.stem)
@@ -248,14 +233,12 @@ async def _maybe_sweep_scratch(cfg: AgentSettings, client: PhazeAgentClient | No
     dir, so it must NOT sweep. Runs off the event loop via ``asyncio.to_thread`` (parity with the
     ``ensure_models_present`` startup step).
 
-    The age ceiling (phaze-8z4u) -- ``push_timeout_sec + analysis_stall_timeout_sec`` (phaze-w55w1;
-    it was ``analysis_inner_timeout_sec`` until that wall-clock kill was retired) -- is kept as
-    the cheap FIRST filter (a young entry is never even a delete candidate), but phaze-5cvbz proved
-    it is not a SAFE proxy on its own: a durable ``process_file`` job can sit ``queued`` far longer
-    than any finite ceiling (behind a concurrency-1 clamp, or parked at the pause ``SENTINEL`` --
-    both keep ``status = 'queued'``), while its scratch copy's mtime stays frozen at
-    push-completion the whole time. So an age-eligible entry is no longer deleted outright: this
-    function calls ``client.scratch_liveness`` (an HTTP probe to the control plane, the only way to
+    The age ceiling (phaze-8z4u) -- ``push_timeout_sec + analysis_stall_timeout_sec`` -- is the
+    cheap FIRST filter (a young entry is never even a delete candidate), but it is not a SAFE proxy
+    on its own (phaze-5cvbz): a durable ``process_file`` job can sit ``queued`` far longer than any
+    finite ceiling (behind a concurrency-1 clamp, or parked at the pause ``SENTINEL`` -- both keep
+    ``status = 'queued'``), while its scratch copy's mtime stays frozen at push-completion the whole
+    time. So an age-eligible entry is not deleted outright: this function calls ``client.scratch_liveness`` (an HTTP probe to the control plane, the only way to
     ask "is a durable job still claiming this?" without pulling SQLAlchemy across the D-25 agent
     import boundary) and only :func:`_sweep_scratch`'s ACTUAL delete honors entries the probe
     confirms are not live.
@@ -263,8 +246,7 @@ async def _maybe_sweep_scratch(cfg: AgentSettings, client: PhazeAgentClient | No
     ``client`` is ``None`` only for direct unit-test callers; the real ``startup()`` call site
     always passes the already-constructed ``PhazeAgentClient``. If the probe raises (network
     hiccup, 5xx after retries, ...) this sweep pass is skipped ENTIRELY -- deferred to the next
-    restart -- rather than falling back to age-only deletion, which is exactly the unsafe behavior
-    phaze-5cvbz fixed. No stale entries at all is a no-op that never calls the probe.
+    restart -- rather than falling back to age-only deletion, which is the unsafe behavior. No stale entries at all is a no-op that never calls the probe.
     """
     if not (cfg.kind == "compute" and cfg.cloud_scratch_dir):
         return
@@ -303,7 +285,7 @@ async def startup(ctx: dict[str, Any]) -> None:
         msg = f"agent_worker requires PHAZE_ROLE=agent; get_settings() returned {type(cfg).__name__}"
         raise RuntimeError(msg)
 
-    # PR3 observability: each SAQ worker is its OWN OS process and does NOT inherit
+    # Each SAQ worker is its OWN OS process and does NOT inherit
     # the api's logging config. Configure the central pipeline here, BEFORE the first
     # logger.info, so worker logs render through the same JSON/console pipeline.
     configure_logging(level=cfg.log_level, json_logs=cfg.log_json)
@@ -314,9 +296,8 @@ async def startup(ctx: dict[str, Any]) -> None:
     # its environment and configures its own -- see phaze/telemetry/context.py.
     configure_telemetry("agent")
 
-    # phaze-mvq8z.5: the reloadable-config store and its SIGHUP + directory-watch triggers, as
-    # early as logging/telemetry allow -- matching the api lifespan's and control worker's
-    # placement (src/phaze/main.py, src/phaze/tasks/controller.py). RuntimeConfigStore's
+    # The reloadable-config store and its SIGHUP + directory-watch triggers, as early as
+    # logging/telemetry allow (same placement as main.py and controller.py). RuntimeConfigStore's
     # constructor VALIDATES the process's start-time reloadable settings (e.g. WORKER_MAX_JOBS)
     # and raises ValueError on an invalid one. Implementer decision (phaze-mvq8z.5): let it
     # propagate and refuse agent-worker startup, the same fail-fast contract the
@@ -324,33 +305,27 @@ async def startup(ctx: dict[str, Any]) -> None:
     # an invalid reloadable setting is an operator misconfiguration that should stop the
     # process, not run degraded.
     runtime_config_store = get_runtime_config_store()
-    # phaze-mvq8z.8: re-apply configure_logging (already idempotent) on every reload that
-    # changes log_level, in every process type -- matching main.py's lifespan and the control
-    # worker's startup. Registered BEFORE reload("startup") so that first reload's
-    # file/override-layer log_level (folded in below, after the settings-only value the bare
-    # configure_logging() call above used) takes effect. No backends.toml wiring here: an agent
-    # process holds no backend registry to reload (AgentSettings has no backends field).
+    # Registered before reload("startup") so that reload's file/override-layer log_level takes
+    # effect over the settings-only value configure_logging() used above. No backends.toml wiring:
+    # AgentSettings has no backend registry to reload.
     runtime_config_store.register_applier("log_level", log_level_applier(json_logs=cfg.log_json))
     await runtime_config_store.reload("startup")
     install_sighup_handler(asyncio.get_running_loop(), runtime_config_store)
     ctx["runtime_config_watcher"] = build_watcher(runtime_config_store)
     ctx["runtime_config_watcher"].start()
-    # phaze-mvq8z.9: hand the store to the heartbeat loop via ctx, the SAME way `worker`/
-    # `api_client`/`agent_identity` are already handed to it -- `phaze.tasks.heartbeat` reads
-    # only ctx, never builds its own settings-derived singleton (its IMPORT-BOUNDARY INVARIANT
-    # keeps it free of anything that could pull in phaze.database). The DB-override layer has no
-    # provider wired here (agent workers have no Postgres reachability, ADR-0019 (runtime config hot-reload) §14) --
-    # the heartbeat loop installs one itself, fed by GET /api/internal/agent/config.
+    # The store reaches the heartbeat loop via ctx: `phaze.tasks.heartbeat` reads only ctx, never a
+    # settings-derived singleton (its import boundary). No DB-override provider here: an agent cannot
+    # reach Postgres (docs/design/0019-runtime-config-hot-reload.md §14), so the heartbeat loop feeds
+    # it from GET /api/internal/agent/config.
     ctx["runtime_config_store"] = runtime_config_store
-    # phaze-mvq8z.10: this lane's SAQ concurrency -- min(lane knob, worker_max_jobs), exactly the
-    # import-time `_concurrency` below but from the runtime-config snapshot -- becomes live: a
-    # reload grows or shrinks the running worker's job loops (docs/design/0019-runtime-config-hot-reload.md §8).
+    # This lane's SAQ concurrency, min(lane knob, worker_max_jobs) as `_concurrency` below but from
+    # the snapshot, is live: a reload grows or shrinks the job loops
+    # (docs/design/0019-runtime-config-hot-reload.md §8).
     install_live_concurrency(ctx, runtime_config_store, lambda config: lane_concurrency(config, _lane))
 
-    # quick-260707-g84: record the EFFECTIVE dispatch concurrency (post-clamp), the lane, and
-    # whether the worker_max_jobs ceiling bit. In lane mode WORKER_MAX_JOBS is a ceiling on the
-    # per-lane knob (concurrency = min(lane knob, worker_max_jobs)); logging it here (AFTER
-    # configure_logging, never at import time) makes the OCI A1 single-job cap auditable at boot.
+    # Log the EFFECTIVE dispatch concurrency (post-clamp), the lane, and whether the
+    # worker_max_jobs ceiling bit, after configure_logging (never at import time), so a
+    # single-job cap is auditable at boot.
     logger.info(
         "phaze.tasks.agent_worker concurrency effective=%s lane=%s worker_max_jobs_ceiling=%s clamped=%s",
         _concurrency,
@@ -388,14 +363,10 @@ async def startup(ctx: dict[str, Any]) -> None:
     # offloading prevents them from blocking the event loop. Models are never downloaded here.
     await asyncio.to_thread(ensure_models_present, Path(cfg.models_path))
 
-    # D-14: run the compute-only scratch janitor off-loop before accepting jobs. Sweep orphaned push scratch off the
-    # event loop BEFORE the worker starts dispatching jobs, so a hard-killed prior worker cannot
-    # leak disk. Gated on kind == "compute" + cloud_scratch_dir (the fileserver runs the same
-    # module and owns no scratch dir). This is the agent-side analog of the controller's startup
-    # reconciliation. Placed after the models check (also off-loop) and before the dispatch loop.
-    # phaze-5cvbz: ``client`` (already constructed + whoami-proven reachable, Step 2/3 above) is
-    # threaded through so an age-eligible entry is only deleted once the control plane confirms no
-    # durable queued/active job still claims it -- see _maybe_sweep_scratch's docstring.
+    # D-14: the compute-only scratch janitor, off-loop, BEFORE the worker dispatches jobs, so a
+    # hard-killed prior worker cannot leak disk. ``client`` (already whoami-proven) lets it delete an
+    # age-eligible entry only once the control plane confirms no durable job still claims it
+    # (phaze-5cvbz; see _maybe_sweep_scratch's docstring).
     await _maybe_sweep_scratch(cfg, client)
 
     # Compare the base queue name (agent-level identity,
@@ -409,7 +380,7 @@ async def startup(ctx: dict[str, Any]) -> None:
         )
         raise RuntimeError(msg)
     ctx["agent_identity"] = identity
-    # quick-260707-dh1: the effective consumed queue is the lane-suffixed name (or the base in all-mode).
+    # The effective consumed queue is the lane-suffixed name (or the base in all-mode).
     ctx["agent_queue_name"] = _queue_name
 
     # Heartbeats run outside the SAQ pool so multi-hour work cannot starve them (~50 min gaps versus
@@ -424,15 +395,10 @@ async def startup(ctx: dict[str, Any]) -> None:
         # on its own loop -- or an admin override would never reach it.
         ctx["config_poll_task"] = asyncio.create_task(_config_poll_loop(ctx))
 
-    # Bound concurrent essentia analysis children. The exec'd
-    # child-per-file model (services.analysis_exec) replaced the pebble ProcessPool;
-    # this limiter preserves the pool's worker_process_pool_size concurrency bound.
-    #
-    # phaze-mvq8z.7: sized from the runtime-config snapshot (already reloaded above), not the
-    # static `cfg`, and LIVE-resizable: registering "analysis_semaphore" wires a live reload
-    # of `worker_process_pool_size` (docs/design/0019-runtime-config-hot-reload.md §5/§7) straight into it. Grow wakes waiters
-    # immediately; shrink only lowers the ceiling and drains by attrition -- an in-flight
-    # analysis is never cancelled. See phaze.services.resizable_limiter's module docstring.
+    # Bound concurrent essentia analysis children to worker_process_pool_size. Sized from the
+    # runtime-config snapshot, not the static `cfg`, and LIVE-resizable (phaze-mvq8z.7,
+    # docs/design/0019-runtime-config-hot-reload.md §5/§7): grow wakes waiters immediately; shrink
+    # only lowers the ceiling and drains by attrition -- an in-flight analysis is never cancelled.
     runtime_cfg = runtime_config_store.current()
     analysis_limiter = ResizableLimiter(runtime_cfg.worker_process_pool_size)
     ctx["analysis_semaphore"] = analysis_limiter
@@ -491,7 +457,7 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     """SAQ shutdown hook for the agent role."""
     logger.info("phaze.tasks.agent_worker shutdown")
 
-    # Phase 46: cancel the background heartbeat FIRST, before closing api_client, so an
+    # Cancel the background heartbeat FIRST, before closing api_client, so an
     # in-flight heartbeat POST never hits a closed client. Guarded: the key may be absent
     # if startup never reached the launch point.
     # phaze-mvq8z.21: the heartbeat-disabled worker's config poll uses the same client, so it goes too.
@@ -502,30 +468,26 @@ async def shutdown(ctx: dict[str, Any]) -> None:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    # Phase 101: no process pool to tear down — analysis children are per-file
-    # subprocesses owned and reaped by services.analysis_exec; the semaphore needs
-    # no shutdown.
+    # No process pool to tear down: analysis children are per-file subprocesses owned and
+    # reaped by services.analysis_exec.
 
     client = ctx.get("api_client")
     if client is not None:
         await client.close()
 
-    # Phase 36: close the dedicated cache-redis client.
+    # The dedicated cache-redis client.
     cache_redis = ctx.get("redis")
     if cache_redis is not None:
         await cache_redis.aclose()
 
-    # Phase 36 (WR-01): also close the factory-attached cache_redis on the module-level queue.
-    # The counter hooks read THIS handle (getattr(job.queue, "cache_redis", ...)), and SAQ's
-    # Worker.stop() -> queue.disconnect() closes only the psycopg3 pool, leaving it open.
+    # The queue's factory-attached cache_redis (read by the counter hooks) is not closed by SAQ's
+    # Worker.stop(), which closes only the psycopg3 pool.
     queue_cache_redis = getattr(queue, "cache_redis", None)
     if queue_cache_redis is not None:
         await queue_cache_redis.aclose()
 
-    # phaze-mvq8z.5: reverse of construction -- it was built right after telemetry, before
-    # everything else in startup, so it's stopped last among this process's own resources,
-    # mirroring main.py's lifespan and the control worker's shutdown. `.get` guards a startup
-    # that failed before reaching it.
+    # Reverse of construction: built first, stopped last. `.get` guards a startup that failed
+    # before building it.
     runtime_config_watcher = ctx.get("runtime_config_watcher")
     if runtime_config_watcher is not None:
         await runtime_config_watcher.stop()
@@ -534,8 +496,7 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     shutdown_telemetry()
 
 
-# Module-level Queue construction. SAQ's `saq <module>.settings` CLI imports
-# this module and reads `settings` as a top-level attribute (RESEARCH §A2). All four
+# SAQ's `saq <module>.settings` CLI reads `settings` as a module attribute. All four
 # lanes share this SAME entry-point (`saq phaze.tasks.agent_worker.settings`); only the
 # PHAZE_AGENT_LANE env differs, so `settings` stays a static top-level attribute.
 # Queue name base comes from PHAZE_AGENT_QUEUE env (operator-supplied at deploy time).
@@ -547,14 +508,14 @@ if not _base:
     msg = "PHAZE_AGENT_QUEUE env var is required for agent_worker. Expected form: phaze-agent-<agent_id>."
     raise RuntimeError(msg)
 
-# quick-260707-dh1: registration entry per SAQ task name. Plain function objects register
+# Registration entry per SAQ task name. Plain function objects register
 # under their __name__; s3_upload is a (name, func) tuple so its SAQ name is "s3_upload".
 # The lane worker selects the subset for its lane from LANE_TASKS; add a lane -> update
 # LANE_TASKS in enqueue_router.py (the single source of truth), never this dict alone.
 _FUNCTIONS_BY_NAME: dict[str, Any] = {
     "process_file": process_file,
     "extract_file_metadata": extract_file_metadata,
-    "scan_directory": scan_directory,  # Phase 27 D-13: chunked HTTP-only directory walk
+    "scan_directory": scan_directory,  # D-13: chunked HTTP-only directory walk
     "execute_approved_batch": execute_approved_batch,
     # phaze-6bkk (DIST-01): archive-touching work moved off the fileless api/controller onto the
     # agent that actually mounts the media. MUST mirror LANE_TASKS["meta"] in enqueue_router.py.
@@ -566,10 +527,10 @@ _FUNCTIONS_BY_NAME: dict[str, Any] = {
     "extract_companion_features": extract_companion_features,
     # phaze-lwuf6: the junk quarantine move. MUST mirror LANE_TASKS["meta"].
     "quarantine_companion": quarantine_companion,
-    "push_file": push_file,  # Phase 50: fileserver rsync-over-SSH push to the compute scratch dir
-    # Phase 53: fileserver httpx multipart-PUT upload to presigned S3 URLs. Registered under the
-    # explicit SAQ name "s3_upload" (a (name, func) tuple) so the control-plane producer enqueues
-    # by "s3_upload" (Plan 04) -- this name MUST mirror LANE_TASKS["io"] in enqueue_router.py.
+    "push_file": push_file,  # fileserver rsync-over-SSH push to the compute scratch dir
+    # Fileserver httpx multipart-PUT upload to presigned S3 URLs, registered under the explicit SAQ
+    # name "s3_upload" that the control-plane producer enqueues by. MUST mirror LANE_TASKS["io"] in
+    # enqueue_router.py.
     "s3_upload": ("s3_upload", upload_file_s3),
 }
 # Preserve today's all-mode registration order (used when no lane is set).
@@ -594,7 +555,7 @@ _ALL_FUNCTION_NAMES: tuple[str, ...] = (
 # honest as its idea of the lane's concurrency.
 _LANE_CONCURRENCY_ATTR: dict[str, str] = LANE_CONCURRENCY_SETTING
 
-# quick-260707-dh1: resolve the lane ONCE at import. Unset -> all-mode (back-compat: the
+# Resolve the lane ONCE at import. Unset -> all-mode (back-compat: the
 # single-worker behavior with the base queue, all 8 functions, worker_max_jobs concurrency).
 _lane = os.environ.get("PHAZE_AGENT_LANE") or None
 if _lane is not None and _lane not in LANES:
@@ -603,12 +564,10 @@ if _lane is not None and _lane not in LANES:
     raise RuntimeError(msg)
 
 _settings_obj = get_settings()
-# quick-260707-g84 memory-safety ceiling: in lane mode WORKER_MAX_JOBS is a CEILING, not
-# inert. PR #218 resolved lane concurrency SOLELY from the per-lane knob, so a compose that
-# relied on WORKER_MAX_JOBS=1 (e.g. the OCI Ampere A1 12 GB compute agent, where process_file
-# peaks ~8 GB) silently ran 4 concurrent analyze jobs and OOM-killed. Clamp the lane knob by
-# worker_max_jobs -> concurrency = min(lane knob, worker_max_jobs), so an explicit lower cap
-# is authoritative. All-mode is unchanged (concurrency == worker_max_jobs).
+# Memory-safety ceiling: in lane mode WORKER_MAX_JOBS is a CEILING on the per-lane knob,
+# concurrency = min(lane knob, worker_max_jobs), so an explicit lower cap is authoritative. Without
+# it a 12 GB compute agent relying on WORKER_MAX_JOBS=1 (process_file peaks ~8 GB) runs 4
+# concurrent analyze jobs and is OOM-killed. All-mode: concurrency == worker_max_jobs.
 _lane_raw_concurrency: int | None = None
 if _lane is not None:
     _queue_name = f"{_base}-{_lane}"
@@ -622,12 +581,9 @@ else:
 # True only when the worker_max_jobs ceiling actually clamped the lane knob (lane mode only).
 _concurrency_clamped = _lane_raw_concurrency is not None and _concurrency < _lane_raw_concurrency
 
-# Phase 36: built via the single `build_pipeline_queue` seam -- a PostgresQueue (broker =
-# queue_url) with BOTH before_enqueue hooks already registered and a decoupled `cache_redis`
-# handle, so the deterministic-key dedup + counter INCRs are per-lane and identical. The agent
-# runs in a separate container but shares the central cache-Redis, so its enqueued/completed
-# counter INCRs land in the same counters the dashboard reads. Conservative pool sizing (1/4)
-# keeps the per-queue psycopg3 budget under Postgres max_connections (RESEARCH Pitfall 4).
+# Built by the `build_pipeline_queue` factory, which owns the hook chain, so dedup and counter
+# INCRs are identical per lane. The agent shares the central cache-Redis, so its counters land
+# where the dashboard reads them. The 1/4 pool keeps the psycopg3 budget under max_connections.
 queue = build_pipeline_queue(_queue_name, _settings_obj.queue_url, cache_redis_url=_settings_obj.redis_url, min_size=1, max_size=4)
 
 
@@ -639,14 +595,12 @@ async def _before_process(ctx: dict[str, Any]) -> None:
     pause check must run first, because it is what reparks a job that must not start.
 
     The pause check does NOT return on a bounce -- it raises ``StagePausedRetry``, so the
-    telemetry hook below is SKIPPED and the attempt is never measured. (An earlier version
-    of this docstring claimed telemetry ran "unconditionally"; it does not, and reading it
-    as though it did is what left every bounce counted as ``outcome="error"`` -- an error
-    storm on a healthy, deliberately paused system, phaze-35eiv.) A bounce ran no function,
-    consumed no retry budget and is a no-op for both neighbouring ``after_process`` hooks
-    by design (Phase 35 D-02), so it is reported as nothing at all rather than as a job
+    telemetry hook below is SKIPPED and the attempt is never measured. A bounce ran no
+    function, consumed no retry budget and is a no-op for both neighbouring ``after_process``
+    hooks by design (D-02), so it is reported as nothing at all rather than as a job
     outcome: ``mark_bounced`` is what tells the after-hook that, and without it the
-    after-hook cannot distinguish a bounce from a real failure.
+    after-hook counts every bounce as ``outcome="error"``: an error storm on a healthy,
+    deliberately paused system (phaze-35eiv).
     """
     try:
         await enforce_stage_pause_on_process(ctx)
@@ -662,7 +616,7 @@ async def _before_process(ctx: dict[str, Any]) -> None:
 #:
 #: ``repark_if_stage_paused`` MUST run BEFORE ``increment_completed``: it authoritatively
 #: restores a pause-bounced job to QUEUED/parked, so ``increment_completed`` never sees a
-#: bounce as a genuine COMPLETE/FAILED terminal outcome (Phase 35 D-02 completed-counter +
+#: bounce as a genuine COMPLETE/FAILED terminal outcome (D-02 completed-counter +
 #: scheduling-ledger clear must both stay no-ops for a bounce). That includes the case where
 #: repark RAISES: the chain deliberately preserves SAQ's abort-on-first-raise between these
 #: two, so a failed repark still skips the counter rather than letting it misread the bounce.
@@ -676,20 +630,17 @@ settings = {
     # that reached `status='queued'` via SAQ's `_retry` re-queue path (which bypasses
     # `before_enqueue` -- see tasks/_shared/stage_control.py module docstring) is reparked
     # instead of starting a fresh full-length attempt on a paused stage.
-    # phaze-m1drf.1 acceptance 3: SAQ takes ONE before_process callable, not a list, so
-    # the two hooks are composed explicitly. The pause check stays FIRST and unchanged --
-    # it is what reparks a job that must not start -- and telemetry follows it.
+    # SAQ takes ONE before_process callable, not a list: see _before_process.
     "before_process": _before_process,
     # ONE entry, not three: `_after_process` is `_AFTER_PROCESS_HOOKS` followed by the
     # telemetry hook in a `finally`, so a raise from either neighbour can no longer abandon
-    # the job's span and metrics (phaze-24dl8). Order and abort semantics are unchanged --
-    # see `_AFTER_PROCESS_HOOKS` above.
+    # the job's span and metrics (phaze-24dl8). Order and abort semantics: `_AFTER_PROCESS_HOOKS` above.
     "after_process": [_after_process],
-    # quick-260707-dh1: register ONLY this lane's functions (LANE_TASKS[_lane]); all-mode
+    # Register ONLY this lane's functions (LANE_TASKS[_lane]); all-mode
     # registers all 8. The union of the four lanes' registered names == AGENT_TASKS (mirror
     # contract, asserted in tests/shared/core/test_task_split.py).
     "functions": [_FUNCTIONS_BY_NAME[name] for name in _function_names],
-    # Phase 46: NO heartbeat CronJob. The liveness heartbeat runs as an asyncio
+    # NO heartbeat CronJob. The liveness heartbeat runs as an asyncio
     # background task launched in startup (ctx["heartbeat_task"]) so it cannot be
     # starved by a saturated worker_max_jobs dispatch pool. SAQ's Worker treats
     # cron_jobs as optional (defaults to []), so the key is omitted entirely.

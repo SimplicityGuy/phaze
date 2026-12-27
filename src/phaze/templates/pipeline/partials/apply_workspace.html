@@ -153,7 +153,7 @@
     {% if preflight.files %}
     <div data-execute-moves class="px-6 pt-4">
         {% if active_batch %}{% set _moves_heading = "Approved, waiting for the running batch" %}{% elif preflight.conflicts %}{% set _moves_heading = "Approved, blocked by destination conflicts" %}{% elif not preflight.can_execute %}{% set _moves_heading = "Approved, not moving" %}{% else %}{% set _moves_heading = "Will move" %}{% endif %}
-        <p data-execute-moves-total class="{{ _eyebrow }} mb-2">{{ _moves_heading }} — {{ preflight.total | thousands }} file{{ '' if preflight.total == 1 else 's' }}{% if preflight.files_more %} · first {{ preflight.files | length }} of {{ preflight.total | thousands }} listed{% endif %}</p>
+        <p data-execute-moves-total class="{{ _eyebrow }} mb-2">{{ _moves_heading }} — {{ preflight.total | count_noun("file") }}{% if preflight.files_more %} · first {{ preflight.files | length }} of {{ preflight.total | thousands }} listed{% endif %}</p>
         <ul class="space-y-1.5 text-[11px]">
             {% for f in preflight.files[:20] %}
             {% include "pipeline/partials/_execute_move.html" %}
@@ -211,7 +211,7 @@
                             {% if exclusion.blocking %}<span class="ml-1 font-jura text-[10px] uppercase tracking-wider text-danger ">blocking</span>{% endif %}
                         </td>
                         <td class="px-3 py-2 text-right align-top tabular-nums text-gray-700 dark:text-gray-300">{{ exclusion.count | thousands }} {{ 'destination' if exclusion.key == 'conflict' else 'approved operation' }}{{ '' if exclusion.count == 1 else 's' }}</td>
-                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link underline underline-offset-2">Open agents</a>{% endif %}</td>
+                        <td class="px-3 py-2 align-top text-muted ">{{ exclusion.reason }} {{ exclusion.next_action }}{% if exclusion.key == 'revoked' %} <a href="/s/agents" class="text-link underline underline-offset-2">Open agents</a>{% elif exclusion.key == 'set_aside' %} <a href="/s/dedupe?view=resolved" class="text-link">Open set-aside groups</a>{% endif %}</td>
                     </tr>
                     {% endfor %}
                 </tbody>

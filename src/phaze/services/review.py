@@ -235,8 +235,8 @@ async def get_dedupe_groups(
     *,
     limit: int = GROUP_PAGE_SIZE,
     offset: int = 0,
-) -> list[dict[str, Any]]:
-    """Return one ordered, scored duplicate-group page."""
+) -> list[dict[str, Any]] | None:
+    """Return one ordered, scored duplicate-group page, or ``None`` when the read failed (unknown, not empty)."""
     return await _dedupe_reader().get_dedupe_groups(session, limit=limit, offset=offset)
 
 
@@ -248,6 +248,9 @@ async def count_cue_review_candidates(session: AsyncSession, *, strict: bool = F
     return await reader.count_cue_review_candidates(session)
 
 
-async def get_cue_review_cards(session: AsyncSession) -> list[dict[str, Any]]:
-    """Return the gated, display-only legacy CUE cards (ADR-0027 (retire legacy timestamp qualification)), without writing files."""
+async def get_cue_review_cards(session: AsyncSession) -> list[dict[str, Any]] | None:
+    """Return the gated, display-only legacy CUE cards (ADR-0027 (retire legacy timestamp qualification)), without writing files.
+
+    ``None`` when the read failed: unknown, rendered as a dash, never as zero cards (phaze-c38fj).
+    """
     return await _cue_reader().get_cue_review_cards(session)

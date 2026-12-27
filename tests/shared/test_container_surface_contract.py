@@ -59,6 +59,41 @@ def test_shared_validator_covers_every_shipped_compose_shape() -> None:
         assert command in VALIDATOR, shape
 
 
+def _validator_compose_files() -> list[str]:
+    """Every compose file the validator runs `compose -f` against, read from the script itself."""
+    files: list[str] = []
+    for invocation in re.findall(r"compose((?: -f \S+)+)", VALIDATOR):
+        files.extend(re.findall(r"-f (\S+)", invocation))
+    assert files, "validate-containers.sh runs no `compose -f` lines"
+    return files
+
+
+def _validator_placeholder_env_names() -> set[str]:
+    """Names the validator writes into its placeholder .env (the quoted NAME=value lines of prepare_env_file)."""
+    return set(re.findall(r"(?m)^\s+'([A-Z][A-Z0-9_]*)=", VALIDATOR))
+
+
+def _required_compose_variables(compose_file: str) -> set[str]:
+    """Variables a compose file marks required with `${VAR:?...}` or `${VAR?...}`, ignoring YAML comment lines."""
+    text = "\n".join(line for line in (REPO_ROOT / compose_file).read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    return set(re.findall(r"\$\{([A-Z_][A-Z0-9_]*):?\?", text))
+
+
+def test_validator_placeholder_env_sets_every_variable_compose_requires() -> None:
+    placeholder = _validator_placeholder_env_names()
+    required_by_file = {compose_file: _required_compose_variables(compose_file) for compose_file in _validator_compose_files()}
+    # Guard against an empty match: the required-tag contract must be among what was collected.
+    assert any("PHAZE_IMAGE_TAG" in required for required in required_by_file.values()), (
+        "no required PHAZE_IMAGE_TAG found in the compose files the validator checks"
+    )
+    missing = [
+        f"{variable} (required by {compose_file})"
+        for compose_file, required in sorted(required_by_file.items())
+        for variable in sorted(required - placeholder)
+    ]
+    assert not missing, "validate-containers.sh placeholder .env does not set: " + "; ".join(missing)
+
+
 def test_docker_validation_workflow_delegates_to_shared_recipes() -> None:
     path = REPO_ROOT / ".github" / "workflows" / "docker-validate.yml"
     text = path.read_text(encoding="utf-8")

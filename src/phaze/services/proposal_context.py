@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any
@@ -15,6 +17,7 @@ from phaze.schemas.agent_tasks import CompanionReadItem, ReadCompanionFilesPaylo
 from phaze.services.date_convention import CONTEXT_KEY as DATE_CONVENTION_CONTEXT_KEY
 from phaze.services.enqueue_router import lane_for_task
 from phaze.services.pg_text import sanitize_pg_text
+from phaze.services.raw_tag_filter import strip_picture_tags
 from phaze.services.text_repair import repair_mojibake
 
 
@@ -75,6 +78,93 @@ def clean_companion_content(text: str, max_chars: int = MAX_COMPANION_CHARS) -> 
     return result
 
 
+# phaze-qe6dp: what the Propose page tells the operator is sent to the LLM provider. Each entry is
+# (plain-words label, the prompt keys it covers, as dotted paths for nested ones). The disclosure test
+# compares these paths with the keys ``build_file_context`` and the proposal task really put in the
+# prompt, so a new field fails the build until the page names it.
+SENT_FIELD_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("File name", ("original_filename",)),
+    ("Full path on the file server", ("original_path",)),
+    ("File type and position in the batch", ("file_type", "index")),
+    ("Analysis results (BPM, key, mood, style)", ("analysis.bpm", "analysis.musical_key", "analysis.mood", "analysis.style", "analysis.features")),
+    (
+        "Tags: artist, title, album, year, genre, and every other embedded text tag, comments and lyrics included",
+        ("tags.artist", "tags.title", "tags.album", "tags.year", "tags.genre", "tags.raw_tags"),
+    ),
+    ("Linked companion files (.nfo, .txt): each file's name and its text, cut to a length limit", ("companions.filename", "companions.content")),
+    (
+        "The tracklist or release you selected: its artist, title, album, genre and year",
+        (
+            "reviewed_source_tags.artist",
+            "reviewed_source_tags.title",
+            "reviewed_source_tags.album",
+            "reviewed_source_tags.genre",
+            "reviewed_source_tags.year",
+        ),
+    ),
+    (
+        "The record of that selection: ids, file checksums (SHA-256), agent ids, parser version and revisions",
+        (
+            "reviewed_source_evidence.availability",
+            "reviewed_source_evidence.embedded_revision",
+            "reviewed_source_evidence.kind",
+            "reviewed_source_evidence.media_agent_id",
+            "reviewed_source_evidence.media_sha256",
+            "reviewed_source_evidence.observation_id",
+            "reviewed_source_evidence.parser_version",
+            "reviewed_source_evidence.revision",
+            "reviewed_source_evidence.selection_token",
+            "reviewed_source_evidence.source_agent_id",
+            "reviewed_source_evidence.source_sha256",
+            "reviewed_source_evidence.target_mapping.cue_file_ordinal",
+            "reviewed_source_evidence.target_mapping.media_id",
+            "reviewed_source_evidence.target_mapping.media_sha256",
+            "reviewed_source_evidence.target_mapping.source_revision",
+            "reviewed_source_evidence.target_mapping.source_sha256",
+        ),
+    ),
+    (
+        "The Discogs match you accepted: its id, artist, title and year",
+        ("reviewed_discogs_evidence.id", "reviewed_discogs_evidence.artist", "reviewed_discogs_evidence.title", "reviewed_discogs_evidence.year"),
+    ),
+    (
+        "A date read from the file name, with how it was resolved: the raw text, order, scope and the counts behind a learned convention",
+        (
+            "date_convention.ambiguous_count",
+            "date_convention.computed_at",
+            "date_convention.confidence",
+            "date_convention.contradicting_count",
+            "date_convention.convention_id",
+            "date_convention.convention_kind",
+            "date_convention.convention_value",
+            "date_convention.date",
+            "date_convention.date_order",
+            "date_convention.origin",
+            "date_convention.raw",
+            "date_convention.scope",
+            "date_convention.scope_value",
+            "date_convention.source",
+            "date_convention.supporting_count",
+        ),
+    ),
+)
+SENT_FIELDS_OPTIONAL_IN_A_RUN: frozenset[str] = frozenset({"reviewed_source_tags.album", "reviewed_source_tags.genre"})
+"""Listed paths the disclosure test's seeded run may not produce: services/selected_tag_sources.py adds album and genre only
+when the selected source's facts carry them, and the seeded cue sheet has neither."""
+
+
+def llm_provider_name(model: str) -> str | None:
+    """The provider LiteLLM maps ``model`` to, resolved locally with no network call; ``None`` when it cannot be."""
+    from litellm import get_llm_provider  # noqa: PLC0415 -- litellm is slow to import; only the Propose page needs it
+
+    # LiteLLM prints a provider list to stdout when it rejects a model name; keep that out of the app's output.
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return str(get_llm_provider(model)[1]) or None
+    except Exception:
+        return None
+
+
 def build_file_context(
     file_record: FileRecord,
     analysis: AnalysisResult | None,
@@ -100,7 +190,7 @@ def build_file_context(
             "album": metadata.album,
             "year": metadata.year,
             "genre": metadata.genre,
-            "raw_tags": metadata.raw_tags,
+            "raw_tags": strip_picture_tags(metadata.raw_tags),
         }
 
     return {

@@ -26,6 +26,7 @@ from bs4 import BeautifulSoup, Tag
 from jinja2 import Environment, FileSystemLoader
 import pytest
 
+from phaze.routers.search import rank_navigation
 from phaze.web.template_globals import register_page_name_globals
 
 
@@ -37,7 +38,11 @@ _STATE_CHANGING_ATTRS = ("hx-post", "hx-put", "hx-patch", "hx-delete")
 
 
 def _render_commands_only(query: str | None) -> str:
-    """Render palette_results.html the way search_page() does for a no-result query.
+    """Render palette_results.html the way search_page() does when no file/artist matches.
+
+    phaze-ga13v: the Navigate and Commands rows are now FILTERED by the query (they used to be
+    always-on), so the query decides which of them are present; this helper takes them from the
+    same ``rank_navigation`` the router uses.
 
     ``search_page`` passes ``results=[]`` whenever ``q`` is falsy and ``artists=[]`` unless
     ``len(q) >= 2``, so an empty or unmatched query yields exactly this context — a fragment
@@ -46,8 +51,11 @@ def _render_commands_only(query: str | None) -> str:
     # autoescape=True mirrors Jinja2Templates' own configuration in phaze.routers.search.
     env = Environment(loader=FileSystemLoader(str(_TEMPLATES)), autoescape=True)
     register_page_name_globals(env)
+    nav_pages, commands = rank_navigation(query)
     context: dict[str, Any] = {
         "query": query,
+        "nav_pages": nav_pages,
+        "commands": [c[0] for c in commands],
         "file_results": [],
         "tracklist_results": [],
         "discogs_results": [],
@@ -67,16 +75,18 @@ def _state_changing_verb(option: Tag) -> str | None:
     return next((attr for attr in _STATE_CHANGING_ATTRS if option.has_attr(attr)), None)
 
 
-@pytest.mark.parametrize("query", [None, "", "zzzz-no-such-file-zzzz"])
+@pytest.mark.parametrize("query", [None, "", "analysis", "metadata"])
 def test_commands_only_palette_has_selectable_rows(query: str | None) -> None:
-    """Sanity: the Commands group is always rendered, so items[0] always exists."""
+    """Sanity: with an empty query, or one that only matches a command, there are selectable rows."""
     assert _options(_render_commands_only(query)), "commands-only palette rendered no role=option rows"
 
 
-@pytest.mark.parametrize("query", [None, "", "zzzz-no-such-file-zzzz"])
+@pytest.mark.parametrize("query", [None, "", "analysis", "metadata"])
 def test_default_highlighted_row_is_not_an_unconfirmed_write(query: str | None) -> None:
     """items[0] — the row a bare ⌘K + Enter activates — must not be an unconfirmed POST."""
     first = _options(_render_commands_only(query))[0]
+    if first.has_attr("data-unsafe"):
+        return  # phaze-ga13v: never auto-selected; the palette script skips it (see the next test)
     verb = _state_changing_verb(first)
     assert verb is None or first.has_attr("hx-confirm"), (
         f"the default-highlighted palette row (id={first.get('id')!r}) issues {verb}="
@@ -84,7 +94,7 @@ def test_default_highlighted_row_is_not_an_unconfirmed_write(query: str | None) 
     )
 
 
-@pytest.mark.parametrize("query", [None, "", "zzzz-no-such-file-zzzz"])
+@pytest.mark.parametrize("query", [None, "", "analysis", "metadata"])
 def test_every_state_changing_command_row_is_confirmed(query: str | None) -> None:
     """Defense in depth: ↑/↓ + Enter must not reach any unconfirmed write either."""
     unconfirmed = [
@@ -93,3 +103,14 @@ def test_every_state_changing_command_row_is_confirmed(query: str | None) -> Non
         if (verb := _state_changing_verb(option)) and not option.has_attr("hx-confirm")
     ]
     assert not unconfirmed, f"palette rows issue state-changing htmx requests with no hx-confirm: {unconfirmed}"
+
+
+@pytest.mark.parametrize("query", [None, "", "analysis", "metadata", "run", "e"])
+def test_every_state_changing_row_is_marked_so_it_is_never_selected_automatically(query: str | None) -> None:
+    """phaze-ga13v: a row that issues a write carries data-unsafe, which cmdk_modal.html's onResults() skips.
+
+    Both current commands (Run analysis, Extract metadata) are in this class, so a query that matches
+    only a command leaves nothing selected until the operator arrows to it.
+    """
+    unmarked = [o.get("id") for o in _options(_render_commands_only(query)) if _state_changing_verb(o) and not o.has_attr("data-unsafe")]
+    assert not unmarked, f"state-changing rows missing data-unsafe: {unmarked}"

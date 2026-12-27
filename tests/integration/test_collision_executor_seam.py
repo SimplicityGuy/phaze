@@ -4,7 +4,7 @@
 comparison over ``(agent_id, owning_root, proposed_path || '/' || proposed_filename)`` -- no
 ``lower()``, ``casefold()`` or Unicode normalization anywhere in the module (see its
 ``_dest_key_columns``). The real consumer of its "no collision" verdict is
-``tasks/execution.py::_resolve_destination`` -> ``execution_filesystem.LocalFilesystemPrimitives
+``tasks/execution_filesystem.py::LocalFilesystemPrimitives
 .resolve_destination`` -> ``Path.resolve()``, and ultimately the filesystem itself. ``Path.resolve()``
 and the OS both collapse symlinks, and on a case-insensitive and/or normalization-insensitive volume
 also collapse case and NFC/NFD form -- identities the SQL byte comparison treats as distinct. Pre-fix
@@ -82,6 +82,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.collision import detect_collisions
 from phaze.services.execution_dispatch import get_approved_proposals_grouped_by_agent
 from phaze.tasks.execution import execute_approved_batch
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -110,7 +111,7 @@ def _patch_scan_roots(monkeypatch: pytest.MonkeyPatch, roots: list[str]) -> None
 
 
 async def _seed_agent(session: AsyncSession, agent_id: str, scan_root: Path) -> None:
-    session.add(Agent(id=agent_id, name=agent_id, kind="fileserver", scan_roots=[str(scan_root)]))
+    session.add(Agent(id=agent_id, name=agent_id, kind="fileserver", scan_roots=[str(scan_root)], last_status=execute_capable_status()))
     await session.flush()
 
 

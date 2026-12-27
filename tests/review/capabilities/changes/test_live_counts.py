@@ -315,14 +315,14 @@ async def test_the_counts_refresh_moves_the_rail_cache_so_the_poll_agrees(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The 5 s rail poll reads a cache; the refresh writes the pending count it read into it."""
-    monkeypatch.setattr(review_counts, "_review_cache", {"reviewPending": 99, "reviewDedupe": 3, "reviewJunk": 4, "reviewCue": 5})
+    monkeypatch.setattr(review_counts, "_review_cache", {"reviewPending": 99, "reviewDedupe": 3, "reviewJunk": 4, "executeReady": 5})
     await seed_pending_proposal(0.95, original_filename="rail.mp3", proposed_filename="Rail.mp3")
 
     await client.get("/proposals/review-counts", headers=_ROW)
 
     cached = review_counts.get_cached_review_counts()
     assert cached["reviewPending"] == 1
-    assert (cached["reviewDedupe"], cached["reviewJunk"], cached["reviewCue"]) == (3, 4, 5), "only the count it read moves"
+    assert (cached["reviewDedupe"], cached["reviewJunk"], cached["executeReady"]) == (3, 4, 5), "only the count it read moves"
 
 
 # --- unknown is not zero -----------------------------------------------------------------------------------------

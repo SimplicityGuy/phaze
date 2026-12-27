@@ -36,6 +36,8 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchP
 from phaze.services.agent_client import AgentApiAuthError, AgentApiClientError, AgentApiServerError, PhazeAgentClient
 from phaze.services.execution_dispatch import claim_approved_proposals, release_unsent_proposals
 from phaze.tasks import execution
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
+from tests._execute_capability import mark_execute_capable
 from tests.review.tasks._execution_contract_scenarios import _make_api_client_mock, _make_job_mock, _patch_settings
 
 
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
 
 
 async def _seed_three_approved(session: AsyncSession, agent_id: str, root: Path) -> list[RenameProposal]:
+    await mark_execute_capable(session, agent_id)
     proposals = []
     for name in ("a", "b", "c"):
         source = root / "incoming" / f"messy_{name}.mp3"
@@ -199,6 +202,68 @@ async def test_a_proposal_taken_back_after_dispatch_is_not_moved_and_the_next_on
         await _cleanup(valkey, key, job)
 
 
+async def test_a_copy_set_aside_after_dispatch_is_not_moved_its_approval_is_kept_and_counted_once(
+    session: AsyncSession,
+    seed_test_agent: tuple[Agent, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey: redis_async.Redis,
+) -> None:
+    """phaze-lolyg acceptance 2 at the move: B's copy is set aside while the job is queued, so B stays put and C still moves.
+
+    The batch's own totals add up (three processed, B counted once, as a named refusal), the batch ends, and B's row
+    is APPROVED again with no batch -- not left reading as Moving -- so Undo on the Duplicates page returns it to Execute.
+    """
+    from phaze.models.dedup_resolution import DedupResolution
+    from phaze.services.execution_dispatch import get_approved_dispatch_selection
+
+    agent, token = seed_test_agent
+    _patch_settings(monkeypatch, [str(tmp_path)])
+    seeded = {p.id: p for p in await _seed_three_approved(session, agent.id, tmp_path)}
+    batch_id = uuid.uuid4()
+    groups = await claim_approved_proposals(session, batch_id)
+    await session.commit()
+    items = groups[agent.id]
+    a, b, c = (seeded[item.proposal_id] for item in items)
+    letter = {p.id: p.proposed_filename.removeprefix("clean_").removesuffix(".mp3") for p in (a, b, c)}
+    marker = DedupResolution(id=uuid.uuid4(), file_id=b.file_id, canonical_file_id=None)
+    session.add(marker)
+    await session.commit()
+
+    payload = ExecuteApprovedBatchPayload(batch_id=batch_id, agent_id=agent.id, proposals=items)
+    key = await _start_counters(valkey, batch_id, agent.id, total=3)
+    job = _make_job_mock()
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=_controller(session, valkey)), base_url="http://test", headers={"Authorization": f"Bearer {token}"}
+        ) as http:
+            api = PhazeAgentClient(base_url="http://test", token=token, _client=http)
+            result = await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+
+        assert result == {"batch_id": str(batch_id), "status": "completed_with_errors", "processed_count": 3, "error_count": 1}
+        tree = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*.mp3"))
+        assert tree == sorted([f"Clean/clean_{letter[a.id]}.mp3", f"Clean/clean_{letter[c.id]}.mp3", f"incoming/messy_{letter[b.id]}.mp3"])
+
+        rows = {row.id: row for row in (await session.execute(select(RenameProposal).execution_options(populate_existing=True))).scalars()}
+        assert rows[a.id].status == rows[c.id].status == ProposalStatus.EXECUTED.value
+        assert (rows[b.id].status, rows[b.id].exec_batch_id, rows[b.id].exec_started_at) == (ProposalStatus.APPROVED.value, None, None)
+
+        logs = {log.proposal_id: log for log in (await session.execute(select(ExecutionLog))).scalars()}
+        assert logs[b.id].status == "failed"
+        assert logs[b.id].error_message == f"claim: refused by the controller, nothing was moved: {agent_proposals.SET_ASIDE_REFUSAL}"
+        counters = await valkey.hgetall(key)
+        assert (counters["deleted"], counters["failed"], counters.get("copied")) == ("2", "1", "2")
+        assert (counters["status"], counters["subjobs_completed"]) == ("complete_with_errors", "1")
+
+        # Undo on the Duplicates page: the kept approval is claimable again, unchanged.
+        await session.delete(marker)
+        await session.commit()
+        selection = await get_approved_dispatch_selection(session)
+        assert [item.proposal_id for items in selection.groups.values() for item in items] == [b.id]
+    finally:
+        await _cleanup(valkey, key, job)
+
+
 async def test_a_controller_without_the_claim_route_moves_nothing(
     session: AsyncSession,
     seed_test_agent: tuple[Agent, str],
@@ -279,18 +344,20 @@ async def test_a_replayed_job_neither_re_asks_nor_re_moves(tmp_path: Path, monke
     api.claim_execution_proposal = _refusing(items[1].proposal_id)
     job = _make_job_mock()
     moves: list[Path] = []
-    actual_move = execution._atomic_same_fs_move
+    primitives = LocalFilesystemPrimitives()
+    actual_move = primitives.atomic_same_fs_move
 
     def counted_move(source: Path, destination: Path) -> None:
         moves.append(source)
         actual_move(source, destination)
 
-    monkeypatch.setattr(execution, "_atomic_same_fs_move", counted_move)
-    first = await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    monkeypatch.setattr(primitives, "atomic_same_fs_move", counted_move)
+    ctx = {"api_client": api, "job": job, "filesystem_primitives": primitives}
+    first = await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
     # The claim body is exactly what the job carries, under the job's batch.
     sent = [call.args[1] for call in api.claim_execution_proposal.await_args_list]
     assert [(s.batch_id, s.proposed_path, s.proposed_filename) for s in sent] == [(payload.batch_id, "Clean", i.proposed_filename) for i in items]
-    replay = await execution.execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    replay = await execution.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
 
     assert first == replay == {"batch_id": str(payload.batch_id), "status": "completed_with_errors", "processed_count": 3, "error_count": 1}
     assert [call.args[0] for call in api.claim_execution_proposal.await_args_list] == [i.proposal_id for i in items]

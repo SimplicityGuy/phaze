@@ -123,7 +123,7 @@ def test_degraded_state_prioritizes_failures_then_orphans_and_capacity() -> None
     ]
     assert summary["recommended"]["href"] == "#needs-attention-title"  # type: ignore[index]
     orphan_item = next(item for item in summary["attention"] if item["title"] == "Orphaned work")  # type: ignore[attr-defined,index]
-    assert orphan_item["detail"] == "3 scheduled file(s) have no live job or domain result."
+    assert orphan_item["detail"] == "3 scheduled files have no live job or domain result."
     assert orphan_item["action"] == "Open recovery"
     assert orphan_item["href"] == "/s/analyze#analyze-recovery"
 
@@ -427,7 +427,6 @@ def test_template_uses_shared_primitives_native_htmx_links_and_responsive_grids(
     assert "$store.pipeline.summaryRecentLifetime" in rendered
     assert "md:grid-cols-2" in rendered
     assert "md:grid-cols-3" in rendered
-    assert "xl:grid-cols-3" in rendered
     assert "w-[" not in rendered
     links = soup.select("a[hx-get]")
     assert links

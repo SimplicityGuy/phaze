@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 from urllib.parse import quote
 
-from phaze.utils.humanize import format_count
+from phaze.utils.humanize import count_noun, format_count
 from phaze.web.template_globals import open_label
 
 
@@ -108,7 +108,7 @@ def _failure_attention_items(metadata_failed: int, analyze_failed: int, orphan_t
             _attention_item(
                 10,
                 "Metadata failures",
-                f"{format_count(metadata_failed)} file(s) need inspection or retry.",
+                f"{count_noun(metadata_failed, 'file', verbs=('needs', 'need'))} inspection or retry.",
                 "/s/files?stage=metadata&bucket=failed&scope=media",
                 open_label("files"),
                 "danger",
@@ -123,7 +123,7 @@ def _failure_attention_items(metadata_failed: int, analyze_failed: int, orphan_t
             _attention_item(
                 11,
                 "Analysis failures",
-                f"{format_count(analyze_failed)} file(s) reached terminal failure{stalled_detail}.",
+                f"{count_noun(analyze_failed, 'file')} reached terminal failure{stalled_detail}.",
                 "/s/files?stage=analyze&bucket=failed&scope=media",
                 "Open failed files",
                 "danger",
@@ -137,7 +137,7 @@ def _failure_attention_items(metadata_failed: int, analyze_failed: int, orphan_t
             _attention_item(
                 20,
                 "Orphaned work",
-                f"{format_count(orphan_total)} scheduled file(s) have no live job or domain result.",
+                f"{count_noun(orphan_total, 'scheduled file', verbs=('has', 'have'))} no live job or domain result.",
                 "/s/analyze#analyze-recovery",
                 "Open recovery",
                 identity="pipeline-orphans",
@@ -155,7 +155,7 @@ def _capacity_attention_items(metadata: dict[str, int | None], analyze: dict[str
             _attention_item(
                 30,
                 "Cloud jobs blocked by configuration",
-                f"{format_count(inputs.inadmissible_count)} active cloud job(s) are Inadmissible.",
+                f"{count_noun(inputs.inadmissible_count, 'active cloud job', verbs=('is', 'are'))} Inadmissible.",
                 "/s/agents",
                 open_label("agents"),
                 identity="cloud-inadmissible",
@@ -179,7 +179,7 @@ def _capacity_attention_items(metadata: dict[str, int | None], analyze: dict[str
             _attention_item(
                 40,
                 "Files awaiting cloud routing",
-                f"{format_count(inputs.awaiting_cloud_count)} file(s): {hold_reason}.",
+                f"{count_noun(inputs.awaiting_cloud_count, 'file')}: {hold_reason}.",
                 href,
                 action,
                 identity="cloud-routing-held",

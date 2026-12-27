@@ -6,11 +6,14 @@ import hashlib
 from typing import TYPE_CHECKING
 import uuid
 
+import pytest
+
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
-import phaze.tasks.execution as execmod
 from phaze.tasks.execution import execute_approved_batch
+from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests.review.tasks._execution_contract_scenarios import (
+    _cross_fs_primitives,
     _make_api_client_mock,
     _make_job_mock,
     _patch_settings,
@@ -21,8 +24,6 @@ from tests.review.tasks._execution_contract_scenarios import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 async def test_crash_retry_already_moved_reports_completed_not_stale_failed(
@@ -403,11 +404,11 @@ async def test_cross_fs_replay_committed_copy_completes_move_not_clobber_fail(
     proposed.write_bytes(content)  # the prior attempt's committed, identical copy
 
     proposal_id = uuid.uuid4()
-    execmod._committed_copy_marker_path(proposed, proposal_id).write_text(str(proposal_id))
+    LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id).write_text(str(proposal_id))
 
     # Force the cross-filesystem branch: st_dev compare would say same-fs under one
     # tmp tree, but the crash residue only occurs across a mount boundary.
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     proposals = [
         ExecuteBatchProposalItem(
@@ -419,7 +420,7 @@ async def test_cross_fs_replay_committed_copy_completes_move_not_clobber_fail(
         ),
     ]
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals)
-    result = await execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
     assert result["error_count"] == 0
@@ -433,7 +434,7 @@ async def test_cross_fs_replay_committed_copy_completes_move_not_clobber_fail(
     assert not original.exists()
     assert proposed.read_bytes() == content
     # phaze-i7jo: the corroborating marker is cleaned up once the move completes.
-    assert not execmod._committed_copy_marker_path(proposed, proposal_id).exists()
+    assert not LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id).exists()
 
 
 async def test_cross_fs_replay_committed_copy_with_hash_completes_move(
@@ -460,9 +461,9 @@ async def test_cross_fs_replay_committed_copy_with_hash_completes_move(
     proposed.write_bytes(content)
 
     proposal_id = uuid.uuid4()
-    execmod._committed_copy_marker_path(proposed, proposal_id).write_text(str(proposal_id))
+    LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id).write_text(str(proposal_id))
 
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     proposals = [
         ExecuteBatchProposalItem(
@@ -475,13 +476,13 @@ async def test_cross_fs_replay_committed_copy_with_hash_completes_move(
         ),
     ]
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals)
-    result = await execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed"
     assert result["error_count"] == 0
     assert api.patch_proposal_state.await_args.args[1].proposal_state == "executed"
     assert not original.exists()
-    assert not execmod._committed_copy_marker_path(proposed, proposal_id).exists()
+    assert not LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id).exists()
 
 
 async def test_already_moved_replay_cleans_up_orphaned_commit_marker(
@@ -512,7 +513,7 @@ async def test_already_moved_replay_cleans_up_orphaned_commit_marker(
     original = tmp_path / "orig" / "concert.mkv"  # gone -- the crash happened after unlink()
 
     proposal_id = uuid.uuid4()
-    marker = execmod._committed_copy_marker_path(proposed, proposal_id)
+    marker = LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id)
     marker.write_text(str(proposal_id))  # orphaned: never cleaned up by the crashed attempt
     assert marker.exists()
 
@@ -575,7 +576,7 @@ async def test_already_moved_replay_via_moved_flag_cleans_up_absent_marker_safel
 
     assert result["status"] == "completed"
     assert result["error_count"] == 0
-    assert not execmod._committed_copy_marker_path(proposed, proposal_id).exists()
+    assert not LocalFilesystemPrimitives().committed_copy_marker_path(proposed, proposal_id).exists()
 
 
 async def test_cross_fs_foreign_file_at_destination_still_refused(
@@ -601,7 +602,7 @@ async def test_cross_fs_foreign_file_at_destination_still_refused(
     proposed.parent.mkdir(parents=True, exist_ok=True)
     proposed.write_bytes(b"AN-UNRELATED-FILE")  # foreign, NOT a copy of original
 
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     proposals = [
         ExecuteBatchProposalItem(
@@ -613,7 +614,7 @@ async def test_cross_fs_foreign_file_at_destination_still_refused(
         ),
     ]
     payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals)
-    result = await execute_approved_batch({"api_client": api, "job": job}, **payload.model_dump(mode="json"))
+    result = await execute_approved_batch({"api_client": api, "job": job, "filesystem_primitives": primitives}, **payload.model_dump(mode="json"))
 
     assert result["status"] == "completed_with_errors"
     assert result["error_count"] == 1
@@ -642,7 +643,7 @@ async def test_cross_fs_duplicates_own_already_completed_move_is_refused_not_del
     recoverable, and B's original survives on disk.
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     content = b"duplicate-audio-bytes" * 4096
     content_hash = hashlib.sha256(content).hexdigest()
@@ -666,7 +667,9 @@ async def test_cross_fs_duplicates_own_already_completed_move_is_refused_not_del
         ),
     ]
     payload_a = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals_a)
-    result_a = await execute_approved_batch({"api_client": _make_api_client_mock(), "job": _make_job_mock()}, **payload_a.model_dump(mode="json"))
+    result_a = await execute_approved_batch(
+        {"api_client": _make_api_client_mock(), "job": _make_job_mock(), "filesystem_primitives": primitives}, **payload_a.model_dump(mode="json")
+    )
     assert result_a["status"] == "completed"
     assert not original_a.exists()
     assert proposed.read_bytes() == content
@@ -689,7 +692,9 @@ async def test_cross_fs_duplicates_own_already_completed_move_is_refused_not_del
         ),
     ]
     payload_b = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=proposals_b)
-    result_b = await execute_approved_batch({"api_client": api_b, "job": _make_job_mock()}, **payload_b.model_dump(mode="json"))
+    result_b = await execute_approved_batch(
+        {"api_client": api_b, "job": _make_job_mock(), "filesystem_primitives": primitives}, **payload_b.model_dump(mode="json")
+    )
 
     assert result_b["status"] == "completed_with_errors"
     assert result_b["error_count"] == 1
@@ -718,7 +723,7 @@ async def test_cross_fs_unlink_failure_leaves_complete_copy_and_retry_does_not_r
     original, WITHOUT re-streaming the whole file.
     """
     _patch_settings(monkeypatch, [str(tmp_path)])
-    monkeypatch.setattr("phaze.tasks.execution._same_filesystem", lambda _s, _d: False)
+    primitives = _cross_fs_primitives(monkeypatch)
 
     original = tmp_path / "orig" / "concert.mkv"
     original.parent.mkdir(parents=True, exist_ok=True)
@@ -753,7 +758,9 @@ async def test_cross_fs_unlink_failure_leaves_complete_copy_and_retry_does_not_r
 
     api1 = _make_api_client_mock()
     payload1 = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=_make_proposals())
-    result1 = await execute_approved_batch({"api_client": api1, "job": _make_job_mock()}, **payload1.model_dump(mode="json"))
+    result1 = await execute_approved_batch(
+        {"api_client": api1, "job": _make_job_mock(), "filesystem_primitives": primitives}, **payload1.model_dump(mode="json")
+    )
 
     assert result1["status"] == "completed_with_errors"
     assert result1["error_count"] == 1
@@ -770,17 +777,19 @@ async def test_cross_fs_unlink_failure_leaves_complete_copy_and_retry_does_not_r
     # --- Attempt 2: unlink works again; the retry must NOT re-copy the file.
     monkeypatch.setattr(_Path, "unlink", real_unlink)
     recopy_calls = {"n": 0}
-    real_atomic = execmod._atomic_cross_fs_copy
+    real_atomic = primitives.atomic_cross_fs_copy
 
     def _spy_atomic(src: _Path, dst: _Path) -> None:
         recopy_calls["n"] += 1
         real_atomic(src, dst)
 
-    monkeypatch.setattr(execmod, "_atomic_cross_fs_copy", _spy_atomic)
+    monkeypatch.setattr(primitives, "atomic_cross_fs_copy", _spy_atomic)
 
     api2 = _make_api_client_mock()
     payload2 = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=_make_proposals())
-    result2 = await execute_approved_batch({"api_client": api2, "job": _make_job_mock()}, **payload2.model_dump(mode="json"))
+    result2 = await execute_approved_batch(
+        {"api_client": api2, "job": _make_job_mock(), "filesystem_primitives": primitives}, **payload2.model_dump(mode="json")
+    )
 
     assert result2["status"] == "completed"
     assert result2["error_count"] == 0
@@ -790,3 +799,42 @@ async def test_cross_fs_unlink_failure_leaves_complete_copy_and_retry_does_not_r
     # Move completed forward: original gone, complete copy preserved.
     assert not original.exists()
     assert proposed.read_bytes() == content
+
+
+@pytest.mark.parametrize("filesystem", ["same", "cross"])
+async def test_a_copy_moved_onto_its_keeper_fails_and_leaves_the_keeper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filesystem: str) -> None:
+    """phaze-lolyg, the dispatcher's point 5b: after Undo on the Duplicates page, a copy's kept approval can name the
+    destination its keeper was already moved to. An EXECUTED row reserves no destination, so nothing on the controller
+    stops the claim; the agent's no-clobber publish does. ``_reclaim_or_refuse_existing_destination`` in
+    ``tasks/execution_filesystem.py`` accepts an occupied destination only with THIS proposal's own commit marker, so a
+    byte-identical keeper there is refused: the copy fails, stays where it was, and the keeper is untouched.
+    """
+    _patch_settings(monkeypatch, [str(tmp_path)])
+    content = b"identical-set-bytes" * 4096
+    destination = tmp_path / "Clean" / "Artist - Set.mp3"
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(content)  # the keeper, moved here by an earlier batch
+    copy = tmp_path / "incoming" / "copy.mp3"
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(content)
+    api = _make_api_client_mock()
+    ctx: dict[str, object] = {"api_client": api, "job": _make_job_mock()}
+    if filesystem == "cross":
+        ctx["filesystem_primitives"] = _cross_fs_primitives(monkeypatch)
+    item = ExecuteBatchProposalItem(
+        proposal_id=uuid.uuid4(),
+        file_id=uuid.uuid4(),
+        source_path=str(copy),
+        proposed_path="Clean",
+        proposed_filename=destination.name,
+        sha256_hash=hashlib.sha256(content).hexdigest(),
+    )
+    payload = ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id="agent-a", proposals=[item])
+    result = await execute_approved_batch(ctx, **payload.model_dump(mode="json"))
+
+    assert (result["status"], result["error_count"]) == ("completed_with_errors", 1)
+    assert api.patch_proposal_state.await_args.args[1].proposal_state == "failed"
+    assert "destination already exists, refusing to overwrite" in api.patch_execution_log.await_args.args[1].error_message
+    assert destination.read_bytes() == content
+    assert copy.read_bytes() == content
+    assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == ["Artist - Set.mp3", "copy.mp3"]

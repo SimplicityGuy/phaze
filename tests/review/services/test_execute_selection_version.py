@@ -38,6 +38,7 @@ from phaze.services.execution_dispatch import (
     get_approved_dispatch_selection,
 )
 from phaze.services.proposal_queries import bulk_approve_selected_with_tokens, bulk_undo_approved
+from tests._execute_capability import execute_capable_status
 from tests.review.services.test_proposal_queries import _review_token_for
 
 
@@ -51,7 +52,10 @@ _AGENT = "np6nr-agent"
 
 
 async def _seed_agent(session: AsyncSession, agent_id: str = _AGENT, *, scan_roots: list[str] | None = None) -> None:
-    session.add(Agent(id=agent_id, name=agent_id, scan_roots=scan_roots if scan_roots is not None else ["/music"]))
+    # phaze-xxmru: the agent reports the pre-move claim check, so its approved rows are claimable.
+    session.add(
+        Agent(id=agent_id, name=agent_id, scan_roots=scan_roots if scan_roots is not None else ["/music"], last_status=execute_capable_status())
+    )
     await session.flush()
 
 

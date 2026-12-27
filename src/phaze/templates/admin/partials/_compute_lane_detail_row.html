@@ -2,7 +2,7 @@
 {# phaze-rdxfu: the burst-lane detail, as an EXPANDED ROW beneath its trigger row.
 
    Mirrors _agent_detail_row.html's shape byte-for-byte (same D-09 dismiss/focus-return-by-stable-id
-   contract, same hx-preserve survival across the section's own 5s outerHTML self-poll, same colspan-7
+   contract, same hx-preserve survival across the section's own 5s outerHTML self-poll, same colspan-8
    full-width body host, same bounded own-tick on the fetched body) so a lane's drill-in reads
    identically to an agent's — the whole point of this bead. Replaces the deleted
    admin/partials/_compute_lane_pane.html side panel (phaze-2u8v.5): every drill-in on
@@ -28,22 +28,22 @@
     x-data="{
         open: true,
         hide() {
-            // Full dismiss, mirroring _agent_detail_row.html's hide() (phaze-trof4 + phaze-fg8vq apply
-            // identically here -- same shape, same bugs, same fix): clear the fetched body (also
-            // removes its own-tick poller — htmx cancels a trigger on an element once it leaves the
-            // DOM), drop the ?clane= selection so the NEXT table poll stops rendering this row at all
-            // while KEEPING the operator's chosen sort/order (a bare '/admin/agents' discarded them,
-            // so a reload after dismissing silently reset the table to the default order), then return
-            // focus to the Details button by STABLE id ({{ row.trigger_id }}-details survives every poll's
-            // outerHTML swap) and remove THIS row from the DOM outright (x-show-hiding it left a dead
-            // node with this same id in place, so a re-click on the same lane inside the ≤5s poll
-            // window lost to it under hx-preserve's id match, wedging the row open=false/empty
-            // forever). Focus MUST move before removal — removing the focused element's ancestor first
-            // drops focus to <body> instead.
+            {# Full dismiss, mirroring _agent_detail_row.html's hide() (phaze-trof4 + phaze-fg8vq apply
+               identically here -- same shape, same bugs, same fix): clear the fetched body (also
+               removes its own-tick poller — htmx cancels a trigger on an element once it leaves the
+               DOM), drop the ?clane= selection so the NEXT table poll stops rendering this row at all
+               while KEEPING the operator's chosen sort/order (a bare '/admin/agents' discarded them,
+               so a reload after dismissing silently reset the table to the default order), then return
+               focus to the Details button by STABLE id ({{ row.trigger_id }}-details survives every poll's
+               outerHTML swap) and remove THIS row from the DOM outright (x-show-hiding it left a dead
+               node with this same id in place, so a re-click on the same lane inside the ≤5s poll
+               window lost to it under hx-preserve's id match, wedging the row open=false/empty
+               forever). Focus MUST move before removal — removing the focused element's ancestor first
+               drops focus to <body> instead. #}
             this.open = false;
             const el = document.getElementById('compute-lane-activity-{{ row.id }}');
             if (el) el.innerHTML = '';
-            try { history.replaceState({}, '', '/s/agents?{{ sort.query_params() }}'); } catch (e) { /* history unavailable: degrade */ }
+            try { history.replaceState({}, '', '/s/agents?{{ sort.query_params() }}'); } catch (e) { {# history unavailable: degrade #} }
             document.getElementById('{{ row.trigger_id }}-details')?.focus();
             this.$root.remove();
         }
@@ -53,7 +53,7 @@
     x-cloak
     @keydown.escape.window="if (open && ![...document.querySelectorAll('[role=&quot;dialog&quot;]')].some(d => d.getClientRects().length > 0)) hide()"
     class="bg-gray-50 dark:bg-phaze-panel/60">
-    <td colspan="7" class="px-4 py-4">
+    <td colspan="8" class="px-4 py-4">
         <div class="flex items-center justify-between gap-2">
             <h3 id="compute-lane-detail-heading-{{ row.id }}" tabindex="-1"
                 class="text-xs font-semibold uppercase tracking-wide text-muted ">Detail</h3>

@@ -1,12 +1,12 @@
-"""Canonical per-stage control constants (DB-free, agent-boundary-safe) -- Phase 37.
+"""Canonical per-stage control constants (DB-free, agent-boundary-safe).
 
 Single source of truth for the three agent pipeline stages, their registered SAQ
 function names, and the pause "park" sentinel. Every downstream consumer imports
 these EXACT constants rather than re-deriving them:
 
-- the before-enqueue ``apply_stage_control`` hook (Plan 37-02) -- stamps new jobs,
-- the pause endpoint (Plan 37-04) -- parks the queued backlog with ``scheduled = SENTINEL``,
-- the resume guard (Plan 37-04) -- un-parks ONLY rows whose ``scheduled == SENTINEL``,
+- the before-enqueue ``apply_stage_control`` hook -- stamps new jobs,
+- the pause endpoint -- parks the queued backlog with ``scheduled = SENTINEL``,
+- the resume guard -- un-parks ONLY rows whose ``scheduled == SENTINEL``,
 - the before-PROCESS ``enforce_stage_pause_on_process`` / after-process
   ``repark_if_stage_paused`` pair (phaze-geuq) -- covers SAQ's ``_retry`` re-queue path,
   which ``before_enqueue`` structurally cannot see.
@@ -20,12 +20,11 @@ the source of the key prefixes.
 ``SENTINEL = 9999999999`` is a fixed epoch-seconds value (year 2286) that is far beyond
 any legitimate ``scheduled`` (retry backoffs are ``now + small delay``; cron jobs are
 ``now + interval``). It is a SINGLE shared constant so the resume guard's
-``scheduled == SENTINEL`` comparison is exact -- never recompute it per call (37-RESEARCH
-SENTINEL value / Anti-Patterns).
+``scheduled == SENTINEL`` comparison is exact -- never recompute it per call.
 
-CRITICAL boundary rule (37-RESEARCH Pitfall 4): this module must NOT import
+CRITICAL boundary rule: this module must NOT import
 ``phaze.database``, ``phaze.tasks.session``, or ``sqlalchemy.ext.asyncio``. The
-``apply_stage_control`` before-enqueue hook (Plan 02) reads the control table through the
+``apply_stage_control`` before-enqueue hook reads the control table through the
 queue's own psycopg3 ``pool`` -- NOT SQLAlchemy -- so the agent worker can import this
 module without pulling the ORM/DB layer across the agent import boundary (covered by
 ``tests/shared/core/test_task_split.py``).
@@ -48,12 +47,10 @@ NEW enqueue -- but neither touches a job that was ACTIVE at pause time and later
 overridden) untouched, so ``next_retry_delay()`` returns ``0.0`` and the retried row is
 scheduled at (approximately) ``now()`` -- it dequeues on the very next poll, on a stage the
 operator believes is paused. Widening ``_PAUSE_SQL`` to also match ``status = 'active'``
-CANNOT fix this: it is a one-shot UPDATE issued once, at pause time, over rows that exist
-THEN; a job that fails and retries AFTER the pause UPDATE has already run was never touched
-by it and re-enters ``status = 'queued'`` through a completely different code path
-(``_retry``, not the pause endpoint) that the one-shot UPDATE cannot anticipate.
+CANNOT fix this: it is a one-shot UPDATE over the rows that exist at pause time, and a job
+that retries AFTER it re-enters ``status = 'queued'`` through ``_retry``.
 
-The chosen fix is a SECOND enforcement point at the WORKER's ``before_process`` /
+The fix is a SECOND enforcement point at the WORKER's ``before_process`` /
 ``after_process`` boundary (``saq/worker.py:341-438``), which runs on every dequeued job
 regardless of whether it arrived via ``enqueue()`` or ``_retry()``'s raw ``update()``:
 
@@ -143,8 +140,8 @@ SENTINEL: int = 9999999999
 # collapses a bulk enqueue to ~1 SELECT per stage per TTL window. Staleness is bounded and
 # harmless: the pause/priority endpoints issue the bulk saq_jobs UPDATE for the EXISTING
 # backlog, so the hook only stamps NEW jobs -- a <=5s lag before new jobs pick up a
-# just-changed priority is operationally invisible (37-RESEARCH Pitfall 5 / Open-Q2). TTL is
-# tunable; a single-user admin tool tolerates the bounded staleness.
+# just-changed priority is operationally invisible. TTL is tunable; a single-user admin tool
+# tolerates the bounded staleness.
 _CACHE_TTL_SECONDS: float = 5.0
 _cache: dict[str, tuple[bool, int]] = {}
 _cache_expires_at: float = 0.0
@@ -177,7 +174,7 @@ async def _read_stage_control(queue: Any, stage: str) -> tuple[bool, int]:
 
     Reads ``pipeline_stage_control`` through ``queue.pool`` (psycopg3 -- the SAME open
     PostgresQueue pool SAQ's own ``_enqueue`` uses) so the hook never imports the SQLAlchemy
-    engine / ``phaze.database`` (37-RESEARCH Pitfall 4, agent import boundary). A module-level
+    engine / ``phaze.database`` (agent import boundary). A module-level
     cache keyed by stage with a single monotonic ``_cache_expires_at`` window collapses
     bulk-enqueue reads; on window expiry the whole cache is dropped and a fresh window opens.
     Uses psycopg3 ``%(name)s`` paramstyle with a bound param -- never an f-string (T-37-01).
@@ -193,7 +190,7 @@ async def _read_stage_control(queue: Any, stage: str) -> tuple[bool, int]:
         )
         row = await cursor.fetchone()
     if row is None:
-        # No control row for this stage (pre-migration 020 / manually-deleted row). Best-effort:
+        # No control row for this stage (manually-deleted row). Best-effort:
         # enqueue unpaused at the mid-range default rather than subscripting None into the caller's
         # broad ``except`` as a misleading "read failed". NOT cached, so a freshly-seeded row is
         # picked up on the next enqueue instead of after the TTL window (WR-01).
@@ -217,11 +214,11 @@ async def apply_stage_control(job: Job) -> None:
     TTL-cached control table and sets ``job.priority`` (plus :data:`REANALYSIS_PRIORITY_OFFSET` for a
     job whose ``meta`` carries :data:`REANALYSIS_META_KEY`); if the stage is paused, ALSO parks the
     job by setting ``job.scheduled = SENTINEL`` so it fails the dequeue's ``now >= scheduled``
-    gate (REQ-37-1). Non-stage jobs are left completely untouched.
+    gate. Non-stage jobs are left completely untouched.
 
     Best-effort (mirrors :func:`apply_deterministic_key`): ANY control-read failure logs a
     warning and returns without mutating, so the job enqueues at the default/unpaused state.
-    A control-table hiccup must NEVER block an enqueue (37-RESEARCH Pitfall 4 / T-37-02).
+    A control-table hiccup must NEVER block an enqueue (T-37-02).
     """
     stage = _FUNCTION_TO_STAGE.get(job.function)
     if stage is None:

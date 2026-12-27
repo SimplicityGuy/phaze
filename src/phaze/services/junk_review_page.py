@@ -88,6 +88,22 @@ SIGNATURE_LABELS: dict[str, str] = {
 }
 """The junk signature each detector reason stands for, as the page names it."""
 
+LIVE_STATUSES: frozenset[JunkReviewStatus] = frozenset(JunkReviewStatus) - TERMINAL_STATUSES
+"""Every status a live copy can be in: what the page's group queries read, and what :data:`STATE_WORDS` must name."""
+
+STATE_WORDS: dict[str, str] = {
+    JunkReviewStatus.PENDING: "pending",
+    JunkReviewStatus.APPROVED: "approved",
+    JunkReviewStatus.REJECTED: "kept",
+    JunkReviewStatus.EXECUTING: "sent to quarantine",
+}
+"""The ONE word per state, used by a group's badges and by each copy's line (phaze-ubkuf).
+
+``executing`` is set when the run step claims the row, before its job is sent: "sent to quarantine"
+is true whether the job is still waiting for the agent or the agent is already moving the file.
+Display only: stored values, API fields and what gets queued are unchanged.
+"""
+
 
 class JunkReviewTokenInvalid(ValueError):
     """The submitted review token is not one this page rendered (malformed, or for another group)."""
@@ -110,6 +126,11 @@ class JunkMember:
     file_type: str
     status: str
     linked: bool
+
+    @property
+    def label(self) -> str:
+        """The word this copy's state shows, the same one the group's badge uses (:data:`STATE_WORDS`)."""
+        return STATE_WORDS[self.status]
 
 
 @dataclass(frozen=True)
@@ -174,6 +195,10 @@ class JunkGroup:
     @property
     def signature(self) -> str:
         return " / ".join(SIGNATURE_LABELS.get(reason, reason) for reason in self.reasons) or "No live copies"
+
+    def word(self, status: str) -> str:
+        """The one word for ``status`` (:data:`STATE_WORDS`): the badge and the copy line both call this."""
+        return STATE_WORDS[status]
 
 
 @dataclass(frozen=True)
@@ -241,7 +266,7 @@ async def _live_states(session: AsyncSession, hashes: Sequence[str]) -> dict[str
             CompanionJunkReview.file_size,
             CompanionJunkReview.updated_at,
         )
-        .where(CompanionJunkReview.sha256_hash.in_(hashes), CompanionJunkReview.status.not_in(TERMINAL_STATUSES))
+        .where(CompanionJunkReview.sha256_hash.in_(hashes), CompanionJunkReview.status.in_(LIVE_STATUSES))
         .order_by(CompanionJunkReview.id)
         .with_for_update()
     )
@@ -310,7 +335,7 @@ async def load_groups(session: AsyncSession, hashes: Sequence[str]) -> dict[str,
                 CompanionJunkReview.status,
                 CompanionJunkReview.updated_at,
             )
-            .where(CompanionJunkReview.sha256_hash.in_(hashes), CompanionJunkReview.status.not_in(TERMINAL_STATUSES))
+            .where(CompanionJunkReview.sha256_hash.in_(hashes), CompanionJunkReview.status.in_(LIVE_STATUSES))
             .order_by(CompanionJunkReview.sha256_hash, CompanionJunkReview.agent_id, CompanionJunkReview.original_path)
         )
     ).all()
@@ -427,7 +452,7 @@ async def read_group_excerpt(session: AsyncSession, task_router: AgentTaskRouter
                 FileRecord,
                 (FileRecord.id == CompanionJunkReview.file_id) & (FileRecord.sha256_hash == CompanionJunkReview.sha256_hash),
             )
-            .where(CompanionJunkReview.sha256_hash == sha256_hash, CompanionJunkReview.status.not_in(TERMINAL_STATUSES))
+            .where(CompanionJunkReview.sha256_hash == sha256_hash, CompanionJunkReview.status.in_(LIVE_STATUSES))
             .order_by(CompanionJunkReview.status != JunkReviewStatus.PENDING, CompanionJunkReview.agent_id, CompanionJunkReview.original_path)
         )
     ).all()

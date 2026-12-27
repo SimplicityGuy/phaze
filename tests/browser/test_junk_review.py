@@ -92,7 +92,7 @@ async def test_shared_workflow_help_is_accessible_above_a_long_narrow_list(page:
         assert await cards.last.locator("input[type=radio]:checked").count() == 1
         assert await cards.last.get_by_text("Review decision", exact=True).is_enabled()
         assert "Recommended keeper:" in await cards.last.inner_text()
-        assert "Nothing is archived until confirmation" in await cards.last.inner_text()
+        assert "Nothing is set aside until confirmation" in await cards.last.inner_text()
     else:
         assert body.count("Approve a group, then run the quarantine") == 1
         assert await cards.last.get_by_role("button", name="Approve 2 pending copies for quarantine:", exact=False).is_enabled()
@@ -136,7 +136,7 @@ async def test_approve_then_run_swaps_the_card_and_announces_each_outcome(page: 
     assert all(row.original_path in prompts[0] for row in rows), "the confirmation must name the files it will move"
 
     status = await page.locator("#junk-review-status").inner_text()
-    assert "of 2 copies approved" in status, f"the run's outcome never reached the live region: {status!r}"
+    assert "Quarantine queued for 2 files." in status, f"the run's outcome never reached the live region: {status!r}"
     assert await page.evaluate("window.__documentAlive === true"), "a decision reloaded the document"
 
 
@@ -246,3 +246,43 @@ async def test_the_quarantine_button_is_not_beside_undo_at_390_px(page: Any, see
     assert undo is not None and quarantine is not None
     vertical_gap = quarantine["y"] - (undo["y"] + undo["height"])
     assert vertical_gap >= 24, f"Quarantine approved sits {vertical_gap:.0f}px below Undo; it must not be adjacent to it"
+
+
+@pytest.mark.parametrize("width", [390, 1440])
+async def test_one_word_per_state_and_one_noun_per_count_at_both_widths(page: Any, seed: Any, width: int) -> None:
+    """phaze-ubkuf: the badge and each copy line say the same word, and '1 group' reads as one group, at phone and desktop widths."""
+    rows = await seed.junk_group(count=2)
+    sha = rows[0].sha256_hash
+    card = f"#junk-group-{sha}"
+    await page.set_viewport_size({"width": width, "height": 900})
+    await open_shell(page, "/s/junk")
+
+    subcount = await page.locator("#stage-workspace-subcount").inner_text()
+    assert "1 groups" not in subcount
+    assert "awaiting a decision or a run" in subcount
+    lines = await page.locator(f"{card} [aria-label='Copies of this content'] li").all_inner_texts()
+    assert len(lines) == 2 and all(line.rstrip().endswith("pending") for line in lines), lines
+    assert "2 pending" in await page.locator(card).inner_text()
+
+    await click_swap(page, f"{card} button:text-is('Approve')")
+    await settled(page)
+    lines = await page.locator(f"{card} [aria-label='Copies of this content'] li").all_inner_texts()
+    assert all(line.rstrip().endswith("approved") for line in lines), lines
+    assert "2 approved" in await page.locator(card).inner_text()
+
+
+@pytest.mark.parametrize(("groups", "label"), [(1, "1 junk group awaiting review"), (2, "2 junk groups awaiting review")])
+async def test_the_rail_names_the_junk_count_with_its_noun(page: Any, seed: Any, groups: int, label: str) -> None:
+    """phaze-ubkuf: the rail's junk count reads as one group or many, in its title and its accessible name."""
+    for _ in range(groups):
+        await seed.junk_group(count=2)
+    await open_shell(page, "/s/junk")
+
+    # The rail reads a process-wide count that refreshes every few seconds, so wait for the refresh to land.
+    await page.wait_for_function(
+        "label => [...document.querySelectorAll(\"span[aria-label*='junk group']\")].some(el => el.getAttribute('aria-label') === label)",
+        arg=label,
+        timeout=20_000,
+    )
+    count = page.locator("span[aria-label*='junk group']").first
+    assert await count.get_attribute("title") == label

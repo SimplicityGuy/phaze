@@ -33,10 +33,9 @@ from tests.browser.helpers import click_swap, open_shell, settled, settled_focus
 pytestmark = pytest.mark.browser
 
 
-# The desktop table and the sub-``md`` card list BOTH render a Details button per row, wired to the
-# same ``/record/{id}``. A bare ``[hx-get="/record/..."]`` therefore matches two elements and
-# Playwright's strict mode fails the click -- scope to the ``hidden md:block`` table wrapper.
-_DESKTOP_TABLE = "#files-table-view .md\\:block"
+# phaze-1cbyn: the Files table renders each file ONCE (the phone card is the same row restyled), so
+# this is simply the table. It used to scope past a second, card copy of every Details button.
+_DESKTOP_TABLE = "#files-table-view table.files-matrix"
 
 # An INVENTED filename in the product's naming shape (CLAUDE.md sanctions these explicitly), used by
 # the ⌘K path only. It has to be word-shaped for the reason test_command_palette_search.py documents
@@ -117,23 +116,27 @@ async def test_stage_pills_fit_after_restoring_narrow_columns(page: Any, seed: A
     await page.wait_for_selector(f"#files-stage-pill-metadata-{record.id}", state="attached")
     geometry = await page.evaluate("""() => [...document.querySelectorAll('#files-table-view tbody tr[id] td')]
         .filter(cell => cell.checkVisibility()).flatMap(cell => [...cell.querySelectorAll('.rounded-full, button[hx-post]')].map(pill => {
-            const c = cell.getBoundingClientRect(), p = pill.getBoundingClientRect();
-            return {text: pill.innerText, left: p.left - c.left, right: c.right - p.right};
+            const c = cell.getBoundingClientRect(), p = pill.getBoundingClientRect(), r = cell.closest('tr').getBoundingClientRect();
+            return {text: pill.innerText, left: p.left - c.left, right: c.right - p.right, row_right: r.right - p.right};
         }))""")
-    if viewport_width >= 1280:
-        assert geometry, "the xl table must render stage status pills"
+    assert geometry, "every width renders the stage status pills (phaze-1cbyn: the card shows them too)"
+    if viewport_width >= 1440:
+        # The table layout: saved widths below a column's floor are clamped to it, so pills stay inside.
         assert all(item["left"] >= 8 and item["right"] >= 8 for item in geometry), geometry
     else:
-        assert not geometry, "tablet stage columns stay hidden; Current State is next-action text"
+        # The card layout: each labeled pill sits inside its card, and the next-action text inside its cell.
+        assert all(item["row_right"] >= 0 for item in geometry), geometry
         layout = await page.evaluate("""() => [...document.querySelectorAll('#files-table-view [id^=files-current-status-]')].map(summary => {
             const cell = summary.closest('td').getBoundingClientRect();
             const details = summary.closest('td').nextElementSibling.getBoundingClientRect();
             const range = document.createRange(); range.selectNodeContents(summary);
-            return {right: Math.max(...[...range.getClientRects()].map(r => r.right)), cellRight: cell.right, detailsLeft: details.left};
+            return {right: Math.max(...[...range.getClientRects()].map(r => r.right)), cellRight: cell.right, cellBottom: cell.bottom,
+                    detailsTop: details.top};
         })""")
-        assert layout and all(item["right"] <= item["cellRight"] and item["cellRight"] <= item["detailsLeft"] for item in layout), layout
+        # On the card the summary takes a full line and Details sits on the line below it.
+        assert layout and all(item["right"] <= item["cellRight"] and item["cellBottom"] <= item["detailsTop"] for item in layout), layout
     assert (
-        await page.locator(f"#files-stage-pill-metadata-{record.id}").evaluate("el => el.closest('tr').querySelector('td').textContent.trim()")
+        await page.locator(f"#files-stage-pill-metadata-{record.id}").evaluate("el => el.closest('tr').querySelector('td span').textContent.trim()")
         == "song.mp3"
     )
     legend = page.locator("#files-table-view [data-stage-legend]")
@@ -462,23 +465,25 @@ async def test_sorting_a_column_re_renders_its_own_aria_sort(page: Any, seed: An
     await open_shell(page, "/s/files")
     await settled(page)
 
+    # phaze-1cbyn: Type is a line inside the File cell now (sorted from the Sort-by form), so the
+    # second sortable header here is Metadata.
     file_header = f'{_DESKTOP_TABLE} th:has(button:text-is("File"))'
-    type_header = f'{_DESKTOP_TABLE} th:has(button:text-is("Type"))'
+    metadata_header = f'{_DESKTOP_TABLE} th:has(button:text-is("Metadata"))'
     assert await page.get_attribute(file_header, "aria-sort") == "ascending", "the default Files order is not announced on the File column"
-    assert await page.get_attribute(type_header, "aria-sort") == "none"
+    assert await page.get_attribute(metadata_header, "aria-sort") == "none"
 
-    await click_swap(page, f"{type_header} button")
+    await click_swap(page, f"{metadata_header} button")
     await page.wait_for_function(
         """() => {
             const headers = [...document.querySelectorAll('#files-table-view th')];
-            return headers.some(th => th.innerText.trim().startsWith('TYPE') && th.getAttribute('aria-sort') === 'ascending');
+            return headers.some(th => th.innerText.trim().startsWith('METADATA') && th.getAttribute('aria-sort') === 'ascending');
         }"""
     )
 
     assert await page.get_attribute(file_header, "aria-sort") == "none", (
         "the previously-sorted column still announces itself as sorted — two columns now claim to order the table"
     )
-    assert "sort=type" in page.url, "the chosen order was not pushed, so a reload would silently drop it"
+    assert "sort=metadata" in page.url, "the chosen order was not pushed, so a reload would silently drop it"
 
 
 async def _focus_state(page: Any) -> dict[str, Any]:
@@ -576,18 +581,16 @@ async def test_glyph_cells_legend_and_record_skip_refresh_keep_accessible_meanin
     assert await table.get_attribute("title") == "Metadata: not started"
     assert await table.get_attribute("data-status-variant") == "glyph"
 
-    mobile = page.locator(f"#files-mobile-stage-pill-metadata-{file.id} [aria-label]")
-    assert "not started" in (await mobile.text_content() or "")
+    # phaze-1cbyn: no phone-card copy -- the glyph cell above IS the card's, with a visible stage label.
+    assert await page.locator("#files-mobile-stage-pill-metadata-" + str(file.id)).count() == 0
     legend = page.locator("[data-stage-legend]")
     assert await legend.locator("[data-stage-bucket]").count() == 7
     assert await legend.evaluate("el => !el.closest('[aria-hidden=true]')")
     assert not await page.evaluate("document.documentElement.scrollWidth > innerWidth")
+    assert await table.is_visible()
     if viewport_width == 390:
-        disclosure = page.get_by_text("Stage details", exact=True)
-        await disclosure.focus()
-        await page.keyboard.press("Enter")
-        assert await mobile.is_visible()
-        assert "not started" in (await mobile.inner_text()).lower()
+        label = table.locator("xpath=ancestor::td[1]").locator(".fm-label")
+        assert await label.text_content() == "Metadata" and await label.is_visible()
     details = page.get_by_role("button", name="Open details for glyph.mp3", exact=True)
     await details.focus()
     await page.keyboard.press("Enter")
@@ -630,8 +633,10 @@ async def test_files_density_chips_keep_query_widths_and_history(page: Any, seed
     }""")
     await open_shell(page, "/s/files?stage=metadata&page_size=20&scope=media&sort=type&order=desc")
     assert await page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
-    row_selector = "[data-files-density-card]" if viewport_width == 390 else f"{_DESKTOP_TABLE} tbody tr[id]"
-    cell_selector = "[data-files-density-card]" if viewport_width == 390 else f"{_DESKTOP_TABLE} [data-files-density-cell]"
+    # phaze-1cbyn: one row per file; on the card layout (390) the density padding is the row's, on the
+    # table layout (1440) each cell's.
+    row_selector = f"{_DESKTOP_TABLE} tbody tr[id]"
+    cell_selector = row_selector if viewport_width == 390 else f"{_DESKTOP_TABLE} tbody tr[id] td.fm-name"
     row = page.locator(row_selector).first
     cell = page.locator(cell_selector).first
     comfortable = await row.bounding_box()
@@ -644,7 +649,7 @@ async def test_files_density_chips_keep_query_widths_and_history(page: Any, seed
     compact = await row.bounding_box()
     assert compact is not None and compact["height"] < comfortable["height"] - 4
     assert await cell.evaluate("el => parseFloat(getComputedStyle(el).paddingTop)") == (8 if viewport_width == 390 else 4)
-    assert await cell.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)") == 12
+    assert await cell.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)") == (16 if viewport_width == 390 else 12)
     assert await compact_button.get_attribute("aria-pressed") == "true"
     assert await page.evaluate("localStorage.getItem('phaze-files-density')") == "compact"
     await page.evaluate("window.__c2DocumentAlive = true")
@@ -738,19 +743,17 @@ async def test_stage_scope_and_failure_next_action_match_native_files_and_record
     await page.set_viewport_size({"width": viewport_width, "height": 1000})
     await page.add_init_script(f"localStorage.setItem('phaze-theme', '{theme}')")
     await open_shell(page, "/s/files")
-    prefix = "files-mobile" if viewport_width == 390 else "files"
-    if viewport_width == 390:
-        await page.locator(f"#{prefix}-current-status-{sidecar.id}").locator("..").locator("..").get_by_text("Stage details", exact=True).click()
+    prefix = "files"  # phaze-1cbyn: one id space at every width; the card shows every stage, no disclosure
     scoped = page.locator(f"#{prefix}-stage-pill-metadata-{sidecar.id} [aria-label]")
     await scoped.wait_for(state="visible")
     assert await scoped.get_attribute("aria-label") == "Metadata: not applicable"
-    assert await scoped.get_attribute("data-status-variant") == ("glyph" if viewport_width >= 1440 else None)
+    assert await scoped.get_attribute("data-status-variant") == "glyph"
     assert (
         await page.locator(f"#{prefix}-current-status-{sidecar.id}").inner_text()
-        == "Outside ordinary media processing; workflow awaits prerequisites"
+        == "Not a music or video file, so phaze reads no tags from it and doesn't analyse it"
     )
     assert await page.locator(f"#{prefix}-current-status-{media.id}").inner_text() == "Awaiting Metadata processing"
-    assert await page.locator(f"#{prefix}-current-status-{failed.id}").inner_text() == "Inspect Analyze error and recovery options"
+    assert await page.locator(f"#{prefix}-current-status-{failed.id}").inner_text() == "Analyze failed: Synthetic decode failure"
     assert await page.locator("[data-stage-applicability=not_applicable]").inner_text() == "∅ not applicable"
     if viewport_width >= 1440:
         geometry = await page.evaluate("""() => [...document.querySelectorAll('#files-table-view [id^=files-current-status-]')].map(summary => {
@@ -788,9 +791,7 @@ async def test_historical_nonmedia_retry_is_scoped_native_and_updates_matching_o
     await seed.session.commit()
     await page.set_viewport_size({"width": viewport_width, "height": 1000})
     await open_shell(page, "/s/files")
-    prefix = "files-mobile" if viewport_width == 390 else "files"
-    if viewport_width == 390:
-        await page.locator(f"#{prefix}-current-status-{failed.id}").locator("..").locator("..").get_by_text("Stage details", exact=True).click()
+    prefix = "files"  # phaze-1cbyn: one id space at every width; Retry is visible on the card too
     retry = page.locator(f"#{prefix}-stage-pill-metadata-{failed.id}").get_by_role("button", name="Retry Metadata for this file")
     await retry.wait_for(state="visible")
     await retry.focus()
@@ -803,9 +804,9 @@ async def test_historical_nonmedia_retry_is_scoped_native_and_updates_matching_o
     response = await submitted.value
     assert response.status == 200
     body = await response.text()
-    assert "re-queued 1 failed file(s)" in body.lower(), body
+    assert "re-queued 1 failed file" in body.lower(), body
     # phaze-itjat: the per-row ack is an OOB toast, not text in the row (an inline ack overlapped the neighbouring cells).
-    toast = page.locator("#toast-container [role=status]", has_text="Re-queued 1 failed file(s)")
+    toast = page.locator("#toast-container [role=status]", has_text="Re-queued 1 failed file")
     await toast.wait_for(state="visible")
     assert (await page.locator(f"#retry-result-{prefix}-{failed.id}-metadata").inner_text()).strip() == ""
     # A success is transient: main 7719069a's toast hides itself after 5 s. This is also the control for the failure

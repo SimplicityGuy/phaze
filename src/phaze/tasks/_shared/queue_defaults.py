@@ -1,30 +1,14 @@
-"""Shared SAQ `before_enqueue` hook -- applies project-wide Job defaults (Phase 27 UAT Gap 1).
+"""Shared SAQ `before_enqueue` hook -- applies project-wide Job defaults.
 
-Background
-----------
-SAQ 0.26.3's ``Worker.__init__`` does **not** accept ``timeout``, ``retries``, or
-``keep_result``. Those keys are per-Job settings (defaults: 10s timeout, 1 retry,
-600s ttl) and must be applied to each :class:`saq.Job` individually -- either at
-``Queue.enqueue(...)`` call sites or via a ``before_enqueue`` callback registered
-on the :class:`saq.Queue`.
-
-Phaze previously passed the three keys through the ``settings`` dict consumed by
-``saq <module>.settings`` (see ``phaze.tasks.controller.settings`` and
-``phaze.tasks.agent_worker.settings``). The CLI then handed the dict to
-``Worker.__init__`` which rejected the unknown kwargs with ``TypeError`` -- this
-prevented the ``worker`` service from starting on a fresh docker compose stack
-(Phase 27 UAT Gap 1).
-
-The fix:
-
-1. Drop ``timeout`` / ``retries`` / ``keep_result`` from both ``settings`` dicts.
-2. Preserve the project's policy defaults (longer timeouts + retry budget than
-   SAQ ships with) by registering :func:`apply_project_job_defaults` as a
-   ``before_enqueue`` callback on each Queue. The hook reads
-   :func:`phaze.config.get_settings` to obtain the role's
-   ``worker_job_timeout`` / ``worker_max_retries`` / ``worker_keep_result``
-   values and applies them to every Job whose corresponding attribute is still
-   at its SAQ default.
+SAQ's ``Worker.__init__`` does **not** accept ``timeout``, ``retries``, or
+``keep_result``: passing them through a ``saq <module>.settings`` dict makes the
+worker fail to start with ``TypeError``. They are per-Job settings (defaults: 10s
+timeout, 1 retry, 600s ttl), so the project's policy (longer timeouts and a larger
+retry budget than SAQ ships with) is applied here, as a ``before_enqueue`` callback
+on each Queue: :func:`apply_project_job_defaults` reads the role's
+``worker_job_timeout`` / ``worker_max_retries`` / ``worker_keep_result`` from
+:func:`phaze.config.get_settings` and applies them to every Job whose attribute is
+still at its SAQ default.
 
 The "still at its SAQ default" check is necessary because enqueue call sites
 (e.g., :mod:`phaze.tasks.execution`) deliberately override per-job settings
@@ -34,39 +18,23 @@ Both :class:`ControlSettings` and :class:`AgentSettings` expose the three knobs
 on the shared :class:`BaseSettings` base, so the hook works for both roles
 without further dispatch.
 
-Per-function job policy (phaze-plpnf, re-shaped by phaze-w55w1)
---------------------------------------------------------------
-Live logs on 2026-08-11 showed a steady stream of ``process_file`` jobs dying at exactly 600s
-with a SAQ ``TimeoutError``, carrying ``timeout=600`` / ``retries=4`` -- the ROLE defaults above
--- while ``process_file``'s sole producer (:func:`phaze.services.analysis_enqueue.enqueue_process_file`)
-pinned an explicit policy (``timeout=7200`` / ``retries=2`` at the time; ``timeout=0`` /
-``retries=2`` since phaze-w55w1). Root cause: recovery's ledger replay
+Per-function job policy (phaze-plpnf)
+-------------------------------------
+The generic fill cannot know that ONE function has its own policy. Recovery's ledger replay
 (:func:`phaze.tasks.reenqueue._replay_row`) replays a ``scheduling_ledger`` row's STORED
-``timeout``/``retries`` when present, but those columns are nullable and rows written before the
-Phase-45 capture columns existed carry NULL -- so the replay omits both kwargs entirely and this
-hook's generic "still at the SAQ default" fill runs instead, landing on the ROLE default
-(600s/4 retries) rather than ``process_file``'s own policy. A long analysis then burns its whole
-retry budget at 1/12th of the timeout it needs and goes terminal ``ANALYSIS_FAILED``.
+``timeout``/``retries``, but those columns are nullable; a row carrying NULL replays with
+neither kwarg, the generic fill lands on the ROLE default (600s / 4 retries), and a long
+``process_file`` analysis burns its whole retry budget at a fraction of the bound it needs and
+goes terminal ``ANALYSIS_FAILED``. So after the generic fill, a function in
+:data:`_FUNCTION_JOB_POLICY` has its ``timeout`` PINNED to the policy value and its ``retries``
+capped to the policy's maximum (each retry can run a full analysis, so extra retries are not
+"safer", they are extra hours), whatever the producer or replay path. On the sole
+``process_file`` producer, which already emits that policy, this is a no-op.
 
-The generic fill above is deliberately GENERIC -- it exists to give every job a sane role-level
-default, and call sites that want something else pass explicit values, which the "still at SAQ
-default" check preserves. It has no way to know that ONE function (``process_file``) has its own
-policy that is not the role default. :data:`_FUNCTION_JOB_POLICY` closes that gap: after the
-generic fill runs, a function listed here has its ``timeout`` PINNED to the policy value and its
-``retries`` capped to at most the policy's maximum (never run with MORE retry churn than its
-policy budgets -- each retry can itself run a full analysis, so extra retries are not "safer",
-they are extra hours). This is enforced regardless of producer or replay path: the SOLE current
-``process_file`` producer already emits exactly that policy, so this step is a no-op on that path
-and only bites a job that reached this hook WITHOUT it -- exactly the replay-with-NULL-bounds
-path above.
-
-``execute_approved_batch`` (phaze-3me4j, review R1 F4)
------------------------------------------------------
-Execute jobs used to take the role default too (600 s, 4 retries) for a chunk of up to 500 file
-moves. They are now listed in both tables: ``timeout=0`` plus a fixed silence ``heartbeat``
-(``constants.EXECUTE_JOB_HEARTBEAT_SEC``), with the retry budget left at the role default. Their
-producer passes no bounds, so this hook is the only place the policy is set, for a fresh dispatch
-and a ledger replay alike.
+``execute_approved_batch`` (phaze-3me4j) is in both tables: ``timeout=0`` plus a fixed silence
+``heartbeat`` (``constants.EXECUTE_JOB_HEARTBEAT_SEC``), retries at the role default. Its
+producer passes no bounds, so this hook is the only place the policy is set, for a fresh
+dispatch and a ledger replay alike.
 """
 
 from __future__ import annotations
@@ -86,7 +54,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-# SAQ 0.26.3 Job dataclass defaults -- pinned here so the "still at default"
+# SAQ Job dataclass defaults -- pinned here so the "still at default"
 # predicate is explicit and grep-able. If SAQ bumps these, this module is the
 # single source of truth that needs updating.
 _SAQ_DEFAULT_TIMEOUT = 10
@@ -100,13 +68,10 @@ _SAQ_DEFAULT_TTL = 600
 # add a new pinned-policy function here, never as a one-off clobber-guard scattered at a
 # call site.
 #
-# phaze-w55w1 changed ``timeout`` from a FLOOR ("raise to at least") to a PIN ("set to
-# exactly"). A floor cannot express ``process_file``'s policy any more, because that policy is
-# now ``timeout=0`` -- SAQ's "disabled" -- and ``0`` is below every value a floor could raise
-# from, so a floor would silently leave a replayed job on the 600s role default and reintroduce
-# the exact phaze-plpnf defect (a long analysis dying at 1/12th the bound it needs) that this
-# table exists to prevent. Pinning is also strictly more faithful to what the table means: a
-# function listed here has ONE timeout policy, not a minimum.
+# ``timeout`` is a PIN, never a FLOOR (phaze-w55w1): ``process_file``'s policy is ``timeout=0``
+# -- SAQ's "disabled" -- and ``0`` is below every value a floor could raise from, so a floor
+# would leave a replayed job on the 600s role default (a long analysis dying at a fraction of the
+# bound it needs). A function listed here has ONE timeout policy, not a minimum.
 #
 # A ``max_retries`` of ``None`` pins the timeout only and leaves the retry budget to the generic
 # fill above (or to the producer).
@@ -116,11 +81,10 @@ _FUNCTION_JOB_POLICY: dict[str, tuple[int, int | None]] = {
     # ``docs/design/0007-windowed-analysis.md`` §7 -- plus the
     # locked 1-2 retry band that kills long-file re-analysis churn).
     "process_file": (0, 2),
-    # phaze-3me4j (review R1 F4): one job moves a chunk of up to 500 files and reads each in full
-    # at least once, so the 600 s role default capped a chunk at ~45 GB at 150 MB/s while a chunk
-    # of concert sets is hundreds of GB. No wall clock fits, so none is set: liveness is the
-    # progress-touched heartbeat below. The producer (``execution_dispatch_protocol``) passes no
-    # bounds, so before this entry every execute job took the role default.
+    # phaze-3me4j: one job moves a chunk of up to 500 files and reads each in full at least once,
+    # so the 600 s role default caps a chunk at ~45 GB at 150 MB/s while a chunk of concert sets is
+    # hundreds of GB. No wall clock fits, so none is set: liveness is the progress-touched
+    # heartbeat below. The producer (``execution_dispatch_protocol``) passes no bounds.
     "execute_approved_batch": (0, None),
 }
 
@@ -166,14 +130,11 @@ async def apply_project_job_defaults(job: Job) -> None:
     That makes it the single chokepoint guaranteeing ``process_file`` runs under its
     current policy (``timeout=0`` + a derived progress ``heartbeat``, ``retries=2``)
     no matter which producer or replay path enqueued it -- including a recovery replay
-    of a legacy ``scheduling_ledger`` row with NULL captured bounds, or one carrying
-    the pre-phaze-w55w1 7200s wall clock that must NOT be honoured.
+    of a ``scheduling_ledger`` row with NULL captured bounds, or one carrying an old
+    7200s wall clock that must NOT be honoured.
 
-    The hook is registered via ``Queue.register_before_enqueue(...)`` from each
-    role's settings module (``controller.py`` + ``agent_worker.py``). SAQ awaits
-    the callback before persisting the job to the ``PostgresQueue`` broker (Phase
-    36), so attribute mutations here are seen by the worker that later dequeues
-    the job.
+    SAQ awaits the callback before persisting the job to the ``PostgresQueue`` broker,
+    so attribute mutations here are seen by the worker that later dequeues the job.
     """
     # Resolve via the `phaze.config` module attribute (not a local import) so
     # tests can monkeypatch `phaze.config.get_settings` and see the override.

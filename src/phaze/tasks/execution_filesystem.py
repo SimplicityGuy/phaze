@@ -4,8 +4,8 @@ This module owns the destructive half of execution: containment-safe destination
 resolution, no-clobber claims, same- and cross-filesystem movement, bounded
 streaming copies, hashes, commit markers, and crash/replay recovery.  It has no
 SAQ, HTTP-client, reporting, or application-persistence dependency.  The
-``phaze.tasks.execution`` adapter owns those concerns and injects its compatibility
-facade as ``FilesystemPrimitives`` so historical patch points continue to resolve.
+``phaze.tasks.execution`` task owns those concerns and hands the engine one
+``FilesystemPrimitives`` object; a test overrides a primitive on that object.
 
 The crash model is intentionally asymmetric.  A same-filesystem move is claimed
 with a hard link before the source is removed.  A cross-filesystem move is copied
@@ -15,13 +15,12 @@ authorizes deleting a source: replay also requires proposal-specific corroborati
 
 Sibling names (phaze-i2eqh).  The staging copy and the commit marker live in the
 destination directory, so the destination filesystem's NAME_MAX bounds them too.
-They used to be the destination name plus a ~53-byte suffix, so a legal 205-byte
-destination published its copy and then could not create its marker: the source
-was kept, the copy stayed, and every replay refused the copy as a foreign occupant.
-Both names are now built from fixed-length ids only (``SIDECAR_NAME_BYTES``), the
-replay still recognises a marker written under the old naming by a pre-deploy
-attempt, and ``check_destination_name_fits`` refuses a name the destination cannot
-hold before anything is written.
+Both are built from fixed-length ids only (``SIDECAR_NAME_BYTES``): a name derived
+from the destination would let a legal long destination publish its copy and then
+fail to create its marker, so every replay refuses the copy as a foreign occupant.
+The replay still recognises a marker written under the old, name-derived naming,
+and ``check_destination_name_fits`` refuses a name the destination cannot hold
+before anything is written.
 
 Liveness (phaze-3me4j).  An execute job has no wall-clock bound, only a SAQ
 heartbeat, so a multi-hour copy must keep touching its job while it works.  The
@@ -42,6 +41,7 @@ import errno
 import hashlib
 import os
 import shutil
+import stat
 import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol
 import uuid
@@ -206,6 +206,8 @@ class FilesystemPrimitives(Protocol):
 
     def resolve_containment(self, candidate: str, roots: list[str]) -> tuple[Path, Path]: ...
 
+    def hash_move_source(self, source: Path) -> str: ...
+
     def resolve_destination(
         self,
         item: ExecuteBatchProposalItem,
@@ -290,6 +292,17 @@ class LocalFilesystemPrimitives:
         dest_dir = (owning_root / item.proposed_path) if item.proposed_path else original.parent
         resolved, _ = self.resolve_containment(str(dest_dir / item.proposed_filename), scan_roots)
         return resolved
+
+    def hash_move_source(self, source: Path) -> str:
+        """Capture authoritative source identity with bounded, no-follow reads."""
+        digest = hashlib.sha256()
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError("move source is not a regular file")
+            for chunk in iter(lambda: handle.read(COPY_CHUNK_BYTES), b""):
+                digest.update(chunk)
+                report_io_progress(len(chunk))
+        return digest.hexdigest()
 
     def sha256_of_file(self, path: Path) -> str:
         """Hash a file without loading it into memory."""
@@ -379,7 +392,7 @@ class LocalFilesystemPrimitives:
         Best-effort: a destination filesystem that cannot fsync a directory fd
         (reported by some network and FUSE mounts) must not turn every cross-fs
         move onto it into a failure.  It is logged once per directory, without
-        the path, and the move proceeds with the pre-phaze-ihje6 durability.
+        the path, and the move proceeds without the directory fsync.
         """
         fd = os.open(directory, os.O_RDONLY)
         try:

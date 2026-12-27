@@ -636,7 +636,7 @@ async def test_stage_only_any_status_does_not_show_clear_filter_or_filtered_empt
 
 def _desktop_row(body: str, marker: str) -> str:
     """Return the desktop ``<tr>`` whose file path carries ``marker`` -- so a pill is checked in ITS row."""
-    for chunk in body.split('<tr id="files-row-')[1:]:
+    for chunk in body.split('<tr role="row" id="files-row-')[1:]:
         row = chunk.split("</tr>", 1)[0]
         if f"{marker}-" in row:
             return row

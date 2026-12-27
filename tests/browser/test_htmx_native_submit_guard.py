@@ -193,7 +193,7 @@ async def test_staging_a_keeper_the_instant_the_dedupe_workspace_swaps_in_still_
         await page.wait_for_function(
             """hash => {
                 const card = document.querySelector(`#dupe-group-${hash}`);
-                return card !== null && card.innerText.includes('Archive');
+                return card !== null && card.innerText.includes('Set aside');
             }""",
             arg=group_hash,
         )
@@ -440,7 +440,7 @@ async def test_every_guarded_button_on_its_own_route_is_released_by_htmx(page: A
     await settled(page)
     # Scoped to the DESKTOP table the same way test_files_record.py scopes it: the responsive list
     # renders a second control with the same hx-get, and an unscoped selector is two matches.
-    await page.click(f'#files-table-view .md\\:block button[hx-get="/record/{target.id}"]')
+    await page.click(f'#files-table-view table.files-matrix button[hx-get="/record/{target.id}"]')
     await page.wait_for_selector("#record-body h2")
     await released("record force-skip", "#record-body form button[type=submit]", "force-skip submits")
 

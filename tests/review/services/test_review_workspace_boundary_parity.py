@@ -56,11 +56,13 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert actual.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     # phaze-vecbf: the additive violations channel is empty for these valid destinations.
     assert all(row["violations"] == [] for row in actual.rows)
+    # phaze-lolyg: no seeded file is set aside, so the additive set-aside note is None on every row.
+    assert all(row["set_aside"] is None for row in actual.rows)
     original_rows = [
         {
             key: value
             for key, value in row.items()
-            if key not in {"other_warnings", "violations", "reason", "extension_change", "destination_display", "scan_root"}
+            if key not in {"other_warnings", "violations", "set_aside", "reason", "extension_change", "destination_display", "scan_root"}
         }
         for row in actual.rows
     ]
@@ -68,6 +70,8 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert actual.stats is not None and expected.stats is not None
     assert (actual.stats.all, actual.stats.needs_review, actual.stats.approved + actual.stats.executed) == tuple(expected.stats)[:3]
     assert (actual.stats.blocked, actual.stats.rejected) == tuple(expected.stats)[3:]
+    # phaze-lolyg: the stats' set_aside field is additive and zero here (no seeded copy is set aside).
+    assert actual.stats.set_aside == 0, actual.stats
     assert actual._replace(rows=original_rows, stats=None) == expected._replace(stats=None)
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
@@ -109,6 +113,10 @@ async def test_dedupe_workspace_preserves_pagination_and_order(
     # so the raw ``==`` keeps its teeth on every other key.
     assert all("strictly_better" in group for group in actual)
     actual = [{k: v for k, v in group.items() if k != "strictly_better"} for group in actual]
+    # phaze-8p487: each file's ``current_path`` is likewise a new, additive key (the confirm step lists every
+    # copy by it). Assert it is present, then strip it too.
+    assert all("current_path" in file for group in actual for file in group["files"])
+    actual = [{**group, "files": [{k: v for k, v in file.items() if k != "current_path"} for file in group["files"]]} for group in actual]
 
     assert actual == expected
     assert len(actual) == 1
@@ -129,6 +137,9 @@ class _TransactionProbe:
     def begin_nested(self) -> _FailingNested:
         self.begin_nested_calls += 1
         return _FailingNested()
+
+
+_DEGRADE_RESULT_CHANGED_SINCE_BASELINE: dict[str, object] = {"get_dedupe_groups": None, "get_cue_review_cards": None}
 
 
 @pytest.mark.asyncio
@@ -164,5 +175,13 @@ async def test_each_workspace_preserves_nested_transaction_ownership_and_degrade
         assert expected == review.TagwriteReviewPage(rows=[], partial=False)
         expected = None
 
+    if reader in _DEGRADE_RESULT_CHANGED_SINCE_BASELINE:
+        # phaze-c38fj changed these two on purpose: a failed read is unknown (None, shown as a dash),
+        # not an empty list the workspace showed as "nothing here". The transaction shape is unchanged.
+        assert expected == []
+        expected = _DEGRADE_RESULT_CHANGED_SINCE_BASELINE[reader]
+    if reader == "get_changes_review_page":
+        # phaze-3n885: a failed read's stats are None on the new side too, so phaze-lolyg's additive set_aside has nothing to strip.
+        assert actual.stats is None
     assert actual == expected
     assert expected_probe.begin_nested_calls == actual_probe.begin_nested_calls == 1

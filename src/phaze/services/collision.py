@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, ScalarSelect, String, and_, case, func, or
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.services.stage_status import set_aside_proposal_clause
 
 
 if TYPE_CHECKING:
@@ -24,12 +25,17 @@ if TYPE_CHECKING:
 # targeting the same destination pass the dispatch gate and race the in-flight move.
 _RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value)
 _REVIEW_RESERVING_STATUSES: tuple[str, ...] = (ProposalStatus.PENDING.value, *_RESERVING_STATUSES)
+# phaze-lolyg: a pending or approved row for a copy set aside on the Duplicates page reserves nothing --
+# it will not be approved or moved -- so all three populations below drop it
+# (``~set_aside_proposal_clause()``). Byte-identical copies are proposed to the same destination, so
+# without this the copy's row would block the keeper's approval and, through ``detect_collisions``, the
+# whole Execute. An EXECUTING row of a set-aside copy keeps its reservation: its move may be running.
 
 
 def _owning_root_expr() -> ScalarSelect[str]:
     """Scalar subquery: the owning scan_root of a file's ``original_path``.
 
-    Mirrors the executor's ``_resolve_and_check_containment`` (tasks/execution.py):
+    Mirrors the executor's ``resolve_containment`` (tasks/execution_filesystem.py):
     a file's destination is resolved under whichever of its agent's ``scan_roots``
     contains its ``original_path``. ``Agent.scan_roots`` is a JSONB array, so we
     unnest it and pick the entry that is a prefix of ``original_path``. When
@@ -136,6 +142,7 @@ async def detect_collisions(session: AsyncSession) -> list[tuple[str, int]]:
         .where(
             RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .group_by(agent_id, owning_root, dest_path)
         .having(func.count() > 1)
@@ -166,6 +173,7 @@ async def get_collision_ids(session: AsyncSession) -> set[str]:
         .where(
             RenameProposal.status.in_(_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .subquery()
     )
@@ -190,6 +198,7 @@ async def get_review_collision_ids(session: AsyncSession) -> set[str]:
         .where(
             RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .subquery()
     )
@@ -200,7 +209,7 @@ async def get_review_collision_ids(session: AsyncSession) -> set[str]:
 async def review_collides(session: AsyncSession, proposal_id: uuid.UUID) -> bool:
     """Whether ``proposal_id`` is in :func:`get_review_collision_ids`, asked about that one row (phaze-ijym2).
 
-    The same population (pending, approved and executing rows of live agents) and the same composite
+    The same population (pending, approved and executing rows of live agents, less set-aside copies) and the same composite
     key (:func:`_dest_key_columns`), so an edited row's swap response says exactly what the list would
     say after a reload. Only rows with this row's agent and file name can share its destination, since
     the key's path ends in the file name, so those are the only rows whose key is computed.
@@ -221,6 +230,7 @@ async def review_collides(session: AsyncSession, proposal_id: uuid.UUID) -> bool
             RenameProposal.id == proposal_id,
             RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
         )
         .cte("collision_target")
     )
@@ -241,6 +251,7 @@ async def review_collides(session: AsyncSession, proposal_id: uuid.UUID) -> bool
         .where(
             RenameProposal.status.in_(_REVIEW_RESERVING_STATUSES),
             Agent.revoked_at.is_(None),
+            ~set_aside_proposal_clause(),
             # PARTITION BY groups NULL roots together, so the scoped form compares them the same way.
             other_root.is_not_distinct_from(target.c.root),
             other_dest == target.c.dest,

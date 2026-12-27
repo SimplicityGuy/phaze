@@ -31,7 +31,10 @@ async def test_files_group_by_scan_root_with_filename_only_rows(client: AsyncCli
     body = (await client.get("/pipeline/files", headers={"HX-Request": "true"})).text
     assert body.count('scope="rowgroup"') == 3
     for root in ("/music", "/music/live", "/other"):
-        assert f'class="font-mono">{root}</span>' in body
+        assert f'class="break-all font-mono">{root}</span>' in body
     for path in paths:
-        assert f'title="{path}">{path.rsplit("/", 1)[-1]}' in body
+        assert (
+            f'title="{path}"><span class="block break-words font-mono text-xs text-gray-900 dark:text-gray-200">{path.rsplit("/", 1)[-1]}</span>'
+            in body
+        )
         assert f">{path}<" not in body

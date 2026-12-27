@@ -25,6 +25,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.services.execution_dispatch import get_approved_proposals_grouped_by_agent
 from phaze.tasks.execution import execute_approved_batch
+from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
@@ -346,7 +347,9 @@ async def test_e2e_dispatcher_to_executor_relative_dir_moves_file(
     real_sha = hashlib.sha256(content).hexdigest()
 
     agent_id = "agent-e2e"
-    session.add(Agent(id=agent_id, name=agent_id, token_hash=None, scan_roots=[str(scan_root)], revoked_at=None))
+    session.add(
+        Agent(id=agent_id, name=agent_id, token_hash=None, scan_roots=[str(scan_root)], revoked_at=None, last_status=execute_capable_status())
+    )
     file_id = uuid.uuid4()
     session.add(
         FileRecord(
@@ -483,7 +486,7 @@ async def _seed_catalog_row(
     the file at ``current_path`` holds -- a move does not change a file's bytes, so the
     ingest-time digest is still the correct one for the moved file.
     """
-    session.add(Agent(id=agent_id, name=agent_id, token_hash=None, scan_roots=scan_roots, revoked_at=None))
+    session.add(Agent(id=agent_id, name=agent_id, token_hash=None, scan_roots=scan_roots, revoked_at=None, last_status=execute_capable_status()))
     file_id = uuid.uuid4()
     session.add(
         FileRecord(

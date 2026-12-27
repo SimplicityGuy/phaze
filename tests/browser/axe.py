@@ -38,7 +38,9 @@ Loading
 axe is read from a checked-in copy (``tests/vendor/cdn/``, phaze-irjg4) and verified against a pinned
 SHA-384 digest BEFORE it is injected, then handed to the page as inline script content. It used to be
 fetched from the CDN once per session, which made a CDN blip fail the accessibility gate; the pinned URL
-is kept as the name the copy stands for and as the key ``tests/browser/cdn_assets.py`` serves it under.
+is kept as the name of the release the copy is. It is the one file left under ``tests/vendor/cdn/``: the
+product's own scripts and fonts moved to ``src/phaze/static/vendor/`` (phaze-efzqq), and the browser suite
+loads those from the app like any operator's browser does.
 
 * **Verified in Python, not by SRI.** Playwright's ``add_script_tag`` has no ``integrity``
   parameter, and hand-writing the tag would put the check in a place whose failure mode is a silent
@@ -52,6 +54,7 @@ is kept as the name the copy stands for and as the key ``tests/browser/cdn_asset
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any
 
 
@@ -59,6 +62,7 @@ from typing import Any
 # anything -- the same reasoning behind the repo's frozen pre-commit hook SHAs.
 AXE_URL = "https://cdn.jsdelivr.net/npm/axe-core@4.10.3/axe.min.js"
 AXE_SHA384 = "17w4i/EfU4m8vRTTBQs69gAb/fjBpQi0/OOcQTspZXbRlDA0OcGoZX3ZUxQpgTYL"
+AXE_PATH = Path(__file__).resolve().parents[1] / "vendor" / "cdn" / "axe-core-4.10.3.min.js"
 
 _SOURCE_CACHE: dict[str, str] = {}
 
@@ -70,9 +74,7 @@ def axe_source() -> str:
 
     import base64
 
-    from tests.browser.cdn_assets import asset_path
-
-    content = asset_path(AXE_URL).read_bytes()
+    content = AXE_PATH.read_bytes()
     digest = base64.b64encode(hashlib.sha384(content).digest()).decode()
     if digest != AXE_SHA384:
         raise RuntimeError(
@@ -120,7 +122,15 @@ RULES = (
 )
 
 
-async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | None = None) -> list[dict[str, Any]]:
+# phaze-1cbyn: the 2026-12-14 review ran axe-core's WCAG 2 A and AA tags, not this subset, and found
+# what the subset cannot see (a role-less aria-label, a heading inside a list). A surface whose bead
+# promises "axe reports no violation" is scanned with these tags too, scoped to that surface.
+WCAG_TAGS = ("wcag2a", "wcag2aa")
+
+
+async def run_axe(
+    page: Any, *, rules: tuple[str, ...] = RULES, include: str | None = None, tags: tuple[str, ...] | None = None
+) -> list[dict[str, Any]]:
     """Run axe against ``page`` and return its violations.
 
     ``include`` scopes the scan to one selector -- useful for asserting a specific dialog or
@@ -129,6 +139,9 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
     The runner is invoked with an explicit rule list rather than by disabling rules, so adding a
     rule to :data:`RULES` is the only way to widen the gate. A scan that silently grew new rules
     would turn an unrelated change red and teach the next person to disable the check.
+
+    ``tags`` (e.g. :data:`WCAG_TAGS`) runs every rule carrying those tags instead of :data:`RULES`; use it
+    only scoped to a surface whose acceptance criterion is the full tag set.
     """
     if not await page.evaluate("() => window.axe !== undefined"):
         await page.add_script_tag(content=axe_source())
@@ -136,9 +149,9 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
 
     context = {"include": [[include]]} if include else None
     result = await page.evaluate(
-        """async ({ context, ruleIds }) => {
+        """async ({ context, ruleIds, tags }) => {
             const options = {
-                runOnly: { type: 'rule', values: ruleIds },
+                runOnly: tags ? { type: 'tag', values: tags } : { type: 'rule', values: ruleIds },
                 // Frames are opted out: this app renders none, and axe's frame handling otherwise
                 // adds an unbounded wait to every scan for no coverage.
                 iframes: false,
@@ -152,7 +165,7 @@ async def run_axe(page: Any, *, rules: tuple[str, ...] = RULES, include: str | N
                 count: v.nodes.length,
             }));
         }""",
-        {"context": context, "ruleIds": list(rules)},
+        {"context": context, "ruleIds": list(rules), "tags": list(tags) if tags else None},
     )
     return list(result)
 

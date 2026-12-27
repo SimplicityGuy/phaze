@@ -8,6 +8,6 @@
    A count that reaches 0 while the rows are still on screen reads "0 decisions", as the tab chips do. #}
 <h3 id="changes-group-{{ head.digest }}" data-changes-group data-group-digest="{{ head.digest }}" class="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-gray-200 bg-gray-50 px-4 py-2 text-sm font-semibold dark:border-phaze-border dark:bg-white/[0.03]">
     <span class="min-w-0 break-all {% if head.in_place %}text-muted{% endif %}" data-group-label>{{ head.label }}</span>
-    {% if head.count is not none %}<span id="changes-group-count-{{ head.digest }}" data-group-count class="text-xs font-normal text-muted">{{ head.count | thousands }} decision{{ "s" if head.count != 1 else "" }}</span>{% endif %}
+    {% if head.count is not none %}<span id="changes-group-count-{{ head.digest }}" data-group-count class="text-xs font-normal text-muted">{{ head.count | count_noun("decision") }}</span>{% endif %}
     {% if head.continued_from or head.continues %}<span data-group-split class="text-xs font-normal text-muted">{{ head.shown }} on this page{% if head.continued_from %} · continued from the previous page{% endif %}{% if head.continues %} · continues on the next page{% endif %}</span>{% endif %}
 </h3>

@@ -62,8 +62,8 @@ async def test_drawer_and_full_page_share_record_facts_and_states(  # type: igno
 
     # The full document's Changes Review link must remain useful without htmx; only the drawer
     # attaches shell-specific swap wiring to this otherwise ordinary href.
-    drawer_review_link = drawer_page.select_one('a[href="/s/rename?status=needs_review"]')
-    page_review_link = canonical_page.select_one('a[href="/s/rename?status=needs_review"]')
+    drawer_review_link = drawer_page.select_one('a[href^="/s/rename?status=needs_review"]')
+    page_review_link = canonical_page.select_one('a[href^="/s/rename?status=needs_review"]')
     assert drawer_review_link is not None and drawer_review_link.get("hx-target") == "#stage-workspace"
     assert page_review_link is not None and page_review_link.get("hx-target") is None
 

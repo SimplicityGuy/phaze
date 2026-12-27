@@ -19,7 +19,7 @@
 {% elif count == 0 %}
 {{ retry_ack.success('No failed files to retry.', toast) }}
 {% else %}
-{{ retry_ack.success('Re-queued ' ~ (count | thousands) ~ ' failed file(s) for metadata extraction.', toast) }}
+{{ retry_ack.success('Re-queued ' ~ (count | count_noun('failed file')) ~ ' for metadata extraction.', toast) }}
 {% endif %}
 {% elif no_active_agent %}
 <span class="text-sm text-warn font-medium">
@@ -31,6 +31,6 @@
 </span>
 {% else %}
 <span class="text-sm text-ok font-medium">
-    Re-queued {{ count | thousands }} failed file(s) for metadata extraction.
+    Re-queued {{ count | count_noun('failed file') }} for metadata extraction.
 </span>
 {% endif %}

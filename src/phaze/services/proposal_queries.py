@@ -15,10 +15,18 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
+from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.like_escape import LIKE_ESCAPE_CHAR, like_wildcard
+from phaze.services.stage_status import (
+    dedup_resolved_clause,
+    is_file_set_aside,
+    set_aside_marker_onclause,
+    set_aside_proposal_clause,
+    set_aside_proposal_flag,
+)
 
 
 if TYPE_CHECKING:
@@ -77,6 +85,19 @@ class ProposalStaleWriteError(Exception):
 
     def __init__(self, proposal_id: str) -> None:
         super().__init__(f"proposal {proposal_id} changed since it was loaded -- reload to re-review")
+        self.proposal_id = proposal_id
+
+
+class ProposalSetAsideError(Exception):
+    """An approve refused because the proposal's file was set aside on the Duplicates page (phaze-lolyg).
+
+    The check is a predicate of the approve's own conditional UPDATE, so a copy set aside after the page
+    rendered is refused at the write. The proposal itself is untouched: undoing the group on the
+    Duplicates page makes it approvable again exactly as it was.
+    """
+
+    def __init__(self, proposal_id: str) -> None:
+        super().__init__(f"proposal {proposal_id} is for a copy that was set aside on the Duplicates page; undo the group there to review it again")
         self.proposal_id = proposal_id
 
 
@@ -178,6 +199,12 @@ class ProposalStats:
     is NOT folded into ``approved``, for the same reason ``executed`` is not: ``approved`` answers
     "still to dispatch", and a claimed row has already been dispatched. It is its own term so the
     identity becomes ``pending + approved + executing + executed + rejected + failed == total``.
+
+    ``set_aside`` (phaze-lolyg) is the pending and approved rows whose copy was set aside on the Duplicates
+    page (:func:`~phaze.services.stage_status.set_aside_proposal_clause`). They are taken OUT of
+    ``pending`` and ``approved``, so every surface that reads those two as "needs review" and "will be
+    moved" stays true, and the identity becomes
+    ``pending + approved + set_aside + executing + executed + rejected + failed == total``.
     """
 
     total: int
@@ -191,6 +218,10 @@ class ProposalStats:
     # replays a FROZEN historical services/review.py against this class, and that copy builds its degrade
     # value without the field. Every current constructor passes it explicitly.
     executing: int = 0
+    # phaze-lolyg: pending or approved rows for a copy set aside on the Duplicates page. They are NOT in
+    # ``pending`` (nothing to review: approve refuses them) nor in ``approved`` (Execute will not move
+    # them). Defaulted for the same reason as ``executing``; the degrade constructors leave it at 0.
+    set_aside: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +344,8 @@ async def count_pending_above_confidence(session: AsyncSession, threshold: float
         .where(
             RenameProposal.status == ProposalStatus.PENDING.value,
             RenameProposal.confidence >= threshold,
+            # phaze-lolyg: bulk approve refuses a set-aside copy, so the confirm dialog does not count it.
+            ~dedup_resolved_clause(RenameProposal.file_id),
             *_search_where(search),
         )
     )
@@ -454,6 +487,9 @@ def _bulk_approve_statement(
             RenameProposal.status == ProposalStatus.PENDING.value,
             RenameProposal.confidence >= threshold,
             RenameProposal.updated_at == review_token_pairs.c.updated_at,
+            # phaze-lolyg: a copy set aside on the Duplicates page is never approved. In the WHERE, like
+            # the guards above, so a copy set aside after the classifier read below is still refused.
+            ~dedup_resolved_clause(RenameProposal.file_id),
             *_search_where(search),
         )
         .values(status=ProposalStatus.APPROVED.value)
@@ -475,6 +511,8 @@ async def _reviewed_bulk_candidates(
                 .options(selectinload(RenameProposal.file))
                 .where(
                     RenameProposal.id == func.any(bindparam("reviewed_proposal_ids", value=list(token_by_id), type_=ARRAY(PGUUID(as_uuid=True)))),
+                    # phaze-lolyg: the classifier never offers a set-aside copy; the write re-checks it.
+                    ~dedup_resolved_clause(RenameProposal.file_id),
                     *_search_where(search),
                 )
             )
@@ -537,7 +575,12 @@ async def preview_bulk_approval_page(
         query = (
             select(RenameProposal)
             .options(selectinload(RenameProposal.file))
-            .where(RenameProposal.status == ProposalStatus.PENDING.value, RenameProposal.confidence >= threshold, *_search_where(search))
+            .where(
+                RenameProposal.status == ProposalStatus.PENDING.value,
+                RenameProposal.confidence >= threshold,
+                ~dedup_resolved_clause(RenameProposal.file_id),
+                *_search_where(search),
+            )
             .order_by(RenameProposal.id)
             .limit(100)
         )
@@ -683,16 +726,19 @@ async def get_proposal_stats(session: AsyncSession) -> ProposalStats:
     ONLY. See :class:`ProposalStats` for why the ADR-0008 (changes review approval boundary) union is a presentation choice made per
     surface rather than baked in here.
     """
+    # phaze-lolyg: one outer join to the set-aside marker, tested per row (see set_aside_marker_onclause).
+    set_aside = set_aside_proposal_flag()
     stmt = select(
         func.count().label("total"),
-        func.count(case((RenameProposal.status == ProposalStatus.PENDING, 1))).label("pending"),
-        func.count(case((RenameProposal.status == ProposalStatus.APPROVED, 1))).label("approved"),
+        func.count(case((and_(RenameProposal.status == ProposalStatus.PENDING, ~set_aside), 1))).label("pending"),
+        func.count(case((and_(RenameProposal.status == ProposalStatus.APPROVED, ~set_aside), 1))).label("approved"),
+        func.count(case((set_aside, 1))).label("set_aside"),
         func.count(case((RenameProposal.status == ProposalStatus.EXECUTING, 1))).label("executing"),
         func.count(case((RenameProposal.status == ProposalStatus.EXECUTED, 1))).label("executed"),
         func.count(case((RenameProposal.status == ProposalStatus.REJECTED, 1))).label("rejected"),
         func.count(case((RenameProposal.status == ProposalStatus.FAILED, 1))).label("failed"),
         func.avg(RenameProposal.confidence).label("avg_confidence"),
-    ).select_from(RenameProposal)
+    ).select_from(RenameProposal.__table__.outerjoin(DedupResolution.__table__, set_aside_marker_onclause()))
 
     result = await session.execute(stmt)
     row = result.one()
@@ -705,6 +751,7 @@ async def get_proposal_stats(session: AsyncSession) -> ProposalStats:
         rejected=row.rejected,
         failed=row.failed,
         avg_confidence=float(row.avg_confidence) if row.avg_confidence is not None else None,
+        set_aside=row.set_aside,
     )
 
 
@@ -742,6 +789,19 @@ async def get_proposal_stats(session: AsyncSession) -> ProposalStats:
 #   concepts, not one: row identity, target state, a precondition on current state, and a
 #   precondition on version. Folding the two preconditions into a "guard" object would hide the
 #   thing the CAS contract exists to make explicit at every call site.
+def _status_filter(status: str) -> ColumnElement[bool]:
+    """The WHERE for one Propose status tab; set-aside rows count under ``set_aside`` only (phaze-lolyg)."""
+    if status == SET_ASIDE_FILTER:
+        return set_aside_proposal_clause()
+    if status in (ProposalStatus.PENDING.value, ProposalStatus.APPROVED.value):
+        return and_(RenameProposal.status == status, ~set_aside_proposal_clause())
+    return RenameProposal.status == status
+
+
+SET_ASIDE_FILTER = "set_aside"
+"""The Propose status filter for proposals whose copy was set aside on the Duplicates page (phaze-lolyg)."""
+
+
 async def get_proposals_page(
     session: AsyncSession,
     *,
@@ -767,10 +827,13 @@ async def get_proposals_page(
     base = select(RenameProposal).options(selectinload(RenameProposal.file))
     count_base = select(func.count()).select_from(RenameProposal)
 
-    # Status filter
+    # Status filter. phaze-lolyg: "pending" and "approved" leave out rows for a copy set aside on the
+    # Duplicates page, and "set_aside" lists exactly those rows, so each tab's list matches its count in
+    # ``get_proposal_stats``.
     if status is not None and status != "all":
-        base = base.where(RenameProposal.status == status)
-        count_base = count_base.where(RenameProposal.status == status)
+        status_filter = _status_filter(status)
+        base = base.where(status_filter)
+        count_base = count_base.where(status_filter)
 
     # Search filter. `like_wildcard` escapes LIKE metacharacters (`%`, `_`, `\`) in the operator's
     # raw text before wrapping it in `%...%`, so `_`-dense filenames (e.g. `set_live_2024.mp3`)
@@ -850,6 +913,8 @@ async def _diagnose_zero_rowcount_status_update(
         raise ProposalTransitionError(proposal.status, new_status.value)
     if expected_updated_at is not None and proposal.updated_at != expected_updated_at:
         raise ProposalStaleWriteError(str(proposal_id))
+    if new_status == ProposalStatus.APPROVED and await is_file_set_aside(session, proposal.file_id):
+        raise ProposalSetAsideError(str(proposal_id))
     if allowed_from is not None:
         # allowed_from was satisfied and (if checked) the token matched, yet the guarded
         # UPDATE still matched nothing -- a fresh row swap between the UPDATE and this
@@ -900,6 +965,10 @@ async def update_proposal_status(
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
     if expected_updated_at is not None:
         stmt = stmt.where(RenameProposal.updated_at == expected_updated_at)
+    if new_status == ProposalStatus.APPROVED:
+        # phaze-lolyg: a copy set aside on the Duplicates page is never approved. Reject and undo stay
+        # allowed: neither makes the row approvable or movable.
+        stmt = stmt.where(~dedup_resolved_clause(RenameProposal.file_id))
     stmt = stmt.values(status=new_status.value)
     try:
         cursor_result: Any = await session.execute(stmt)

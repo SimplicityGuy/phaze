@@ -42,7 +42,7 @@ async def test_dedupe_keeper_resolve_wiring(
     radio = re.search(r'<input type="radio"[^>]+>', body)
     assert radio is not None and "hx-post" not in radio.group(), "selection alone must not invoke the resolve endpoint"
     assert "group_id" not in body and "keeper_id" not in body, "the UI-SPEC sketch's group_id/keeper_id must NOT appear"
-    assert "pending keeper" in body and "will archive" in body
+    assert "pending keeper" in body and "will be set aside" in body
     assert "Review decision" in body and "Selecting a copy only stages this decision" in body
     assert "bitrate first" in body and "tag completeness" in body and "shortest path" in body
     assert body.count("checked") == 1, "exactly one keeper radio is pre-selected per group"
@@ -77,14 +77,17 @@ async def test_dedupe_auto_keep_submits_rendered_group_hashes(
 
     assert 'hx-post="/duplicates/review-all"' in body
     assert 'hx-post="/duplicates/resolve-all"' not in body, "the workspace action must not commit before review"
-    assert '"page"' not in body, "AUTO-KEEP must not carry a page/page_size re-derivation"
+    # phaze-8p487: scoped to the AUTO-KEEP button -- the Open/Resolved tab strip's aria-current="page" is not a page re-derivation.
+    auto_keep = re.search(r'<button[^>]*hx-post="/duplicates/review-all"[^>]*>', body)
+    assert auto_keep is not None
+    assert '"page"' not in auto_keep.group() and "hx-vals" not in auto_keep.group(), "AUTO-KEEP must not carry a page/page_size re-derivation"
     assert '"page_size"' not in body
     assert 'hx-include="#dedupe-group-hash-inputs"' in body, "AUTO-KEEP must pull the rendered group hashes via hx-include"
     assert f'<input type="hidden" name="group_hashes" value="{sha}">' in body, "the rendered group's hash must be submittable"
 
     review = await client.post("/duplicates/review-all", data={"group_hashes": [sha]})
     assert review.status_code == 200
-    assert "No files have been archived yet" in review.text
+    assert "No files have been set aside yet" in review.text
     assert 'hx-post="/duplicates/resolve-all"' in review.text
     assert 'name="plan_ids"' in review.text
     assert f'value="{sha}"' not in review.text, "the commit carries opaque plans, not caller-controlled hashes"

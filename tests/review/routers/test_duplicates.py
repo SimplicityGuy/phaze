@@ -270,7 +270,7 @@ async def test_bulk_review_summarizes_without_resolving(session: AsyncSession, c
     response = await client.post("/duplicates/review-all", data={"group_hashes": [HASH_A]})
 
     assert response.status_code == 200
-    assert "No files have been archived yet" in response.text
+    assert "No files have been set aside yet" in response.text
     assert "higher.mp3" in response.text and "320 kbps" in response.text and "highest bitrate" in response.text
     assert 'hx-post="/duplicates/resolve-all"' in response.text
     assert list((await session.execute(select(DedupResolution))).scalars()) == []
@@ -375,7 +375,7 @@ async def test_review_rejects_truncated_group_without_plan(session: AsyncSession
 
     assert 'name="plan_id"' not in single.text
     assert 'name="plan_ids"' not in bulk.text
-    assert "No unseen copy can be archived" in bulk.text
+    assert "No unseen copy can be set aside" in bulk.text
 
 
 @pytest.mark.asyncio

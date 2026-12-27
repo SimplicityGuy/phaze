@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+import pytest_asyncio
 
 from phaze.models.proposal import ProposalStatus
+from tests._execute_capability import mark_execute_capable
 
 
 if TYPE_CHECKING:
@@ -18,6 +20,12 @@ if TYPE_CHECKING:
     from phaze.models.proposal import RenameProposal
 
 _WORKSPACE_STAGES = ["propose", "rename", "tagwrite", "move", "dedupe", "cue", "apply"]
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _test_fileserver_runs_execute(session: AsyncSession) -> None:
+    """``make_file``'s agent reports the pre-move claim check, so Execute would send it work (phaze-xxmru)."""
+    await mark_execute_capable(session, "test-fileserver")
 
 
 @pytest.mark.asyncio
@@ -291,8 +299,7 @@ async def test_propose_workspace_generate_and_model(
 
     Propose is a thin generation view over the SAME pending ``RenameProposal`` source (NOT a diff): the
     header GENERATE ALL button POSTs the EXISTING batch trigger ``/pipeline/proposals`` and the table's
-    Model column renders the CONFIGURED ``settings.llm_model`` (A1 -- one model per run, not a per-row
-    field). It carries NO per-row Approve/Edit/Skip (approval lives on Rename/Move).
+    Model column renders each row's RECORDED model (phaze-qe6dp), and the configured one is named in the notice. It carries NO per-row Approve/Edit/Skip (approval lives on Rename/Move).
     """
     from phaze.config import get_settings
 
@@ -310,7 +317,9 @@ async def test_propose_workspace_generate_and_model(
     assert ':disabled="$store.pipeline.controllerBusy > 0"' in body, "busy-gate binds the seeded controllerBusy key"
     assert "proposalsBusy" not in body, "the never-seeded proposalsBusy key must not gate GENERATE ALL"
     assert 'hx-disabled-elt="this"' in body, "GENERATE ALL disables itself in-flight like its bulk-enqueue siblings"
-    assert get_settings().llm_model in body, "the Model column renders the configured llm_model (A1)"
+    assert get_settings().llm_model in body, (
+        "the configured model is named in the what-is-sent notice (phaze-qe6dp); rows show their own recorded model"
+    )
     # The generation view lists the proposal + is not a per-row diff-approve surface.
     assert "messy.mp3" in body and "Renamed.mp3" in body
     assert f"/proposals/{p.id}/approve" not in body, "Propose is a generation view -- no per-row approve here"

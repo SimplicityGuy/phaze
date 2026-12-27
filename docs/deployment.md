@@ -76,7 +76,8 @@ or run `docker compose down -v` to bypass that refusal.
 
 Keep an existing installation on its PostgreSQL 18 image until a planned migration. Stop all
 writers, including API/controller workers and file-server agents using the SAQ broker, and take a
-verified backup of databases and roles. Rehearse a logical dump/restore using PostgreSQL 19 dump
+verified backup of databases and roles (`just backup-db`, [below](#backups)). Rehearse a logical
+dump/restore using PostgreSQL 19 dump
 tools into a **separate PostgreSQL 19 volume**, or `pg_upgrade --check` with both major versions
 installed, before the cutover. Preserve
 the original volume; verify application migrations, row counts, roles and queue health on 19 before
@@ -87,6 +88,15 @@ accepts writes, reverting to that volume loses the new writes; rollback then nee
 reconciliation/restore plan. `pg_upgrade --link` also invalidates the old cluster when the new server
 starts, so it needs a separate backup rather than relying on the linked old volume. A binary
 downgrade cannot reuse the 19 cluster. This repository update does not perform the migration.
+
+#### Backups
+
+Back up the database before every Execute: `just backup-db` writes a verified, private,
+never-overwritten dump of the database and its cluster roles to `backups/`, and `just restore-db`
+puts one back. Once a file is applied, its original path exists only in Postgres. The procedure, what
+a restore does with the queued jobs, and what to check after one are in
+[runbook.md → Back up before every apply](runbook.md#back-up-before-every-apply) and
+[runbook.md → Restore a backup](runbook.md#restore-a-backup).
 
 #### The `redis` service runs Valkey
 
@@ -115,11 +125,11 @@ docker compose logs --since 5m api worker | grep -c NOAUTH   # expect 0
 
 | Service | Image / build | Command | Role |
 |---------|---------------|---------|------|
-| `worker-analyze` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker (`PHAZE_ROLE=agent`) consuming the `analyze` lane (`process_file`; host-derived concurrency, replacing the retired fixed default 4). Heartbeats with `lane=analyze` (`PHAZE_AGENT_HEARTBEAT=true` — as do all three lane workers, per-lane agent heartbeats). |
-| `worker-meta` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker consuming the `meta` lane (`extract_file_metadata`/`scan_directory`/`execute_approved_batch`; default concurrency 2). Heartbeats with `lane=meta`. |
-| `worker-io` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker consuming the `io` lane (`s3_upload`/`push_file`; default concurrency 4). Heartbeats with `lane=io`. |
-| `worker-drain` (profile `drain`, off by default) | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}` | `uv run saq phaze.tasks.agent_worker.settings` | Transitional all-mode consumer of the legacy un-suffixed `phaze-agent-<agent_id>` queue during the lane-split migration. Start with `docker compose -f docker-compose.agent.yml --profile drain up -d worker-drain`. The only worker with `PHAZE_AGENT_HEARTBEAT=false`: it is unlaned, so an untagged beat would wipe the per-lane breakdown the three lane workers maintain. |
-| `watcher` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:-latest}` | `uv run python -m phaze.agent_watcher` | Always-on directory watcher (`PHAZE_ROLE=agent`). |
+| `worker-analyze` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker (`PHAZE_ROLE=agent`) consuming the `analyze` lane (`process_file`; host-derived concurrency, replacing the retired fixed default 4). Heartbeats with `lane=analyze` (`PHAZE_AGENT_HEARTBEAT=true` — as do all three lane workers, per-lane agent heartbeats). |
+| `worker-meta` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker consuming the `meta` lane (`extract_file_metadata`/`scan_directory`/`execute_approved_batch`; default concurrency 2). Heartbeats with `lane=meta`. |
+| `worker-io` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}` | `uv run saq phaze.tasks.agent_worker.settings` | Agent-role SAQ worker consuming the `io` lane (`s3_upload`/`push_file`; default concurrency 4). Heartbeats with `lane=io`. |
+| `worker-drain` (profile `drain`, off by default) | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}` | `uv run saq phaze.tasks.agent_worker.settings` | Transitional all-mode consumer of the legacy un-suffixed `phaze-agent-<agent_id>` queue during the lane-split migration. Start with `docker compose -f docker-compose.agent.yml --profile drain up -d worker-drain`. The only worker with `PHAZE_AGENT_HEARTBEAT=false`: it is unlaned, so an untagged beat would wipe the per-lane breakdown the three lane workers maintain. |
+| `watcher` | `ghcr.io/simplicityguy/phaze:${PHAZE_IMAGE_TAG:?…}` | `uv run python -m phaze.agent_watcher` | Always-on directory watcher (`PHAZE_ROLE=agent`). |
 
 Every service uses the fail-fast `${SCAN_PATH:?SCAN_PATH required}` source. `worker-meta` mounts it `rw`
 because its lane owns archive mutations; the off-by-default all-mode `worker-drain` also mounts it
@@ -546,7 +556,7 @@ Edit `.env` to set the required variables. The agent stack uses `${VAR:?msg}` in
   backs `/models`.
 - `CA_PATH=./certs`
 - `PHAZE_AGENT_SCAN_ROOTS=/data/music,/data/concerts`
-- `PHAZE_IMAGE_TAG=2026.8.4` (or `latest` for first-time setup)
+- `PHAZE_IMAGE_TAG=2026.12.3` (required: the compose file has no default and refuses to start without it)
 
 See [docs/configuration.md](configuration.md) for the complete env-var reference and defaults.
 
@@ -689,7 +699,7 @@ Production-critical variables:
 | `PHAZE_AGENT_ENV=production` | file-server | Activates the `AgentSettings` guards: refuses non-`https://` `agent_api_url`  and passwordless `redis_url`. Note: there is no production credential guard on `PHAZE_QUEUE_URL` yet — protect it via the LAN-scoped firewall + a strong DB password. |
 | `PHAZE_AGENT_TOKEN` | file-server | The plaintext bearer token; must match the `token_hash` row in `agents`. Generate via `secrets.token_urlsafe(32)`. |
 | `PHAZE_AGENT_CA_FILE` | file-server | Path to the operator-distributed `phaze-ca.crt`; the agent's HTTP client verifies the app-server TLS chain against it. |
-| `PHAZE_IMAGE_TAG` | file-server | Pin to a specific version (for example, `2026.8.4`) in production rather than `latest`. |
+| `PHAZE_IMAGE_TAG` | file-server | Required, no default: the published release the agent runs (for example, `2026.12.3`), the same one the server runs. `docker compose` refuses to start without it. |
 | `SCAN_PATH` | file-server | The music-library root. Compose parse fails if unset. It is `rw` only for `worker-meta` and the profile-gated `worker-drain`; `worker-analyze`, `worker-io`, and `watcher` are `ro`. |
 
 ### Secrets via files (Docker secrets)
@@ -745,6 +755,36 @@ per-window Discogs-EffNet embeddings (base64 little-endian float16, 1280 values 
 
 So before pulling a new `PHAZE_IMAGE_TAG` on any file server, or dispatching a burst image built from the new
 tag, confirm the app server is already running it. A rollback runs the other way: agents first, then the server.
+
+### Execute sends file moves only to agents that re-check each claim
+
+Since PR #860 an agent asks the server, before moving each file, whether that proposal is still claimed for the
+batch, so a proposal the operator released or re-reviewed after dispatch is never moved. An agent
+image older than that check moves whatever its queued job names. The server therefore sends an
+`execute_approved_batch` job only to an agent whose execute lane (`worker-meta`, the lane that runs execute jobs)
+reported the `execute_claim_v1` capability in a heartbeat within the last 90 seconds. Every other
+agent's approved proposals stay **Approved** and unclaimed, and the Execute page lists them under **Agent must be
+upgraded**, naming each agent and the package version its lanes last reported. The Agents page shows that package
+version for every agent.
+
+What this means for agents already deployed when the server is upgraded to this release:
+
+- **Every running agent gets no Execute work until it is upgraded**, including agents that already have the claim
+  check: only images from this release on send `execute_claim_v1`. Scans, analysis, tag writes, CUE writes and
+  quarantine are unaffected.
+- **An agent whose `worker-meta` container is stopped or wedged also gets no Execute work**, even while its other
+  lanes keep it alive on the Agents page, because the capability is judged from that lane's own beat.
+- **A server older than this release** rejects a beat that carries `execute_claim_v1`; the agent re-sends the beat
+  without its optional fields, so it stays alive there exactly as before.
+
+Rollout order: upgrade the server, then each file server (set `PHAZE_IMAGE_TAG` to the server's release and run
+`just up-agent`), then confirm on the Execute page that **Agent must be upgraded** is gone before you execute.
+Proposals approved in the meantime wait as Approved; nothing is lost and nothing needs re-approval. A rollback of an
+agent past this release stops Execute for that agent again, which is the intended result.
+
+Tag writes, CUE writes and companion quarantine are not gated by `execute_claim_v1`. CUE writes already need the
+`selected_cue_v1` and `cue_write_log_v1` capabilities from the same lane. Tag writes and quarantine
+did not change agent-side in PR #860, so an older agent runs them exactly as a newer one does.
 
 ## Rollback Procedure
 
@@ -857,14 +897,15 @@ Every file-server agent will fail to connect until you re-distribute the new `ph
 
 ## Pinning the agent image for production
 
-For first-time setup, `PHAZE_IMAGE_TAG=latest` pulls the most recent tagged release from GHCR. For production, pin to a specific version:
+`PHAZE_IMAGE_TAG` has no default: `docker compose` refuses to start the agent stack until `.env` names a
+published release. Pin the release the server runs:
 
 ```bash
 # On the file-server host's .env:
-PHAZE_IMAGE_TAG=2026.8.4
+PHAZE_IMAGE_TAG=2026.12.3
 ```
 
-Then `just up-agent` pulls exactly that version. The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2026.8.4`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
+Then `just up-agent` pulls exactly that version. The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2026.12.3`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
 
 ## Provisioning models
 
@@ -897,7 +938,7 @@ Before shipping a file-server host to production:
 - [] `PHAZE_AGENT_TOKEN` generated via `secrets.token_urlsafe(32)`, not a placeholder
 - [] `phaze-ca.crt` distributed via secure channel (scp over SSH, not email/chat)
 - [] `phaze-ca.key` NEVER copied off the app-server host
-- [] `PHAZE_IMAGE_TAG` pinned to a specific release (for example, `2026.8.4`), not `latest`
+- [] `PHAZE_IMAGE_TAG` set to the server's release (for example, `2026.12.3`); the compose file refuses to start without it
 - [] `SCAN_PATH` points at the actual music library root (compose parse fails if unset)
 - [] Production bring-up uses `just up` (base `docker-compose.yml` only) — the dev overlay `docker-compose.dev.yml` is opt-in via `just up-dev` and is no longer auto-merged, so it cannot bypass the cert-bootstrap entrypoint
 - [] Filesystem-isolation smoke confirmed (see above) — `docker compose exec api ls /data/music` returns "No such file or directory"

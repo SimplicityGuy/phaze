@@ -66,7 +66,7 @@ async def match_tracklist_to_discogs(ctx: dict[str, Any], *, tracklist_id: str) 
 
     # 2. Match all eligible tracks concurrently with NO DB connection held (phaze-xdu1). The client is
     #    owned by this try/finally so close() always runs -- including on any exception that escapes
-    #    matching -- instead of only on the success path, which previously leaked the httpx.AsyncClient.
+    #    matching -- not only on the success path, which would leak the httpx.AsyncClient.
     client = DiscogsographyClient(base_url=settings.discogsography_url)
     try:
         semaphore = asyncio.Semaphore(settings.discogs_match_concurrency)

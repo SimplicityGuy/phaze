@@ -1,10 +1,10 @@
-"""SAQ task: extract_file_metadata -- mutagen tag read, posted via HTTP (Phase 26 D-05).
+"""SAQ task: extract_file_metadata -- mutagen tag read, posted via HTTP (D-05).
 
 Reads tags from local disk via payload.original_path (NOT current_path -- D-24)
 and posts via ctx["api_client"].put_metadata.
 
 This module MUST NOT import phaze.database, phaze.models.*, or sqlalchemy.
-Enforced by tests/shared/core/test_task_split.py (Plan 10).
+Enforced by tests/shared/core/test_task_split.py.
 """
 
 from __future__ import annotations
@@ -33,18 +33,18 @@ _EXTRACTABLE_CATEGORIES = frozenset({FileCategory.MUSIC, FileCategory.VIDEO})
 
 
 async def _ack_terminal_failure(api: PhazeAgentClient, file_id: Any, exc: Exception, ctx: dict[str, Any]) -> None:
-    """Phase 45 (L-02/CR-02) terminal-attempt ack: best-effort, never masks the original error.
+    """L-02/CR-02 terminal-attempt ack: best-effort, never masks the original error.
 
     Called only when the SAQ job in ``ctx`` is present and NOT retryable -- a retryable attempt
     (or job absent in a pure unit test) re-raises silently so the one real retry can run (T-45-06);
-    the row survives for it. Mirrors process_file's generic guard (functions.py:179-189). Without
+    the row survives for it. Mirrors process_file's generic guard in functions.py. Without
     this ack a terminally-failed metadata file stays in get_metadata_pending_files forever, so
     is_domain_completed can never fire and recover_orphaned_work re-enqueues it on every pass.
     """
     job = ctx.get("job")
     if job is None or job.retryable:
         return
-    # Phase 81 (FAIL-02): compose a triage payload so control persists a durable metadata failure
+    # FAIL-02: compose a triage payload so control persists a durable metadata failure
     # marker (failed_at set) with the exception detail. `reason="error"` -- the SAQ terminal ack
     # does not distinguish timeout/crash here. Truncate to the payload's `error` bound
     # (max_length=2000) BEFORE construction so a very long exception string can't raise a
@@ -92,9 +92,9 @@ async def extract_file_metadata(ctx: dict[str, Any], **kwargs: Any) -> dict[str,
         # phaze-j8bj: mutagen's full tag parse (multi-MB APIC art / moov-atom seek+read
         # against the media mount) is blocking I/O. Offload to a worker thread so a slow
         # or hard-hung read cannot freeze the agent worker's event loop -- the loop also
-        # runs the Phase-46 liveness heartbeat (heartbeat.py's design premise is 'the
-        # event loop is free'), so an on-loop block risks a false DEAD classification and
-        # duplicate-work re-enqueue. Mirrors scan.py's asyncio.to_thread discipline.
+        # runs the liveness heartbeat (heartbeat.py's design premise is 'the event loop is
+        # free'), so an on-loop block risks a false DEAD classification and duplicate-work
+        # re-enqueue.
         # phaze-9pg11: `original_path` is stored NFC-normalized (the identity/dedup key); resolve
         # it against the real on-disk entry before opening -- an NFD-named file's stored path
         # otherwise never matches its own directory entry (permanent FileNotFoundError).
@@ -102,7 +102,7 @@ async def extract_file_metadata(ctx: dict[str, Any], **kwargs: Any) -> dict[str,
         tags = await asyncio.to_thread(extract_tags, real_path)
         logger.debug("metadata tags read", file_id=str(payload.file_id), artist=tags.artist, title=tags.title, duration=tags.duration)
 
-        # Map to Phase 25 MetadataWriteRequest schema; PUT idempotent upsert (CR-01 field-level LWW)
+        # Map to the MetadataWriteRequest schema; PUT idempotent upsert (CR-01 field-level LWW)
         try:
             body = MetadataWriteRequest(
                 artist=tags.artist,
@@ -121,7 +121,7 @@ async def extract_file_metadata(ctx: dict[str, Any], **kwargs: Any) -> dict[str,
             raise
         await api.put_metadata(payload.file_id, body)
     except Exception as exc:
-        # Phase 45 (L-02 / CR-02): ack the terminal attempt only, then re-raise so SAQ records the
+        # L-02 / CR-02: ack the terminal attempt only, then re-raise so SAQ records the
         # failed attempt -- see _ack_terminal_failure for the retryable/job-absent skip and the
         # best-effort E1-vs-E2 discipline.
         await _ack_terminal_failure(api, payload.file_id, exc, ctx)

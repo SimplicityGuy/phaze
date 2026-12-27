@@ -25,8 +25,9 @@ class _RaisingSession:
 
 
 @pytest.mark.asyncio
-async def test_get_dedupe_groups_degrades_to_empty_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+async def test_get_dedupe_groups_degrades_to_unknown_and_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """A failed read returns None -- unknown, rendered as a dash -- never [] (phaze-c38fj)."""
     with caplog.at_level(logging.WARNING):
         result = await get_dedupe_groups(_RaisingSession())  # type: ignore[arg-type]
-    assert result == []
+    assert result is None
     assert any("dedupe_groups_degraded" in r.getMessage() for r in caplog.records)

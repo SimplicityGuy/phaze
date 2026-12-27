@@ -2,10 +2,7 @@
 
 Operator instruction, 2026-09-02 (bead phaze-ynv6w): the model set lives in ONE
 operator-provisioned directory and phaze must use it from there and must never
-re-download it. This module used to be the Phase 29 D-21 auto-download hook
-(``download_to`` on every boot, repairing any missing / wrong-size file from
-essentia.upf.edu under an exclusive ``flock`` in the models dir). That path is
-gone: a missing or wrong-size file is now a startup FAILURE whose message names
+re-download it. So a missing or wrong-size file is a startup FAILURE whose message names
 the directory and the offending files, so the operator provisions the set
 (``python -m phaze.scripts.download_models <dir>`` on a host that has no copy,
 or a bind mount of the consolidated directory) instead of the worker silently
@@ -13,15 +10,13 @@ pulling ~3.1 GB.
 
 Consequences that follow from "no writer":
     - No ``mkdir``, no lockfile, no ``*.part*`` scratch sweep. Nothing here ever
-      opens a file for writing, so the models mount can be -- and now is --
-      read-only (``:ro`` in docker-compose.agent.yml / docker-compose.cloud-agent.yml).
+      opens a file for writing, so the models mount is read-only (``:ro`` in docker-compose.agent.yml / docker-compose.cloud-agent.yml).
     - No network. The whole check is one ``os.stat`` per manifest entry, so the
-      startup hook that used to block the event loop on essentia.upf.edu's TLS
-      cannot block on anything.
+      startup hook cannot block the event loop on anything.
     - Cross-process serialization is unnecessary: four lane workers validating
       the same read-only directory concurrently cannot interfere.
 
-IMPORT-BOUNDARY (extends Phase 26 D-25 + Phase 27 D-22):
+IMPORT-BOUNDARY (extends D-25 + D-22):
     Postgres-free. Imports: stdlib + phaze.scripts.download_models (for the
     baked-in size ``MANIFEST`` only). Verified by
     tests/shared/core/test_task_split.py::test_model_bootstrap_stays_postgres_free.

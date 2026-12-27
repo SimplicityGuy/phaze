@@ -43,7 +43,7 @@ from phaze.routers.shell.stage_maps import _EMPTY_STATE_PARTIAL, CHANGES_LIST_CO
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.routers.view_state import PAGE_SIZE_CHOICES, ListViewState
 from phaze.runtime_config import effective_settings
-from phaze.services.dedup import GROUP_PAGE_SIZE, count_duplicate_groups
+from phaze.services.dedup import GROUP_PAGE_SIZE, RESOLVED_PAGE_SIZE, count_duplicate_groups, get_resolved_groups
 from phaze.services.execution_preflight import get_execution_preflight
 from phaze.services.junk_review_page import GROUP_PAGE_SIZE as JUNK_GROUP_PAGE_SIZE, count_open_groups, list_open_groups
 from phaze.services.pagination import DEFAULT_PAGE_SIZE, clamp_page, clamp_page_size
@@ -60,6 +60,7 @@ from phaze.services.pipeline import (
     get_stage_progress,
 )
 from phaze.services.pipeline.review_counts import note_review_pending
+from phaze.services.proposal_context import SENT_FIELD_GROUPS, llm_provider_name
 from phaze.services.proposal_queries import (
     CHANGES_SEARCH_MAX_LENGTH,
     Pagination,
@@ -132,8 +133,8 @@ async def build_propose_list_context(request: Request, session: AsyncSession) ->
     """Build every context key ``_propose_list.html`` needs, from ``request.query_params`` alone.
 
     Phase 60 (60-03, D-01): the Propose generation view over the shared RenameProposal source (NOT a
-    diff). The Model column renders the CONFIGURED settings.llm_model (A1 -- one model per run, not a
-    per-row value); a plain str off ``effective_settings(get_settings())``'s process-wide ``ControlSettings`` instance (no
+    diff). The Model column renders the model RECORDED on each row (phaze-qe6dp), not the setting; ``llm_model`` is the
+    configured one, named in the "what is sent" notice; a plain str off ``effective_settings(get_settings())``'s process-wide ``ControlSettings`` instance (no
     DB, no enqueue). oob_counts stays False (Pitfall 5); the live sub-count rides the single chrome
     poll's OOB seeds.
 
@@ -206,6 +207,8 @@ async def build_propose_list_context(request: Request, session: AsyncSession) ->
         "pager_target": f"#{PROPOSE_LIST_CONTAINER_ID}",
         "page_size_choices": PAGE_SIZE_CHOICES,
         "llm_model": settings.llm_model,
+        "llm_provider": llm_provider_name(settings.llm_model),
+        "llm_sent_fields": [label for label, _keys in SENT_FIELD_GROUPS],
     }
 
 
@@ -274,6 +277,7 @@ def _with_tag_rows(proposal_stats: ChangesReviewStats, tag_rows: list[dict[str, 
         executed=proposal_stats.executed,
         blocked=proposal_stats.blocked + sum(row["status"] == "blocked" for row in tag_rows),
         rejected=proposal_stats.rejected,
+        set_aside=proposal_stats.set_aside,
     )
 
 
@@ -726,8 +730,9 @@ async def _dedupe_stage_context(session: AsyncSession) -> dict[str, Any]:
     """The Dedupe stage's scored duplicate groups (each keeper == score_group's canonical_id).
 
     get_dedupe_groups is a read-only, SAVEPOINT-wrapped, degrade-safe assembly over the
-    existing dedup reads (NO new query path, NO enqueue, NO backend change) that returns []
-    on any DB error, so no router try/except is needed.
+    existing dedup reads (NO new query path, NO enqueue, NO backend change) that returns None
+    on any DB error, so no router try/except is needed. phaze-c38fj: None, not [] -- the workspace
+    shows a dash and "could not be read", never "No duplicates found" for a read that failed.
 
     phaze-4iq5t: also carries ``dedupe_total_groups`` (one ``count_duplicate_groups`` corpus-wide
     COUNT -- the SAME call the Apply-stage preflight below already pays every render, so this is one
@@ -742,7 +747,41 @@ async def _dedupe_stage_context(session: AsyncSession) -> dict[str, Any]:
         "dedupe_groups": groups,
         "dedupe_total_groups": total,
         "dedupe_page_size": GROUP_PAGE_SIZE,
-        "dedupe_subcount": dedupe_subcount_text(len(groups), total),
+        "dedupe_subcount": dedupe_subcount_text(None if groups is None else len(groups), total),
+    }
+
+
+async def _dedupe_resolved_stage_context(request: Request, session: AsyncSession) -> dict[str, Any]:
+    """The Duplicates page's Resolved tab, ``/s/dedupe?view=resolved&page=N`` (phaze-8p487).
+
+    Resolved groups are read from the ``dedup_resolution`` markers (``services/dedup.get_resolved_groups``),
+    so they are listed after a reload, newest first, ``RESOLVED_PAGE_SIZE`` keepers per page. Each row's
+    Undo posts to the existing ``/duplicates/{hash}/undo`` with the same payload the resolve toast carries.
+    ``dedupe_resolved`` is ``None`` when the read failed, which the tab shows as "could not be read".
+    """
+    try:
+        page = clamp_page(int(request.query_params.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    resolved = await get_resolved_groups(session, limit=RESOLVED_PAGE_SIZE, offset=(page - 1) * RESOLVED_PAGE_SIZE)
+    if resolved is None:
+        subcount = "Resolved duplicate groups could not be read"
+    else:
+        shown, total = len(resolved["groups"]), resolved["total"]
+        first = (page - 1) * RESOLVED_PAGE_SIZE + 1
+        noun = "group" if total == 1 else "groups"
+        if shown >= total:
+            subcount = f"{total:,} resolved {noun} · newest first"
+        elif shown:
+            subcount = f"Showing {first:,} to {first + shown - 1:,} of {total:,} resolved {noun} · newest first"
+        else:
+            subcount = f"{total:,} resolved {noun} · none on this page"
+    return {
+        "dedupe_view": "resolved",
+        "dedupe_resolved": resolved,
+        "dedupe_resolved_page": page,
+        "dedupe_resolved_page_size": RESOLVED_PAGE_SIZE,
+        "dedupe_subcount": subcount,
     }
 
 
@@ -771,8 +810,9 @@ async def _cue_stage_context(session: AsyncSession) -> dict[str, Any]:
     """The Cue stage's legacy tracklist cards -- all gated, display-only (ADR-0027 (retire legacy timestamp qualification)) -- built IN MEMORY.
 
     get_cue_review_cards is a read-only, SAVEPOINT-wrapped, degrade-safe assembly over the
-    existing cue reads (NO write_cue_file, NO enqueue, NO backend change) that returns [] on
-    any DB error, so no router try/except is needed.
+    existing cue reads (NO write_cue_file, NO enqueue, NO backend change) that returns None on
+    any DB error, so no router try/except is needed. phaze-c38fj: None renders as a dash, never as
+    "0 legacy tracklists".
     """
     return {"cue_cards": await get_cue_review_cards(session)}
 
@@ -909,7 +949,9 @@ _STAGE_CONTEXT_BUILDERS: dict[str, Callable[[Request, AsyncSession, str], Awaita
     "move": lambda request, session, _stage: build_changes_review_context(request, session),
     "tagwrite": lambda request, session, _stage: build_changes_review_context(request, session),
     "propose": lambda request, session, _stage: build_propose_list_context(request, session),
-    "dedupe": lambda _request, session, _stage: _dedupe_stage_context(session),
+    "dedupe": lambda request, session, _stage: (
+        _dedupe_resolved_stage_context(request, session) if request.query_params.get("view") == "resolved" else _dedupe_stage_context(session)
+    ),
     "junk": lambda request, session, _stage: _junk_stage_context(request, session),
     "cue": lambda _request, session, _stage: _cue_stage_context(session),
     "apply": lambda request, session, _stage: _apply_stage_context(request, session),

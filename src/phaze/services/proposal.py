@@ -105,6 +105,8 @@ async def store_proposals(
     file_ids: list[str],
     batch_response: BatchProposalResponse,
     files_context: list[dict[str, Any]],
+    *,
+    model: str | None = None,
 ) -> int:
     """Persist proposals without taking ownership of the caller's transaction."""
     return await _store_proposals(
@@ -112,6 +114,7 @@ async def store_proposals(
         file_ids,
         batch_response,
         files_context,
+        model=model,
         insert_factory=pg_insert,
         clamp_confidence=ProposalService._clamp_confidence,
     )

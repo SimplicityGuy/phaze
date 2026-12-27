@@ -6,9 +6,9 @@ import time
 from typing import TYPE_CHECKING
 
 from phaze.services.dedup import count_duplicate_groups
+from phaze.services.execution_dispatch import ReadyCandidates, count_ready, read_ready_candidates
 from phaze.services.junk_review_page import count_open_groups
 from phaze.services.proposal_queries import get_proposal_stats
-from phaze.services.review import count_cue_review_candidates
 
 
 if TYPE_CHECKING:
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 _REVIEW_TTL_SECONDS = 4.0
 # Three missed refresh intervals make a stalled/hung refresher observable, while retaining last-good values.
 _REVIEW_MAX_AGE_SECONDS = 3 * _REVIEW_TTL_SECONDS
-_review_cache: dict[str, int] = {"reviewPending": 0, "reviewDedupe": 0, "reviewJunk": 0, "reviewCue": 0}
+_review_cache: dict[str, int] = {"reviewPending": 0, "reviewDedupe": 0, "reviewJunk": 0, "executeReady": 0}
 _review_cache_measured_at = 0.0
 _review_cache_available = False
 
@@ -29,14 +29,14 @@ def get_cached_review_counts() -> dict[str, int]:
     return {**_review_cache, "reviewCountsKnown": int(known)}
 
 
-async def compute_review_counts(session: AsyncSession) -> dict[str, int]:
-    """Raising derivation: no degraded page read may masquerade as a measured zero."""
+async def _read_review_counts(session: AsyncSession) -> tuple[dict[str, int], ReadyCandidates]:
+    """The session half: every database read, ending before any CPU work or hand-back to the event loop."""
     async with session.begin_nested():
         pending = (await get_proposal_stats(session)).pending
         dedupe = await count_duplicate_groups(session)
         junk = await count_open_groups(session)
-        cue = await count_cue_review_candidates(session, strict=True)
-    return {"reviewPending": int(pending), "reviewDedupe": int(dedupe), "reviewJunk": int(junk), "reviewCue": int(cue)}
+        candidates = await read_ready_candidates(session)
+    return {"reviewPending": int(pending), "reviewDedupe": int(dedupe), "reviewJunk": int(junk)}, candidates
 
 
 async def refresh_review_counts() -> dict[str, int]:
@@ -46,7 +46,9 @@ async def refresh_review_counts() -> dict[str, int]:
 
     try:
         async with async_session() as session:
-            computed = await compute_review_counts(session)
+            counts, candidates = await _read_review_counts(session)
+        # The connection is back in the pool before the rules loop hands the event loop back (phaze-ejxke).
+        computed = {**counts, "executeReady": await count_ready(candidates)}
     except Exception:
         _review_cache_available = False
         raise

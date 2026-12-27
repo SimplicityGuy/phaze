@@ -27,12 +27,12 @@
         {% set latest_value %}<span>{{ humanize_relative_time(metadata_activity.latest_successful_at) if metadata_activity.available else 'unavailable' }}</span>{% endset %}
         {% call ui.metric_strip('Metadata extraction summary') %}
             {{ ui.metric('Eligible', eligible_value, 'Exact current Extract All selection', 'neutral') }}
-            {{ ui.metric('Extraction queued', queued_value, 'Waiting in SAQ, including paused extraction jobs', 'attention') }}
-            {{ ui.metric('Extraction active', active_value, 'SAQ active; may be claimed or executing', 'accent') }}
+            {{ ui.metric('Extraction queued', queued_value, 'Waiting to start, including paused jobs', 'attention') }}
+            {{ ui.metric('Extraction active', active_value, 'Picked up by a worker', 'accent') }}
             {{ ui.metric('Extraction processed', completed_value, 'Successful extraction stage outcomes; file health is separate', 'success') }}
             {{ ui.metric('Failed', failed_value, 'Terminal outcomes; selectable retries appear under Eligible', 'danger') }}
             {{ ui.metric('Files updated · 24h', recent_value, 'Unique files with a successful metadata write', 'accent') }}
-            {{ ui.metric('Latest successful write', latest_value, 'Controller receipt time, not a batch run', 'neutral') }}
+            {{ ui.metric('Latest successful write', latest_value, 'When phaze last read and stored a file\'s tags', 'neutral') }}
         {% endcall %}
 
         <section x-show="$store.pipeline.metadataStatusKnown && $store.pipeline.metadataStatusFailed > 0"{% if not (metadata_status.available and metadata_status.failed) %} x-cloak{% endif %}
@@ -52,7 +52,11 @@
             <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                 <div>
                     <h2 id="metadata-state-heading" class="font-jura text-xs font-medium uppercase tracking-[0.2em] text-gray-900 dark:text-gray-100">Extraction state</h2>
-                    <p class="mt-1 text-sm text-muted ">Eligible is the exact set Extract All would select now. Queued and active count extraction jobs only, excluding companion capture. They are SAQ states; active means claimed by queue processing and does not prove user code is currently executing. Processed describes the extraction stage, not whole-file health; missing files and failed processing remain separate findings.</p>
+                    <p class="mt-1 text-sm text-muted ">Eligible files are the ones Extract All would pick up now.</p>
+                    <details id="metadata-state-help" class="mt-2">
+                        <summary class="cursor-pointer text-sm font-medium text-gray-800 focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-gray-200">How this works</summary>
+                        <p class="mt-2 max-w-3xl text-sm text-muted ">Queued and Active count tag-reading jobs only, not companion files. Active means a worker has taken the job; it may not have started reading the file yet. Processed is about reading tags only: missing files and other failed steps are listed separately.</p>
+                    </details>
                 </div>
                 {{ ui.refresh_status('Live queue state', 'Refreshing queue state…') }}
             </div>

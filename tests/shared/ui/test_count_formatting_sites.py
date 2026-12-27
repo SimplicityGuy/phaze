@@ -108,7 +108,7 @@ def test_the_formatter_is_loaded_before_alpine() -> None:
     shell = _template("shell/shell.html")
 
     formatter = shell.index("js/format_count.js")
-    alpine = shell.index("alpinejs@3")
+    alpine = shell.index("vendor/alpinejs-3")
     assert formatter < alpine
     tag = re.search(r"<script[^>]*js/format_count.js[^>]*>", shell)
     assert tag is not None

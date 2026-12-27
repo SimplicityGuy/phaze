@@ -151,23 +151,6 @@ async def test_a_ledger_replayed_execute_job_is_stored_with_timeout_zero_and_a_h
 # --- liveness ------------------------------------------------------------------------------------
 
 
-class _SlowSha:
-    """A sha256 whose every chunk takes ``delay`` seconds, so a small file hashes for a known time."""
-
-    def __init__(self, delay: float) -> None:
-        self._digest = hashlib.sha256()
-        self._delay = delay
-
-    def update(self, data: bytes) -> None:
-        import time
-
-        time.sleep(self._delay)
-        self._digest.update(data)
-
-    def hexdigest(self) -> str:
-        return self._digest.hexdigest()
-
-
 async def _run_on_a_real_dequeued_job(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -208,8 +191,9 @@ async def _run_on_a_real_dequeued_job(
                 in_flight -= 1
 
         monkeypatch.setattr(job, "update", counting_update)
+        primitives = fsmod.LocalFilesystemPrimitives()
         if hash_source is not None:
-            monkeypatch.setattr(execmod, "_hash_move_source", hash_source)
+            monkeypatch.setattr(primitives, "hash_move_source", hash_source)
 
         async def sample() -> None:
             while True:
@@ -220,7 +204,8 @@ async def _run_on_a_real_dequeued_job(
 
         sampler = asyncio.create_task(sample())
         try:
-            result = await execmod.execute_approved_batch({"api_client": _make_api_client_mock(), "job": job}, **payload.model_dump(mode="json"))
+            ctx = {"api_client": _make_api_client_mock(), "job": job, "filesystem_primitives": primitives}
+            result = await execmod.execute_approved_batch(ctx, **payload.model_dump(mode="json"))
         finally:
             sampler.cancel()
         assert result["error_count"] == 0
@@ -235,13 +220,26 @@ async def test_a_file_hashing_longer_than_the_heartbeat_keeps_the_stored_job_liv
 
     16 chunks of 4 KiB at 0.15 s each is ~2.4 s against a 1 s heartbeat: without the touches the
     stored row reads ``stuck`` after the first second, which is what SAQ's sweep acts on. Every
-    touch comes from the task's own coroutine, so no touch ever overlaps a metadata write.
+    touch comes from the task's own coroutine, so no touch ever overlaps a metadata write. The real
+    ``hash_move_source`` runs end to end; only its chunk size and the cost of each chunk's progress
+    report are changed, and nothing else in a same-filesystem move reads bytes.
     """
-    monkeypatch.setattr(execmod, "_COPY_CHUNK_BYTES", 4096)
-    monkeypatch.setattr(execmod, "hashlib", SimpleNamespace(sha256=lambda: _SlowSha(0.15)))
+    real_report = fsmod.report_io_progress
+    reports: list[int] = []
+
+    def slow_report(units: int) -> None:
+        import time
+
+        time.sleep(0.15)
+        reports.append(units)
+        real_report(units)
+
+    monkeypatch.setattr(fsmod, "COPY_CHUNK_BYTES", 4096)
+    monkeypatch.setattr(fsmod, "report_io_progress", slow_report)
 
     samples, most_in_flight, destination = await _run_on_a_real_dequeued_job(tmp_path, monkeypatch, heartbeat=1)
 
+    assert reports == [4096] * 16, "the real source hash read 64 KiB in 16 chunks, and nothing else read a byte"
     assert destination.exists()
     assert len(samples) >= 10, f"the sampler barely ran: {samples}"
     assert not any(samples), f"the stored job read as stuck while its file was being hashed: {samples}"
@@ -254,7 +252,7 @@ async def test_a_hash_that_stops_making_progress_stops_touching_the_job(tmp_path
 
     The touches are gated on progress, not on a timer, so a hung mount is still swept and retried.
     """
-    real_hash = execmod._hash_move_source
+    real_hash = fsmod.LocalFilesystemPrimitives().hash_move_source
 
     def hung_then_hash(source: Path) -> str:
         import time

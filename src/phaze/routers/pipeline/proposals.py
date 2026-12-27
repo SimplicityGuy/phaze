@@ -14,7 +14,7 @@ from phaze.routers.pipeline._common import _background_tasks, logger, router, te
 from phaze.runtime_config import effective_settings
 from phaze.services import enqueue_router
 from phaze.services.pipeline import get_proposal_busy_count, get_proposal_pending_batches
-from phaze.utils.humanize import format_count
+from phaze.utils.humanize import count_noun, format_count
 
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ async def trigger_proposals(
         return {
             "enqueued_batches": 0,
             "total_files": 0,
-            "message": f"Proposal generation already in progress ({busy} batch job(s) queued/active); try again once it finishes.",
+            "message": f"Proposal generation already in progress ({count_noun(busy, 'batch job')} waiting or running); try again once it finishes.",
         }
 
     # Per D-02: convergence gate via the shared, deterministically-sorted pending-set helper

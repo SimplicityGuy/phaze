@@ -6,7 +6,7 @@
     {% if changes_file.outcome == "found" %}
     <p data-changes-file-tab>This is the proposal for one file, shown whatever its status. It is under the
         <a href="{{ changes_file.tab_url }}" data-changes-nav hx-get="{{ changes_file.tab_url }}" hx-target="#{{ changes_list_id | default('changes-workspace-list') }}" hx-swap="outerHTML" hx-push-url="true" class="text-link hover:underline">{{ changes_file.tab_label }}</a> tab.</p>
-    {% if changes_file.others %}<p class="mt-1 text-xs text-muted" data-changes-file-others>{{ changes_file.others }} other proposal{{ "s" if changes_file.others != 1 else "" }} for this file {{ "are" if changes_file.others != 1 else "is" }} not shown.</p>{% endif %}
+    {% if changes_file.others %}<p class="mt-1 text-xs text-muted" data-changes-file-others>{{ changes_file.others | count_noun("other proposal") }} for this file {{ "are" if changes_file.others != 1 else "is" }} not shown.</p>{% endif %}
     {% else %}
     <p data-changes-file-message>{{ changes_file.message }}</p>
     {% endif %}

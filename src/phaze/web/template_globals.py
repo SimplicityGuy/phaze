@@ -21,11 +21,13 @@ the web layer that owns the environments.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from phaze.services.dedupe_wording import DEDUPE_WORDS, dedupe_effect_sentences
 from phaze.services.review_diff import changed_segments
 from phaze.services.set_glyph_colors import CAMELOT_LEGEND, ENERGY_LIGHTNESS_STEP_COUNT, camelot_hue, energy_lightness
-from phaze.utils.humanize import format_count, format_duration
+from phaze.utils.humanize import count_noun, format_count, format_duration
 
 
 if TYPE_CHECKING:
@@ -143,7 +145,30 @@ def register_page_name_globals(env: Environment) -> None:
     """
     env.globals["page_name"] = page_name
     env.globals["palette_pages"] = palette_pages
+    # phaze-8p487: the Duplicates page's words for what resolving does, from one place.
+    env.globals["dedupe_words"] = DEDUPE_WORDS
+    env.globals["dedupe_effect_sentences"] = dedupe_effect_sentences
     register_format_filters(env)
+
+
+def utc_text(value: datetime | None) -> str:
+    """``2026-12-26 08:31:25 UTC``: the server-side, zone-labelled text of a timestamp (phaze-sms59).
+
+    A naive value is taken as UTC (every ``DateTime(timezone=True)`` column hands back an aware one, so
+    this only guards a hand-built value). ``None`` renders the dash the app uses for "no value".
+    """
+    if value is None:
+        return "—"
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def utc_iso(value: datetime | None) -> str:
+    """The ``datetime`` attribute of a ``<time>`` element: ISO 8601 in UTC with a ``Z`` suffix."""
+    if value is None:
+        return ""
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def register_format_filters(env: Environment) -> None:
@@ -156,6 +181,9 @@ def register_format_filters(env: Environment) -> None:
     """
     env.filters["duration"] = format_duration
     env.filters["thousands"] = format_count
+    env.filters["count_noun"] = count_noun
+    env.filters["utc_text"] = utc_text
+    env.filters["utc_iso"] = utc_iso
     env.filters["changed_segments"] = changed_segments
 
 
@@ -168,4 +196,6 @@ __all__ = [
     "register_format_filters",
     "register_page_name_globals",
     "register_set_glyph_globals",
+    "utc_iso",
+    "utc_text",
 ]

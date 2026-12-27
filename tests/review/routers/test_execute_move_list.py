@@ -17,12 +17,14 @@ import uuid
 
 from bs4 import BeautifulSoup
 import pytest
+import pytest_asyncio
 
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus
 from phaze.services.execution_dispatch import claim_approved_proposals
 from phaze.services.execution_preflight import LISTING_CAP, _resolve_agent_scan_roots, _resolved_destination, get_execution_preflight
+from tests._execute_capability import mark_execute_capable
 from tests._execute_start import post_execute_start
 from tests.review.routers.test_execution_claim import _agent, _proposal, app_client, redis_client  # noqa: F401  (fixtures)
 
@@ -46,6 +48,12 @@ async def _approved(seed: Callable[..., Awaitable[RenameProposal]], session: Asy
         proposal.status = ProposalStatus.APPROVED.value
     await session.commit()
     return made
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _test_fileserver_runs_execute(session: AsyncSession) -> None:
+    """``make_file``'s agent reports the pre-move claim check, so Execute would send it work (phaze-xxmru)."""
+    await mark_execute_capable(session, "test-fileserver")
 
 
 def _page(body: str) -> BeautifulSoup:

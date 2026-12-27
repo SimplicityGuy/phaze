@@ -16,6 +16,7 @@ proposals.py:283 T-31-06-02). A missing / de-duplicated file resolves to a frien
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast as type_cast
 import uuid
@@ -71,6 +72,7 @@ from phaze.services.companion_view import (
     source_review_context,
     visible_parsed_content,
 )
+from phaze.services.dedupe_wording import DEDUPE_WORDS
 from phaze.services.harmonic_journey import build_harmonic_journey
 from phaze.services.pipeline import derive_file_lane, get_file_orphan_details, get_file_stage_buckets
 from phaze.services.pipeline.files import file_stage_applicability
@@ -79,6 +81,7 @@ from phaze.services.record_facts import build_record_facts
 from phaze.services.record_metadata import build_metadata_card
 from phaze.services.route_control import get_route_control
 from phaze.services.set_similarity import SimilarSet, find_similar_sets
+from phaze.services.stage_status import SET_ASIDE_PROPOSAL_STATUSES, is_file_set_aside
 from phaze.services.track_segments import build_track_segments
 from phaze.services.tracklist_review import get_file_tracklist_review
 from phaze.version import APP_VERSION
@@ -95,6 +98,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.globals["static_url"] = static_asset_url
 register_set_glyph_globals(templates.env)
 register_page_name_globals(templates.env)
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["record"])
 
 
@@ -184,6 +188,9 @@ async def _load_pending_rows(session: AsyncSession, file_id: uuid.UUID) -> tuple
         .order_by(RenameProposal.created_at, RenameProposal.id)
     )
     proposals = list((await session.execute(proposals_stmt)).scalars().all())
+    # phaze-lolyg: a copy set aside on the Duplicates page has nothing to review (approve refuses it), so
+    # its pending proposal is listed under the file's proposals as set aside, not as needing review.
+    reviewable = [] if proposals and await is_file_set_aside(session, file_id) else proposals
     pending_rows = [
         {
             "id": p.id,
@@ -194,11 +201,61 @@ async def _load_pending_rows(session: AsyncSession, file_id: uuid.UUID) -> tuple
             # round-trips back to /proposals/{id}/approve.
             "updated_at": p.updated_at,
         }
-        for p in proposals
+        for p in reviewable
     ]
     # Identity section reuses proposals/partials/row_detail.html (needs the file eager-loaded).
     identity = proposals[0] if proposals else None
     return pending_rows, identity
+
+
+_PROPOSAL_STATE_WORDS: dict[str, str] = {
+    ProposalStatus.PENDING.value: "Needs review",
+    ProposalStatus.APPROVED.value: "Approved",
+    ProposalStatus.EXECUTING.value: "Moving",
+    ProposalStatus.EXECUTED.value: "Moved",
+    ProposalStatus.FAILED.value: "Failed",
+    ProposalStatus.REJECTED.value: "Rejected",
+}
+_RECORD_PROPOSAL_LIMIT = 5
+
+
+async def _load_file_proposals(session: AsyncSession, file_id: uuid.UUID) -> tuple[str, list[dict[str, str | None]], bool]:
+    """This file's proposed name and folder, from the columns Changes Review reads.
+
+    No existing reader takes a file id. A file has at most one PENDING proposal (``uq_proposals_file_id_pending``)
+    but any number of settled ones, so the read is ordered (pending first, then newest) and capped.
+    Returns ``("unknown", [], False)`` when the read fails, so a failure never reads as "no proposal".
+    The third item is True when older proposals were left out by the cap (one extra row is read to know).
+    """
+    try:
+        async with session.begin_nested():
+            stmt = (
+                select(RenameProposal)
+                .where(RenameProposal.file_id == file_id)
+                .order_by((RenameProposal.status == ProposalStatus.PENDING.value).desc(), RenameProposal.updated_at.desc(), RenameProposal.id)
+                .limit(_RECORD_PROPOSAL_LIMIT + 1)
+            )
+            fetched = (await session.execute(stmt)).scalars().all()
+            more = len(fetched) > _RECORD_PROPOSAL_LIMIT
+            proposals = fetched[:_RECORD_PROPOSAL_LIMIT]
+            set_aside = bool(proposals) and await is_file_set_aside(session, file_id)
+            rows: list[dict[str, str | None]] = [
+                {
+                    "status": p.status,
+                    "state_word": (
+                        DEDUPE_WORDS["past"].capitalize()
+                        if set_aside and ProposalStatus(p.status) in SET_ASIDE_PROPOSAL_STATUSES
+                        else _PROPOSAL_STATE_WORDS.get(p.status, p.status)
+                    ),
+                    "proposed_filename": p.proposed_filename,
+                    "proposed_path": p.proposed_path or None,
+                }
+                for p in proposals
+            ]
+    except Exception:
+        logger.warning("record_proposals_unreadable", exc_info=True)
+        return "unknown", [], False
+    return "ok", rows, more
 
 
 async def build_file_record_context(
@@ -249,6 +306,7 @@ async def build_file_record_context(
     analysis = (await session.execute(select(AnalysisResult).where(AnalysisResult.file_id == file_id))).scalar_one_or_none()
 
     pending_rows, identity = await _load_pending_rows(session, file_id)
+    proposals_state, file_proposals, proposals_more = await _load_file_proposals(session, file_id)
     # phaze-0dt94: any proposal at all (whatever its status) earns the link to its Changes Review view, ?file=<id>.
     proposal_total = (await session.execute(select(func.count()).select_from(RenameProposal).where(RenameProposal.file_id == file_id))).scalar_one()
     history = await _load_history(session, file_id)
@@ -370,6 +428,9 @@ async def build_file_record_context(
         "metadata_card": metadata_card,
         "harmonic_journey": harmonic_journey,
         "pending_rows": pending_rows,
+        "proposals_state": proposals_state,
+        "file_proposals": file_proposals,
+        "proposals_more": proposals_more,
         "proposal_total": proposal_total,
         "identity": identity,
         "history": history,

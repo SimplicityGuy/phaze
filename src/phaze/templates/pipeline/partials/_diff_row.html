@@ -93,17 +93,13 @@
      data-review-row data-review-file="{{ file }}" tabindex="-1"
      class="scroll-mt-12 px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
      x-data='{ editing:false, proposalError:null, fieldErrors:{}, proposalRefused(event) {
-        // phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the
-        // route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence.
-        // phaze-ijym2: a refused Save also names its fields (`fields.filename` / `fields.folder`); those sentences go beside their
-        // inputs, which keep what was typed (htmx swaps nothing on a 4xx), instead of into the row-level line.
+        {# phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence. phaze-ijym2: a refused Save also names its fields (`fields.filename` / `fields.folder`); those sentences go beside their inputs, which keep what was typed (htmx swaps nothing on a 4xx), instead of into the row-level line. #}
         let body = null;
         try { body = JSON.parse(event.detail.xhr.responseText); } catch { body = null; }
         const detail = body && body.detail;
         const fields = body && body.fields && typeof body.fields === "object" ? body.fields : {};
         this.fieldErrors = { filename: typeof fields.filename === "string" ? fields.filename : "", folder: typeof fields.folder === "string" ? fields.folder : "" };
-        // proposalError is still set when a field is named, which also keeps the generic shell failure box away (action_feedback.html);
-        // the row-level line just stays hidden then, so one refusal is shown once, beside its field.
+        {# proposalError is still set when a field is named, which also keeps the generic shell failure box away (action_feedback.html); the row-level line just stays hidden then, so one refusal is shown once, beside its field. #}
         this.proposalError = typeof detail === "string" && detail ? detail : "Review could not be confirmed. Refresh review evidence before trying again.";
      },
      discardEdit() {
@@ -120,6 +116,7 @@
             : confidence < this.bulkFloor() / 100 ? "Below the " + this.bulkFloor() + "% bulk-approval threshold; individual review required." : "";
      },
      bulkCue() {
+        if ({{ (row_state == "set_aside") | tojson }}) return "Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.";
         if ({{ (row_state != "pending") | tojson }}) return "Disabled: this decision is already resolved.";
         if ({{ bulk_collision | tojson }} === true) return "Excluded: destination conflict; approval is blocked.";
         if ({{ (bulk_invalid | default(false)) | tojson }}) return "Excluded: the proposed name or folder breaks a rule; edit it before approving.";
@@ -152,8 +149,11 @@
         {# phaze-jm3z5: 'executing' is a rename/move claimed by a running Execute batch. Same shape as
            'queued': neutral word, NO undo -- the job already carries this row's source, destination and
            filename, so the undo/edit/skip routes refuse it until the agent reports. #}
-        {% set _life_word = 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('rejected' if row_state == 'rejected' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
-        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('rejected', 'queued', 'executing') else 'text-ok ') %}
+        {# phaze-lolyg: 'set_aside' is a pending or approved row whose copy was set aside on the Duplicates
+           page. Neutral word and NO control: approve, claim and Execute refuse it, and the way back is
+           Undo on the Duplicates page, which the notice below links to. #}
+        {% set _life_word = dedupe_words.past if row_state == 'set_aside' else 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('rejected' if row_state == 'rejected' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
+        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('rejected', 'queued', 'executing', 'set_aside') else 'text-ok ') %}
         <div class="flex items-center gap-1.5 shrink-0 ml-4">
             <span class="font-jura text-[11px] font-medium uppercase tracking-wider {{ _life_tint }}">{{ _life_word }}</span>
             {% if row_state in ('applied', 'approved', 'rejected') or (row_state == 'blocked' and show_undo|default(false)) %}
@@ -303,6 +303,13 @@
         {% for conflict in conflicts %}<p>Conflict: {{ conflict }}</p>{% endfor %}
     </div>
     {% endif %}
+    {% if set_aside is defined and set_aside %}
+    <div data-set-aside-notice class="mt-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-bg dark:text-gray-300">
+        <p>Not moved: this copy was {{ dedupe_words.past }} on the Duplicates page{% if set_aside.keeper %} as a copy of <span class="break-all font-mono">{{ set_aside.keeper }}</span>{% endif %}.
+        {% if set_aside.decision == "approved" %}Your approval is kept and counts again if you undo the group there.{% else %}It returns to review if you undo the group there.{% endif %}
+        <a href="/s/dedupe?view=resolved" class="text-link">Open set-aside groups</a></p>
+    </div>
+    {% endif %}
     {% if consequences is defined and consequences %}
     <p class="mt-2 text-xs text-muted "><span class="font-semibold">Operation:</span> {{ consequences }}</p>
     {% endif %}
@@ -310,7 +317,7 @@
     {# phaze-5xnfk: the cue is spoken (aria-describedby) for every row, but SHOWN only when a row is excluded: "eligible" repeated on every row is noise. #}
     {% set _routine = row_state == "pending" and not bulk_invalid | default(false) and bulk_collision is not sameas true and confidence is not none and confidence >= bulk_threshold / 100 %}
     <p class="mt-1 text-xs text-muted"{% if _routine %} style="display:none"{% endif %} x-show="!/^(Eligible|Confidence meets)/.test(bulkCue())"><span class="font-semibold">Bulk eligibility:</span>
-        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
+        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state == "set_aside" %}Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.{% elif row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
     </p>
     {% elif eligibility_reason is defined and eligibility_reason and not eligibility_reason.startswith("Eligible") %}
     <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>

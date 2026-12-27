@@ -118,17 +118,18 @@ async def test_per_file_retry_reenqueues_one_file_through_guarded_funnel(
 
     response = await client.post(f"/pipeline/files/{file.id}/analysis-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 1 failed file(s) for analysis" in response.text.lower()
+    assert "re-queued 1 failed file for analysis" in response.text.lower()
     # phaze-bgz26: the ack OOB-pushes the Files-matrix pill this write invalidated -- the failed
     # marker is cleared above, so the row must no longer read "failed" without waiting on a poll
     # tick this bounded/paged surface never receives. Namespaced "files-stage-pill-*", distinct
     # from the record pane's "stage-pill-*" (they can be on screen simultaneously).
     assert f'id="files-stage-pill-analyze-{file.id}"' in response.text
-    assert f'id="files-mobile-stage-pill-analyze-{file.id}"' in response.text
+    # phaze-1cbyn: one rendering per file, so one pushed id -- no phone-card copy.
+    assert "files-mobile-" not in response.text
     # Compare the actual pushed token with first paint after the guarded write commits.
     fresh = BeautifulSoup((await client.get("/pipeline/files", headers={"HX-Request": "true"})).text, "html.parser")
     pushed = BeautifulSoup(response.text, "html.parser")
-    for prefix, glyph in (("files", True), ("files-mobile", False)):
+    for prefix, glyph in (("files", True),):
         token_id = f"{prefix}-stage-pill-analyze-{file.id}"
         first_pill = fresh.select_one(f"#{token_id} [aria-label]")
         oob_pill = pushed.select_one(f"#{token_id} [aria-label]")
@@ -136,7 +137,6 @@ async def test_per_file_retry_reenqueues_one_file_through_guarded_funnel(
         assert str(first_pill) == str(oob_pill)
         assert (oob_pill.get("data-status-variant") == "glyph") == glyph
     assert f'id="files-current-status-{file.id}"' in response.text
-    assert f'id="files-mobile-current-status-{file.id}"' in response.text
     assert 'hx-swap-oob="true"' in response.text
     assert "not started" in response.text.lower(), "the OOB pill must reflect the flipped bucket, not still 'failed'"
 
@@ -219,7 +219,7 @@ async def test_bulk_retry_reenqueues_all_failed_through_guarded_funnel(client: A
 
     response = await client.post("/pipeline/analysis-failed/retry")
     assert response.status_code == 200
-    assert "re-queued 3 failed file(s) for analysis" in response.text.lower()
+    assert "re-queued 3 failed files for analysis" in response.text.lower()
 
     await drain_router_background_tasks()  # phaze-zecg: the enqueue loop now runs as a background task
     queue = task_router.queues["test-fileserver-analyze"]
@@ -300,8 +300,9 @@ def test_render_per_row_retry_only_on_failed_enrich_cell() -> None:
     assert "metadata-failed/retry" in failed
     assert 'aria-label="Retry Analyze for this file"' in failed
     assert 'aria-label="Retry Metadata for this file"' in failed
-    assert failed.count('aria-label="Retry Analyze for this file"') == 2
-    assert failed.count('aria-label="Retry Metadata for this file"') == 2
+    # phaze-1cbyn: one rendering per file, so one Retry per failed stage.
+    assert failed.count('aria-label="Retry Analyze for this file"') == 1
+    assert failed.count('aria-label="Retry Metadata for this file"') == 1
 
     healthy = _render_files_table(bucket="done")
     assert "analysis-failed/retry" not in healthy
@@ -311,7 +312,7 @@ def test_render_per_row_retry_only_on_failed_enrich_cell() -> None:
 def test_render_per_row_retry_is_isolated_from_record_row_activation() -> None:
     """Retry remains native while the surrounding record row guards nested controls."""
     failed = _render_files_table(bucket="failed", active_stage="analyze", active_bucket="failed")
-    row_start = failed.index('<tr id="files-row-1"')
+    row_start = failed.index('<tr role="row" id="files-row-1"')
     row_tag = failed[row_start : failed.index(">", row_start) + 1]
     start = failed.index('aria-label="Retry Analyze for this file"')
     tag_start = failed.rindex("<button", 0, start)
@@ -331,7 +332,7 @@ def test_render_per_row_retry_ack_target_survives_stage_oob_swap() -> None:
     """The primary HTMX ack target must not be removed by the response's stage-pill OOB swap."""
     soup = BeautifulSoup(_render_files_table(bucket="failed", active_stage="analyze", active_bucket="failed"), "html.parser")
 
-    for surface_prefix in ("files", "files-mobile"):
+    for surface_prefix in ("files",):
         pill_prefix = f"{surface_prefix}-stage-pill-analyze-"
         pill = soup.select_one(f'[id^="{pill_prefix}"]')
 

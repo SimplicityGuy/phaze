@@ -1,6 +1,6 @@
 """Control-side SAQ cron: reap job rows stranded forever in ``status='active'`` (phaze-o0n6).
 
-CONTROL-ONLY (Phase 26 D-03 / control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
+CONTROL-ONLY (D-03, the control-vs-agent DB boundary). Like :mod:`phaze.tasks.aborting_reaper`
 this needs PostgreSQL via ``ctx["async_session"]`` and MUST NEVER be imported or registered by
 ``phaze.tasks.agent_worker`` or anything under ``phaze.tasks._shared`` (the agent path is deliberately
 Postgres-free -- ``tests/shared/core/test_task_split.py`` enforces this).
@@ -10,8 +10,8 @@ WHY THIS EXISTS
 The SIBLING of :mod:`phaze.tasks.aborting_reaper`, for the OTHER status that holds a deterministic key
 hostage. SAQ's ``_enqueue`` upsert only overwrites a conflicting key whose status is in
 ``('aborted','complete','failed')`` (``saq/queue/postgres.py``). ``'aborting'`` is not in that
-allowlist -- that is phaze-e57w. **``'active'`` is not in it either**, has the identical blocking
-property, and had no reaper at all.
+allowlist -- that is phaze-e57w. **``'active'`` is not in it either**, and has the identical
+blocking property.
 
 ``PostgresQueue._dequeue`` runs a bulk ``UPDATE saq_jobs SET status='active' ... LIMIT %(limit)s`` and
 pushes the returned rows into an IN-MEMORY ``asyncio.Queue`` that only ``concurrency`` worker
@@ -27,20 +27,17 @@ six days and did not self-heal: SAQ's sweeper managed 23 passes in a whole worke
 ending in ``Could not abort`` (a per-job ``asyncio.TimeoutError`` wait, processed serially), and the
 count held static across a 60-second sample.
 
-That last point CORRECTS the optimistic note in :mod:`phaze.services.queue_introspection`'s docstring
-("a claimed-but-unrun row is NOT lost: once it passes ``timeout`` the sweep aborts it"). The sweep is
-the theoretical remedy; in the field it does not keep up, and there is no ceiling on the backlog it
-falls behind by.
+So SAQ's sweep is only the theoretical remedy for a claimed-but-unrun row: in the field it does not
+keep up, and there is no ceiling on the backlog it falls behind by.
 
 WHAT IT DOES
 ------------
 Deletes rows in ``status='active'`` whose FROZEN ``started`` timestamp is older than that ROW's OWN job
 timeout plus :attr:`~phaze.config.BaseSettings.active_reap_slack_seconds`, using the shared guards in
-:mod:`phaze.tasks._saq_reap` (read that module -- it is where the three guards and their rationale
-live).
+:mod:`phaze.tasks._saq_reap` (read that module -- it is where the guards and their rationale live).
 
-DELETE, NOT A TRANSITION TO A TERMINAL STATUS (acceptance item 2). Both options release the key, but
-deletion is the established precedent (``aborting_reaper``, and the manual remediation Robert approved
+DELETE, NOT A TRANSITION TO A TERMINAL STATUS. Both options release the key, but deletion is the
+established precedent (``aborting_reaper``, and the manual remediation Robert approved
 2026-07-19) and it is the STRICTLY safer of the two here:
 
 - A DELETE vacates the key, so the next enqueue is a plain INSERT. A transition to ``'aborted'`` leaves
@@ -55,7 +52,7 @@ deletion is the established precedent (``aborting_reaper``, and the manual remed
   there is no result to preserve by keeping it; a terminal status would assert an outcome that never
   happened.
 
-THE LEDGER ROW IS DELIBERATELY LEFT BEHIND (acceptance item 3 -- the bead's OPEN QUESTION).
+THE LEDGER ROW IS DELIBERATELY LEFT BEHIND.
 Every stranded file also carries a ``scheduling_ledger`` row keyed ``process_file:<file_id>``. That row
 is the RECOVERY SOURCE, not a second block, and deleting it would destroy the ability to recover the
 file. ``recover_orphaned_work`` re-enqueues exactly
@@ -83,14 +80,13 @@ genuinely-running job can outlive its own timeout by a bounded margin. The slack
 it is additive on top of the row's own timeout. Being wrong is not data loss either way -- the worst
 case is a duplicate analysis of one file -- but the wider default keeps that from being routine.
 
-phaze-w55w1: ``process_file`` was the motivating example and is no longer in scope here at all. It
-runs ``timeout=0`` (exhaustive analysis has no wall clock, ``docs/design/0007-windowed-analysis.md`` §7), and ``timeout: 0`` rows are
-EXCLUDED from this statement by design (:mod:`phaze.tasks._saq_reap`). Its stranded-row liveness is
-owned by SAQ's own heartbeat-based ``Job.stuck`` sweep instead -- the division of labour
-``scan_directory`` has had since phaze-mllxc. The reasoning above still governs every other long job.
+``process_file`` is out of scope here: it runs ``timeout=0`` (exhaustive analysis has no wall clock,
+``docs/design/0007-windowed-analysis.md`` §7), and ``timeout: 0`` rows are EXCLUDED by design
+(:mod:`phaze.tasks._saq_reap`). Its stranded-row liveness is owned by SAQ's heartbeat-based
+``Job.stuck`` sweep instead, as ``scan_directory``'s is (phaze-mllxc).
 
-Degrade-safe: the whole statement runs in a SAVEPOINT; a missing/unreadable ``saq_jobs`` table (a
-pre-migration env, or a malformed blob) rolls the nested scope back alone and returns ``reaped=0``. A
+Degrade-safe: the whole statement runs in a SAVEPOINT; a missing/unreadable ``saq_jobs`` table (or
+a malformed blob) rolls the nested scope back alone and returns ``reaped=0``. A
 reaper hiccup must never abort a controller cron tick. That handler is deliberately broad;
 see :mod:`phaze.tasks._saq_reap` for why narrowing it would break the contract it implements.
 """

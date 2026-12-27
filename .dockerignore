@@ -43,3 +43,8 @@
 # stale local copy (from `just build-tailwind`) would otherwise bust the cache on
 # `COPY src/ src/` without changing the final image.
 src/phaze/static/css/app.css
+
+# `just backup-db` output (phaze-r6tvl): dumps hold real archive paths and roles.sql holds password
+# hashes. `*` above already excludes it; this line keeps it out even if a later rule re-includes more.
+# tests/shared/test_backup_restore_db.py checks it.
+backups/

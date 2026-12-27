@@ -15,11 +15,12 @@
 {% for status, _label in changes_tabs %}
 <span id="changes-tab-count-{{ status }}" data-changes-count hx-swap-oob="true">{{ ui.tab_count(_stats[status] if _stats is not none else none) }}</span>
 {% endfor %}
+{% with oob=true, _cs=_stats %}{% include "pipeline/partials/_changes_set_aside_count.html" %}{% endwith %}
 <p id="dag-seed-reviewPending" hx-swap-oob="true" x-init="$store.pipeline.reviewPending = {{ changes_counts.review_pending if changes_counts.review_pending is not none else 'null' }}" class="hidden"></p>
 {# phaze-0dt94: the file view's notice (which tab the proposal is under now) and each folder heading's count, out of band. #}
 {% if changes_file is defined and changes_file %}
 {% with oob=true %}{% include "pipeline/partials/_changes_file_notice.html" %}{% endwith %}
 {% endif %}
 {% for digest, count in (changes_group_live | default({})).items() %}
-<span id="changes-group-count-{{ digest }}" data-group-count hx-swap-oob="true">{{ count | thousands }} decision{{ "s" if count != 1 else "" }}</span>
+<span id="changes-group-count-{{ digest }}" data-group-count hx-swap-oob="true">{{ count | count_noun("decision") }}</span>
 {% endfor %}

@@ -26,7 +26,7 @@
             <p class="text-sm text-muted">Retry terminal failures, or backfill timed-out long failures to cloud. The affected files are linked above.</p>
             <div class="flex flex-wrap gap-2">
                 <button id="analysis-retry-failed" type="button" hx-post="/pipeline/analysis-failed/retry" hx-target="#retry-failed-result" hx-swap="innerHTML"
-                        hx-confirm="Re-queue {{ analysis_failed_count | thousands }} failed file(s) for analysis?"
+                        hx-confirm="Re-queue {{ analysis_failed_count | count_noun('failed file') }} for analysis?"
                         class="{{ ui.btn('primary', 'sm') }}">Retry failed</button>
                 <button id="analysis-backfill-cloud" type="button" hx-post="/pipeline/backfill-cloud" hx-target="#backfill-response" hx-swap="innerHTML"
                         hx-confirm="Backfill the timed-out long failed files to the cloud?"

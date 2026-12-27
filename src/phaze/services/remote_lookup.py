@@ -94,6 +94,7 @@ from phaze.tracklist_providers.matching import MatchAssessment, assess_candidate
 from phaze.tracklist_providers.port import ProviderEffects
 from phaze.tracklist_providers.recording_hints import hints_from_name
 from phaze.tracklist_providers.registry import ProviderRegistry
+from phaze.utils.humanize import count_noun
 
 
 if TYPE_CHECKING:
@@ -586,7 +587,9 @@ class RemoteLookup:
         suppressed: int,
     ) -> tuple[OperatorOutcome, tuple[OperatorOutcome, ...]]:
         if persisted:
-            message = f"{len(persisted)} candidate(s) held for review. Loading one is a separate step, and nothing is selected automatically."
+            message = (
+                f"{count_noun(len(persisted), 'candidate')} held for review. Loading one is a separate step, and nothing is selected automatically."
+            )
             return OperatorOutcome(status="candidates", code=code, message=message), failures
         if failures:
             # A failed read is never reported as an empty search, whatever the provider made of it.
@@ -596,7 +599,7 @@ class RemoteLookup:
             if status == OutcomeStatus.INCOMPLETE:
                 message = "The search was incomplete and held no candidate. That is not evidence that no tracklist exists."
             if suppressed:
-                message += f" {suppressed} candidate(s) you rejected for this recording were not proposed again; reopen one to review it."
+                message += f" {count_noun(suppressed, 'candidate you rejected for this recording', 'candidates you rejected for this recording', verbs=('was', 'were'))} not proposed again; reopen one to review it."
             return OperatorOutcome(status="no_candidates_in_scope", code=code, message=message), ()
         return operator_outcome(status, code, evidence=evidence, detail=detail), ()
 

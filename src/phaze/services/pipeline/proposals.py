@@ -15,6 +15,7 @@ import structlog
 from phaze.enums.stage import Stage
 from phaze.models.file import FileRecord
 from phaze.services.stage_status import (
+    dedup_resolved_clause,
     done_clause,
     inflight_clause,
     satisfied_clause,
@@ -38,9 +39,10 @@ def _proposal_pending_clauses() -> tuple[ColumnElement[bool], ...]:
     number in front of the operator that the button does not honour -- exactly the class of
     dishonest UI this bead exists to remove.
 
-    Four conjuncts: not already proposed, metadata satisfied, analysis satisfied, and (phaze-3542b)
-    NO enrich stage in flight. The fourth is not a convergence condition -- it is a safety
-    interlock against the move a proposal ultimately performs; see its comment below.
+    Five conjuncts: not already proposed, metadata satisfied, analysis satisfied, (phaze-3542b)
+    NO enrich stage in flight, and (phaze-lolyg) not set aside on the Duplicates page. The fourth is
+    not a convergence condition -- it is a safety interlock against the move a proposal ultimately
+    performs; see its comment below.
 
     "Satisfied" (phaze-iyqhg) is DONE or force-SKIPPED -- :func:`satisfied_clause`, the SQL twin of
     :func:`phaze.enums.stage.upstream_satisfied`, so this gate and ``eligible(..., Stage.PROPOSE)``
@@ -135,6 +137,11 @@ def _proposal_pending_clauses() -> tuple[ColumnElement[bool], ...]:
         # hold for the whole of a multi-hour analysis rather than being swept out from under it.
         ~inflight_clause(Stage.ANALYZE),
         ~inflight_clause(Stage.METADATA),
+        # phaze-lolyg (operator decision 2026-12-26, bead comment: set-aside copies stay out of Propose
+        # and Execute): a copy set aside on the Duplicates page gets no proposal. Its tags and analysis
+        # are usually done before it is set aside, so the four conjuncts above alone admit it. The
+        # keeper is untouched: the marker is keyed on the copy's own file id.
+        ~dedup_resolved_clause(),
     )
 
 

@@ -69,8 +69,7 @@
         bulkOpen: false,
         openBulk() {
             this.bulkOpen = true;
-            // Nothing is fetched while the panel is closed. A list that is not current (never loaded, or a decision since)
-            // is read fresh now, and Approve stays disabled until it lands.
+            {# Nothing is fetched while the panel is closed. A list that is not current (never loaded, or a decision since) is read fresh now, and Approve stays disabled until it lands. #}
             if (!this.previewReady && !this.previewLoading) {
                 const form = this.$root.querySelector("form[data-bulk-preview-request]");
                 if (window.htmx && form) window.htmx.trigger(form, "bulk-open");
@@ -116,13 +115,11 @@
             if (!this.isPreview(event)) return;
             this.previewReady = false;
             this.previewFailed = false;
-            // phaze-3n885: a re-read after a decision keeps the old list on screen (approval stays disabled) until the
-            // new one lands, so the rows below do not jump while the operator triages.
+            {# phaze-3n885: a re-read after a decision keeps the old list on screen (approval stays disabled) until the new one lands, so the rows below do not jump while the operator triages. #}
             this.previewLoading = !this.previewQuiet;
             const result = this.$root.querySelector("#changes-approval-preview");
             if (!result) return;
-            // The box also keeps its height through a quiet re-read: a row leaving the preview must not pull the list up
-            // under the focus of the operator. A preview the operator asks for (threshold, selection, Refresh) lets it go again.
+            {# The box also keeps its height through a quiet re-read: a row leaving the preview must not pull the list up under the focus of the operator. A preview the operator asks for (threshold, selection, Refresh) lets it go again. #}
             if (this.previewQuiet) { result.style.minHeight = result.offsetHeight + "px"; return; }
             result.style.minHeight = "";
             result.replaceChildren();
@@ -155,13 +152,11 @@
         },
         previewRefreshTimer: null,
         decisionChanged() {
-            // phaze-3n885: the list on screen may now offer a row that is no longer eligible, so it stops being approvable
-            // AT ONCE, not after the debounce and the request. Quiet: the old list stays visible, with no "changed" hint,
-            // until the re-read lands (previewFinished turns quiet off again).
+            {# phaze-3n885: the list on screen may now offer a row that is no longer eligible, so it stops being approvable AT ONCE, not after the debounce and the request. Quiet: the old list stays visible, with no "changed" hint, until the re-read lands (previewFinished turns quiet off again). #}
             this.previewReady = false;
             this.previewQuiet = true;
             clearTimeout(this.previewRefreshTimer);
-            // A closed panel reads nothing: the list is dropped and openBulk() reads a fresh one.
+            {# A closed panel reads nothing: the list is dropped and openBulk() reads a fresh one. #}
             if (!this.bulkOpen) return this.invalidatePreview();
             this.previewRefreshTimer = setTimeout(() => {
                 if (document.getElementById(this.$root.id) !== this.$root) return;
@@ -169,7 +164,7 @@
                     ? this.$root.querySelector("[data-selected-preview]")
                     : this.$root.querySelector("form[data-bulk-preview-request]");
                 const usable = window.htmx && trigger && !(this.previewScope === "selected" && (!this.selected.length || trigger.matches(":disabled")));
-                // Nothing left to re-read (an emptied selection): drop the stale list and say the preview needs refreshing.
+                {# Nothing left to re-read (an emptied selection): drop the stale list and say the preview needs refreshing. #}
                 if (!usable) return this.invalidatePreview();
                 window.htmx.trigger(trigger, this.previewScope === "selected" ? "click" : "submit");
             }, 300);
@@ -221,17 +216,14 @@
             button.click();
             this.shortcut = null;
         },
-        // phaze-mhys1: Z undoes the LAST decision made on this page, wherever focus is. lastDecision is the whole of it:
-        // { rowId, kind, name, url, token } with the URL and version the row had right after the decision. It is set only by
-        // decisionSettled, cleared by decisionStarted (the operator own Undo or Save on that row), by an undo, and by the list
-        // being swapped (bulk action, tab switch, reload: the Alpine root is replaced). A failed decision leaves it as it was.
+        {# phaze-mhys1: Z undoes the LAST decision made on this page, wherever focus is. lastDecision is the whole of it: { rowId, kind, name, url, token } with the URL and version the row had right after the decision. It is set only by decisionSettled, cleared by decisionStarted (the operator own Undo or Save on that row), by an undo, and by the list being swapped (bulk action, tab switch, reload: the Alpine root is replaced). A failed decision leaves it as it was. #}
         lastDecision: null,
         saving: 0,
         undoRequest: null,
         undoMessage: "",
         undoTimer: null,
         say(message) {
-            // Emptied first, so the same sentence twice is two changes to the live region and is announced twice.
+            {# Emptied first, so the same sentence twice is two changes to the live region and is announced twice. #}
             clearTimeout(this.undoTimer);
             this.undoMessage = "";
             this.undoTimer = setTimeout(() => {
@@ -254,9 +246,7 @@
             this.lastDecision = null;
             const request = this.undoRequest;
             const sent = Promise.resolve(window.htmx.ajax("PATCH", url.pathname + url.search, { source: row, target: row, swap: "outerHTML", values: { expected_updated_at: last.token } }));
-            // htmx.ajax settles its promise when the request is done, refused, cancelled or swapped nothing: whatever happens,
-            // "still saving" ends here, with no timer to guess at it. (A cancelled request fires no event of its own.)
-            // The swap is done by then, so focus that was inside the replaced row goes back to the new row (a button in it is gone).
+            {# htmx.ajax settles its promise when the request is done, refused, cancelled or swapped nothing: whatever happens, "still saving" ends here, with no timer to guess at it. (A cancelled request fires no event of its own.) The swap is done by then, so focus that was inside the replaced row goes back to the new row (a button in it is gone). #}
             sent.finally(() => {
                 if (this.undoRequest === request) this.undoRequest = null;
                 const swapped = this.$root.querySelector(`[id="${request.rowId}"]`);
@@ -270,7 +260,7 @@
             const action = button.dataset ? button.dataset.reviewAction : "";
             if (!row || !action || button === row) return;
             if (["approve", "reject"].includes(action)) {
-                // The request carries what it is, so settling it needs no lookup table; saving counts the decisions not yet on the page.
+                {# The request carries what it is, so settling it needs no lookup table; saving counts the decisions not yet on the page. #}
                 event.detail.xhr.phazeDecision = { action, rowId: row.id };
                 this.saving += 1;
             } else if (this.lastDecision && this.lastDecision.rowId === row.id) this.lastDecision = null;
@@ -287,7 +277,7 @@
             }
             if (!xhr || !xhr.phazeDecision) return;
             if (!event.detail.successful) { delete xhr.phazeDecision; this.saving -= 1; return; }
-            // A 2xx that swaps nothing never settles; do not stay "saving" for ever.
+            {# A 2xx that swaps nothing never settles; do not stay "saving" for ever. #}
             setTimeout(() => { if (xhr.phazeDecision) { delete xhr.phazeDecision; this.saving -= 1; } }, 4000);
         },
         decisionSettled(event) {
@@ -381,7 +371,7 @@
            {% if changes_view.status == value and not changes_file %}aria-current="page"{% endif %}
            class="{{ ui.tab_class(changes_view.status == value and not changes_file) }}">
             {# phaze-3n885: the chip's wrapper id is what GET /proposals/review-counts swaps (_changes_counts.html). #}
-            {{ label }} <span id="changes-tab-count-{{ value }}" data-changes-count>{{ ui.tab_count(count) }}</span>
+            {{ label }} <span id="changes-tab-count-{{ value }}" data-changes-count>{{ ui.tab_count(count) }}</span>{% if value == "blocked" %}{% with oob=false %}{% include "pipeline/partials/_changes_set_aside_count.html" %}{% endwith %}{% endif %}
         </a>
         {% endfor %}
     </nav>
@@ -500,7 +490,8 @@
                             secondary_after=p.destination_display, reason=p.reason, extension_change=p.extension_change,
                              approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), reject_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
                             undo_url="/proposals/" ~ p.id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), edit_url="/proposals/" ~ p.id ~ "/edit" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
-                             edit_filename=p.proposed_filename, edit_folder=(p.proposed_path or ""), edit_root=p.scan_root, row_state=("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status))))),
+                             set_aside=p.set_aside,
+                             edit_filename=p.proposed_filename, edit_folder=(p.proposed_path or ""), edit_root=p.scan_root, row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status)))))),
                              updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
                              live_bulk_eligibility=true, bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
                              show_approve=not (p.conflicts or p.violations),

@@ -125,6 +125,11 @@
 body { font-family: 'Inter', sans-serif; }
 .font-jura { font-family: 'Jura', sans-serif; }
 
+/* phaze-e5rr3: the workspace column is at most 1600px wide however wide the window is. #stage-workspace is the
+   scroller (and htmx's swap target), so the cap is padding on IT, not a wrapper inside it: the scrollbar stays at
+   the window edge, a swap cannot remove the cap, and sticky bars inside it line up with the column. */
+.stage-column { padding-inline: max(0px, calc((100% - 1600px) / 2)); }
+
 /* phaze-tsbdw: ONE table-header style app-wide. Every <th> carries `table-th` (Jura, 11px, uppercase,
  * letter-spaced, muted), every <thead> carries `table-head` (the band and its border), and a sortable
  * header's button carries `table-th-sort` (same type, hover colour, and the standard focus-visible
@@ -595,6 +600,63 @@ circle[data-journey-node][tabindex]:focus-visible {
 .dark .set-glyph-cursor {
     background: white;
     box-shadow: 0 0 0 1px rgb(0 0 0 / 0.7);
+}
+
+/* phaze-1cbyn: the Files matrix renders each file ONCE (files_table_view.html), as a card on a narrow
+ * workspace and as a table row once the workspace holds every column at its default width. One `<tr>`,
+ * restyled here by a container query on the table's scroll box (`data-files-matrix-host`) -- the pane width,
+ * not the viewport, decides, so an open record dock or the rail cannot push the table into a sideways
+ * scroll. The threshold is the table's default minimum: the FILE floor (320) plus every other column's
+ * default (781, the colResize store in shell.html). The query is on the table's own scroll box, so
+ * it measures the width the table really gets (1110 px at a 1440 viewport, after the rail and the card). A test pins the three numbers together.
+ *
+ * Card layout: the header row is visually hidden but stays in the accessibility tree, the elements carry
+ * explicit table roles (a display change can drop them), and each value shows an `fm-label`.
+ * Row density reads `--files-cell-padding` / `--files-card-padding`, set on the host by the density store. */
+[data-files-matrix-host] { container: files / inline-size; }
+/* Every selector below names the full `table > section > tr > cell` path, so a card rule and its table
+ * twin have the SAME specificity and the container block, written last, wins. (A shorter card selector
+ * such as `.files-matrix .fm-stage` outranks `.files-matrix > tbody > tr > td` and silently keeps the
+ * card display inside the table layout.) */
+.files-matrix { display: block; }
+.files-matrix > colgroup { display: none; }
+.files-matrix > thead {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+.files-matrix > tbody { display: block; }
+.files-matrix > tbody > tr {
+    display: flex; flex-wrap: wrap; align-items: center; column-gap: 1rem; row-gap: 0.5rem;
+    padding: var(--files-card-padding, 0.75rem) 1rem;
+}
+.files-matrix > tbody > tr > td, .files-matrix > tbody > tr > th { display: block; padding: 0; }
+.files-matrix > tbody > tr > th, .files-matrix > tbody > tr > td.fm-name, .files-matrix > tbody > tr > td.fm-state { flex-basis: 100%; min-width: 0; }
+.files-matrix > tbody > tr > td.fm-stage { display: inline-flex; align-items: center; gap: 0.375rem; }
+.files-matrix > tbody > tr > td.fm-details { margin-left: auto; }
+.files-matrix > tbody > tr > td > .fm-label {
+    font-family: 'Jura', sans-serif; font-size: 10px; text-transform: uppercase; letter-spacing: 0.15em;
+    color: var(--phaze-text-muted);
+}
+.files-matrix > tbody > tr > td.fm-state > .fm-label { display: block; margin-bottom: 0.25rem; }
+@container files (width >= 1101px) {
+    .files-matrix { display: table; min-width: var(--files-table-min-width, 1101px); }
+    .files-matrix > colgroup { display: table-column-group; }
+    .files-matrix > thead {
+        display: table-header-group; position: static; width: auto; height: auto; margin: 0;
+        overflow: visible; clip-path: none; white-space: normal;
+    }
+    .files-matrix > tbody { display: table-row-group; }
+    .files-matrix > tbody > tr { display: table-row; padding: 0; }
+    .files-matrix > thead > tr > th, .files-matrix > tbody > tr > th,
+    .files-matrix > tbody > tr > td, .files-matrix > tbody > tr > td.fm-name, .files-matrix > tbody > tr > td.fm-state,
+    .files-matrix > tbody > tr > td.fm-stage, .files-matrix > tbody > tr > td.fm-details {
+        display: table-cell; vertical-align: middle; margin: 0; padding: var(--files-cell-padding, 0.5rem) 0.75rem;
+    }
+    .files-matrix > thead > tr > th { padding-block: 0.5rem; }
+    .files-matrix > tbody > tr > th { padding-block: 0.75rem; }
+    .files-matrix > thead > tr > th.fm-stage-th, .files-matrix > tbody > tr > td.fm-stage { padding-inline: 0.25rem; text-align: center; white-space: nowrap; }
+    .files-matrix > tbody > tr > td.fm-details { text-align: right; }
+    .files-matrix > tbody > tr > td > .fm-label, .files-matrix > tbody > tr > td.fm-state > .fm-label { display: none; }
 }
 
 /* One app-wide motion preference, including indicators, pulse utilities and drawer transforms.

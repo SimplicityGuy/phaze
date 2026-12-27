@@ -27,6 +27,7 @@ from phaze.schemas.wire_bounds import INT32_MAX
 # live host this note asks for before re-adding a whole-corpus scan here.
 from phaze.services.dedup import (
     GROUP_PAGE_SIZE,
+    UndoRefusedError,
     count_duplicate_groups,
     find_duplicate_group_by_hash,
     find_duplicate_groups_by_hashes,
@@ -111,6 +112,14 @@ async def load_more_groups(
     """
     groups = await get_dedupe_groups(session, offset=offset)
     total = await count_duplicate_groups(session)
+    if groups is None:
+        # phaze-c38fj: the page read failed. Say so in place of the button and offer the same page again;
+        # the cards and the subcount already on screen stay as they are.
+        return templates.TemplateResponse(
+            request=request,
+            name="duplicates/partials/_dedupe_group_page.html",
+            context={"request": request, "groups_unavailable": True, "groups": [], "rendered_through": offset},
+        )
     rendered_through = offset + len(groups)
     return templates.TemplateResponse(
         request=request,
@@ -153,6 +162,18 @@ async def _render_resolve_noop(request: Request, session: AsyncSession, group_ha
     )
 
 
+def _render_undo_refused(request: Request, group_hash: str, reasons: list[str]) -> HTMLResponse:
+    """Render a refused undo: the reasons, and nothing changed (phaze-8p487).
+
+    Lands on whatever the Undo form targeted (the resolve placeholder, or a Resolved-tab row), outerHTML.
+    """
+    return templates.TemplateResponse(
+        request=request,
+        name="duplicates/partials/undo_refused_response.html",
+        context={"request": request, "group_hash": group_hash, "reasons": reasons},
+    )
+
+
 @router.post("/{group_hash}/review", response_class=HTMLResponse)
 async def review_group_endpoint(
     request: Request,
@@ -172,10 +193,13 @@ async def review_group_endpoint(
     await session.commit()
     card = build_dupe_group_card(group)
     keeper = next(file for file in card["files"] if str(file["id"]) == str(canonical_id))
+    # phaze-8p487: every other copy, by full path -- exact duplicates usually share a file name, so the
+    # keeper's name alone did not say which copy was kept or which would be archived.
+    copies = [file for file in card["files"] if str(file["id"]) != str(canonical_id)]
     return templates.TemplateResponse(
         request=request,
         name="duplicates/partials/review_response.html",
-        context={"request": request, "group": card, "keeper": keeper, "plan_id": plan.id},
+        context={"request": request, "group": card, "keeper": keeper, "copies": copies, "plan_id": plan.id},
     )
 
 
@@ -270,7 +294,12 @@ async def undo_resolve_endpoint(
     raising asyncpg's ``CharacterNotInRepertoireError`` AFTER the undo has already committed.
     """
     parsed_states = parse_json_array_payload(file_states, field="file_states")
-    restored_count = await undo_resolve(session, parsed_states)
+    try:
+        restored_count = await undo_resolve(session, parsed_states)
+    except UndoRefusedError as refused:
+        # phaze-8p487: a file in the group changed since it was resolved. Nothing was deleted; say why.
+        await session.rollback()
+        return _render_undo_refused(request, group_hash, refused.reasons)
     await session.commit()  # `get_session` does not commit; without this the undo is rolled back.
 
     # Re-fetch group data after undo
@@ -382,7 +411,16 @@ async def bulk_undo(
     (``bulk_resolve``, which tolerates a 1-member group as a harmless ``resolve_group`` no-op).
     """
     parsed_states = parse_json_array_payload(file_states, field="file_states")
-    restored_count = await undo_resolve(session, parsed_states)
+    try:
+        restored_count = await undo_resolve(session, parsed_states)
+    except UndoRefusedError as refused:
+        # phaze-8p487: the same refusal as the single undo; the whole bulk undo deletes nothing.
+        await session.rollback()
+        return templates.TemplateResponse(
+            request=request,
+            name="duplicates/partials/bulk_undo_response.html",
+            context={"request": request, "restored_count": 0, "skipped_count": 0, "dedupe_groups": [], "refusals": refused.reasons},
+        )
     await session.commit()  # `get_session` does not commit; without this the bulk undo is rolled back.
 
     restored_groups: list[dict[str, Any]] = []

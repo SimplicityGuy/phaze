@@ -22,7 +22,16 @@
        subcount replacement.
 #}
 <div id="dedupe-load-more-wrap" class="px-4 pb-4 sm:px-6">
-    {% if has_more %}
+    {% if groups_unavailable | default(false) %}
+    {# phaze-c38fj: the next page could not be read -- unknown, so no count and no "nothing more". #}
+    <p role="alert" class="mb-2 text-sm text-danger">More duplicate groups could not be read.</p>
+    <button type="button"
+            hx-get="/duplicates/groups?offset={{ rendered_through }}"
+            hx-target="#dedupe-load-more-wrap" hx-swap="outerHTML"
+            hx-disabled-elt="this"
+            aria-label="Try loading more duplicate groups again"
+            class="{{ ui.btn('secondary', 'md') }}">Try again</button>
+    {% elif has_more %}
     <button type="button"
             hx-get="/duplicates/groups?offset={{ rendered_through }}"
             hx-target="#dedupe-load-more-wrap" hx-swap="outerHTML"
@@ -44,4 +53,6 @@
     {% endfor %}
 </div>
 
+{% if not (groups_unavailable | default(false)) %}
 <p id="stage-workspace-subcount" hx-swap-oob="true" class="mt-1 text-sm text-muted ">{{ subcount_text }}</p>
+{% endif %}

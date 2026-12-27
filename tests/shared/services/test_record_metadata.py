@@ -121,3 +121,16 @@ def test_an_empty_raw_tags_dict_is_treated_as_absent() -> None:
     card = build_metadata_card(_metadata(raw_tags={}))
 
     assert card.raw_tags_json is None
+
+
+def test_a_stored_picture_is_not_rendered_but_every_text_tag_is() -> None:
+    """phaze-6m9ke: a row stored before pictures were excluded still holds the image; the page must not show it."""
+    stored = {"TIT2": "Title", "metadata_block_picture": "A" * 4000, "COVERART": "B" * 4000, "comment": ["a comment"]}
+    card = build_metadata_card(_metadata(raw_tags=stored))
+
+    assert card.raw_tags_json == '{\n  "TIT2": "Title",\n  "comment": [\n    "a comment"\n  ]\n}'
+    assert stored["metadata_block_picture"] == "A" * 4000  # the stored row itself is untouched
+
+
+def test_a_row_holding_only_pictures_has_no_raw_tags_block() -> None:
+    assert build_metadata_card(_metadata(raw_tags={"metadata_block_picture": "A" * 10})).raw_tags_json is None

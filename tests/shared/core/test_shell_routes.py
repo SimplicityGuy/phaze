@@ -425,8 +425,8 @@ async def test_theme_and_store_preserved(client: AsyncClient) -> None:
     # No-FOUC theme script + the theme store (auto/dark/light) survive in the shell <head>.
     assert "_applyTheme" in body
     assert "Alpine.store('theme'" in body
-    # The Jura brand font link is preserved.
-    assert "Jura:wght" in body
+    # The Jura brand font link is preserved -- served by phaze itself since phaze-efzqq, not by Google Fonts.
+    assert 'href="/static/vendor/fonts/fonts.css?v=' in body
     # $store.pipeline is CONSUMED, never redefined: exactly one Alpine.store('pipeline' seed
     # (the embedded DAG canvas only writes $store.pipeline.<key>, it does not redefine it).
     assert body.count("Alpine.store('pipeline'") == 1

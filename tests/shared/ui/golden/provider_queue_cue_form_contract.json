@@ -1,0 +1,793 @@
+{
+  "cue_workspace": [
+    {
+      "attrs": {
+        "x-data": "{}"
+      },
+      "tag": "section",
+      "text": "Cue sheets Cue sheets are generated outputs written beside their source audio, from a recording's reviewed selected CUE "
+    },
+    {
+      "attrs": {
+        "x-text": "'0 legacy tracklists, display only'"
+      },
+      "tag": "span",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/local-source-sets?kind=cue&inventory=1",
+        "hx-swap": "innerHTML",
+        "hx-trigger": "load",
+        "id": "local-cue-inventory"
+      },
+      "tag": "div",
+      "text": "Loading linked CUE inputs\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/cue-conflicts",
+        "hx-swap": "outerHTML",
+        "hx-trigger": "load",
+        "id": "cue-conflicts"
+      },
+      "tag": "div",
+      "text": "Loading recordings with an ambiguous CUE\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/cue-link-review",
+        "hx-swap": "outerHTML",
+        "hx-trigger": "load",
+        "id": "cue-link-review"
+      },
+      "tag": "div",
+      "text": "Loading CUE link candidates\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/local-source-sets?kind=cue",
+        "hx-swap": "innerHTML",
+        "hx-trigger": "load",
+        "id": "local-cue-sources"
+      },
+      "tag": "div",
+      "text": "Loading stored CUE interpretations\u2026"
+    }
+  ],
+  "cue_workspace_unknown": [
+    {
+      "attrs": {
+        "x-data": "{}"
+      },
+      "tag": "section",
+      "text": "Cue sheets Cue sheets are generated outputs written beside their source audio, from a recording's reviewed selected CUE "
+    },
+    {
+      "attrs": {
+        "x-text": "'\u2014 legacy tracklists, display only'"
+      },
+      "tag": "span",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/local-source-sets?kind=cue&inventory=1",
+        "hx-swap": "innerHTML",
+        "hx-trigger": "load",
+        "id": "local-cue-inventory"
+      },
+      "tag": "div",
+      "text": "Loading linked CUE inputs\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/cue-conflicts",
+        "hx-swap": "outerHTML",
+        "hx-trigger": "load",
+        "id": "cue-conflicts"
+      },
+      "tag": "div",
+      "text": "Loading recordings with an ambiguous CUE\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/cue-link-review",
+        "hx-swap": "outerHTML",
+        "hx-trigger": "load",
+        "id": "cue-link-review"
+      },
+      "tag": "div",
+      "text": "Loading CUE link candidates\u2026"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/local-source-sets?kind=cue",
+        "hx-swap": "innerHTML",
+        "hx-trigger": "load",
+        "id": "local-cue-sources"
+      },
+      "tag": "div",
+      "text": "Loading stored CUE interpretations\u2026"
+    }
+  ],
+  "local_sources_cue_inv": [
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111#companion-sources"
+      },
+      "tag": "a",
+      "text": "<set-01>.mp3"
+    },
+    {
+      "attrs": {
+        "href": "/files/33333333-3333-3333-3333-333333333333#companion-sources"
+      },
+      "tag": "a",
+      "text": "<set-01>.cue"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=cue&page_size=25&inventory=1&page=1",
+        "hx-get": "/pipeline/local-source-sets?kind=cue&page_size=25&inventory=1&page=1",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-cue-inventory"
+      },
+      "tag": "a",
+      "text": "Previous"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=cue&page_size=25&inventory=1&page=3",
+        "hx-get": "/pipeline/local-source-sets?kind=cue&page_size=25&inventory=1&page=3",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-cue-inventory"
+      },
+      "tag": "a",
+      "text": "Next"
+    }
+  ],
+  "local_sources_cue_src": [
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111#companion-sources"
+      },
+      "tag": "a",
+      "text": "<set-01>.mp3"
+    },
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111#companion-sources"
+      },
+      "tag": "a",
+      "text": "Companion file \u00b7 CUE source"
+    },
+    {
+      "attrs": {
+        "href": "/files/33333333-3333-3333-3333-333333333333#companion-sources"
+      },
+      "tag": "a",
+      "text": "Open source file"
+    },
+    {
+      "attrs": {
+        "hx-get": "/recording-discogs/11111111-1111-1111-1111-111111111111",
+        "hx-swap": "innerHTML",
+        "hx-target": "#selected-discogs-cand-1",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Review Discogs links for selected tracks"
+    },
+    {
+      "attrs": {
+        "hx-get": "/cue/files/11111111-1111-1111-1111-111111111111/preview",
+        "hx-swap": "innerHTML",
+        "hx-target": "#selected-cue-preview-cand-1",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Preview generated CUE artifact"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=cue&page_size=25&page=1",
+        "hx-get": "/pipeline/local-source-sets?kind=cue&page_size=25&page=1",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-cue-sources"
+      },
+      "tag": "a",
+      "text": "Previous"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=cue&page_size=25&page=3",
+        "hx-get": "/pipeline/local-source-sets?kind=cue&page_size=25&page=3",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-cue-sources"
+      },
+      "tag": "a",
+      "text": "Next"
+    }
+  ],
+  "local_sources_tracklist_src": [
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111#companion-sources"
+      },
+      "tag": "a",
+      "text": "<set-01>.mp3"
+    },
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111#companion-sources"
+      },
+      "tag": "a",
+      "text": "Companion file \u00b7 tracklist"
+    },
+    {
+      "attrs": {
+        "href": "/files/33333333-3333-3333-3333-333333333333#companion-sources"
+      },
+      "tag": "a",
+      "text": "Open source file"
+    },
+    {
+      "attrs": {
+        "hx-get": "/recording-discogs/11111111-1111-1111-1111-111111111111",
+        "hx-swap": "innerHTML",
+        "hx-target": "#selected-discogs-cand-1",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Review Discogs links for selected tracks"
+    },
+    {
+      "attrs": {
+        "hx-get": "/cue/files/11111111-1111-1111-1111-111111111111/preview",
+        "hx-swap": "innerHTML",
+        "hx-target": "#selected-cue-preview-cand-1",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Preview generated CUE artifact"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=tracklist&page_size=25&page=1",
+        "hx-get": "/pipeline/local-source-sets?kind=tracklist&page_size=25&page=1",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-tracklist-sources"
+      },
+      "tag": "a",
+      "text": "Previous"
+    },
+    {
+      "attrs": {
+        "href": "/pipeline/local-source-sets?kind=tracklist&page_size=25&page=3",
+        "hx-get": "/pipeline/local-source-sets?kind=tracklist&page_size=25&page=3",
+        "hx-swap": "innerHTML",
+        "hx-target": "#local-tracklist-sources"
+      },
+      "tag": "a",
+      "text": "Next"
+    }
+  ],
+  "providers": [
+    {
+      "attrs": {
+        "href": "/api/remote-lookups/providers"
+      },
+      "tag": "a",
+      "text": "Provider list as JSON"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/alpha/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Alpha Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "checked": "",
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Alpha Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Alpha Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/beta/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Beta Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Beta Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Beta Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/gamma/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Gamma Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "checked": "",
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Gamma Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Gamma Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "data-clear-stop-form": "",
+        "hx-post": "/admin/remote-providers/gamma/clear-stop",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Why is it safe to resume Gamma Source? Clear stop"
+    },
+    {
+      "attrs": {
+        "aria-label": "Reason to clear Gamma Source stop",
+        "id": "provider-clear-reason-gamma",
+        "maxlength": "512",
+        "name": "reason",
+        "required": ""
+      },
+      "tag": "textarea",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Clear stop"
+    }
+  ],
+  "providers_failed_message": [
+    {
+      "attrs": {
+        "href": "/api/remote-lookups/providers"
+      },
+      "tag": "a",
+      "text": "Provider list as JSON"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/alpha/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Alpha Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "checked": "",
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Alpha Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Alpha Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/beta/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Beta Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Beta Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Beta Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "hx-post": "/admin/remote-providers/gamma/policy",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Enable Gamma Source Minimum interval (seconds) Requests per discovery Save live policy"
+    },
+    {
+      "attrs": {
+        "checked": "",
+        "name": "enabled",
+        "type": "checkbox",
+        "value": "true"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Gamma Source minimum interval",
+        "max": "3600",
+        "min": "1",
+        "name": "min_interval_seconds",
+        "required": "",
+        "step": "any",
+        "type": "number",
+        "value": "5.0"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "aria-label": "Gamma Source request budget",
+        "max": "256",
+        "min": "1",
+        "name": "max_requests_per_run",
+        "required": "",
+        "type": "number",
+        "value": "8"
+      },
+      "tag": "input",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Save live policy"
+    },
+    {
+      "attrs": {
+        "data-clear-stop-form": "",
+        "hx-post": "/admin/remote-providers/gamma/clear-stop",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-provider-settings"
+      },
+      "tag": "form",
+      "text": "Why is it safe to resume Gamma Source? Clear stop"
+    },
+    {
+      "attrs": {
+        "aria-label": "Reason to clear Gamma Source stop",
+        "id": "provider-clear-reason-gamma",
+        "maxlength": "512",
+        "name": "reason",
+        "required": ""
+      },
+      "tag": "textarea",
+      "text": ""
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Clear stop"
+    }
+  ],
+  "providers_none": [
+    {
+      "attrs": {
+        "href": "/api/remote-lookups/providers"
+      },
+      "tag": "a",
+      "text": "Provider list as JSON"
+    }
+  ],
+  "queue": [
+    {
+      "attrs": {
+        "href": "/s/runtime-config"
+      },
+      "tag": "a",
+      "text": "Manage providers in Settings"
+    },
+    {
+      "attrs": {
+        "hx-post": "/pipeline/remote-lookup-queue",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-lookup-queue"
+      },
+      "tag": "form",
+      "text": "Queue tracklist lookup"
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Queue tracklist lookup"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/remote-lookup-queue",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-lookup-queue",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Refresh batch status"
+    },
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111"
+      },
+      "tag": "a",
+      "text": "Review recording candidates"
+    },
+    {
+      "attrs": {
+        "href": "/files/22222222-2222-2222-2222-222222222222"
+      },
+      "tag": "a",
+      "text": "Review recording candidates"
+    },
+    {
+      "attrs": {
+        "href": "/files/11111111-1111-1111-1111-111111111111"
+      },
+      "tag": "a",
+      "text": "Review recording candidates"
+    },
+    {
+      "attrs": {
+        "href": "/files/22222222-2222-2222-2222-222222222222"
+      },
+      "tag": "a",
+      "text": "Review recording candidates"
+    }
+  ],
+  "queue_empty": [
+    {
+      "attrs": {
+        "href": "/s/runtime-config"
+      },
+      "tag": "a",
+      "text": "Manage providers in Settings"
+    },
+    {
+      "attrs": {
+        "hx-post": "/pipeline/remote-lookup-queue",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-lookup-queue"
+      },
+      "tag": "form",
+      "text": "Queue tracklist lookup"
+    },
+    {
+      "attrs": {
+        "data-hx-guard": "",
+        "disabled": "",
+        "type": "submit"
+      },
+      "tag": "button",
+      "text": "Queue tracklist lookup"
+    },
+    {
+      "attrs": {
+        "hx-get": "/pipeline/remote-lookup-queue",
+        "hx-swap": "outerHTML",
+        "hx-target": "#remote-lookup-queue",
+        "type": "button"
+      },
+      "tag": "button",
+      "text": "Refresh batch status"
+    }
+  ]
+}

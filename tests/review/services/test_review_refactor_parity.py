@@ -192,11 +192,13 @@ _ADDED_SINCE_PRE_REFACTOR = {
     "set_profile",
     "other_warnings",
     "violations",
+    "llm_model",
+    "set_aside",
     "reason",
     "extension_change",
     "destination_display",
     "scan_root",
-}  # phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root
+}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg; phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -234,6 +236,8 @@ async def test_changes_review_page_parity(
 
     # phaze-mt925: the pre-refactor Approved was approved + executing + executed; those are now two terms.
     assert new_page.stats is not None
+    # phaze-lolyg: set_aside is the field the new stats add after the five the old ones had; nothing here is set aside.
+    assert new_page.stats.set_aside == 0, new_page.stats
     assert tuple(old_page.stats) == (
         new_page.stats.all,
         new_page.stats.needs_review,
@@ -242,6 +246,8 @@ async def test_changes_review_page_parity(
         new_page.stats.rejected,
     )
     assert old_page.pagination == new_page.pagination
+    # phaze-lolyg: no seeded file is set aside, so no row carries a set-aside note.
+    assert all(row["set_aside"] is None for row in new_page.rows)
     # phaze-x1qr3.9: the new side carries `set_profile` -- none of these seeded proposals' files
     # have one, so it must be None on every row, never silently dropped.
     assert all(row["set_profile"] is None for row in new_page.rows)
@@ -285,7 +291,11 @@ async def test_proposal_workspace_page_parity(
 
     assert old_page.stats == new_page.stats
     assert old_page.pagination == new_page.pagination
-    assert _strip_removed(_rekey(old_page.rows)) == new_page.rows
+    # phaze-qe6dp: the new side carries `llm_model` -- neither seeded row recorded one, so None, never dropped.
+    assert all(row["llm_model"] is None for row in new_page.rows)
+    # phaze-lolyg: neither seeded file is set aside.
+    assert all(row["set_aside"] is False for row in new_page.rows)
+    assert _strip_removed(_rekey(old_page.rows)) == _strip_added(new_page.rows)
 
 
 def test_proposal_row_parity_still_rejects_changed_values() -> None:
@@ -351,5 +361,9 @@ async def test_dedupe_groups_parity(
     # so the raw ``==`` keeps its teeth on every other key.
     assert all("strictly_better" in group for group in new_groups)
     new_groups = [{k: v for k, v in group.items() if k != "strictly_better"} for group in new_groups]
+    # phaze-8p487: each file's ``current_path`` is likewise a new, additive key (the confirm step lists every
+    # copy by it). Assert it is present, then strip it too.
+    assert all("current_path" in file for group in new_groups for file in group["files"])
+    new_groups = [{**group, "files": [{k: v for k, v in file.items() if k != "current_path"} for file in group["files"]]} for group in new_groups]
 
     assert old_groups == new_groups

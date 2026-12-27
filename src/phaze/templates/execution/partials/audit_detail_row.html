@@ -1,4 +1,5 @@
 {% import "ui/primitives.html" as ui %}
+{% from "execution/partials/_audit_status.html" import audit_status_label %}
 {# phaze-37i1.3: the per-entry audit-log detail, as an EXPANDED ROW beneath its trigger row --
    same shape as proposals/partials/row_detail.html (file identity + AI reasoning) and the
    Agents-table expanded row (admin/partials/_agent_detail_row.html): a table's detail reads as
@@ -10,7 +11,7 @@
    ``log`` is one execution/services/execution_queries.py::get_execution_log_detail result --
    an ExecutionLog with ``proposal`` (and ``proposal.file``) eager-loaded via selectinload, so
    the two are read here without triggering either relationship's lazy="raise" guard. #}
-<td colspan="8" class="bg-gray-50 dark:bg-phaze-panel px-6 py-4"
+<td colspan="7" class="bg-gray-50 dark:bg-phaze-panel px-6 py-4"
     onkeydown="if (event.key === 'Escape') {
         var row = document.getElementById('audit-detail-{{ log.id }}');
         if (row) { row.classList.add('hidden'); row.innerHTML = ''; }
@@ -93,11 +94,11 @@
                 </div>
                 <div class="flex">
                     <dt class="text-muted w-28 shrink-0">Status:</dt>
-                    <dd class="text-gray-700 dark:text-gray-300">{{ log.status|capitalize }}</dd>
+                    <dd class="text-gray-700 dark:text-gray-300">{{ audit_status_label(log.status) }}</dd>
                 </div>
                 <div class="flex">
                     <dt class="text-muted w-28 shrink-0">Executed at:</dt>
-                    <dd class="text-gray-700 dark:text-gray-300">{{ log.executed_at.strftime('%Y-%m-%d %H:%M:%S') }}</dd>
+                    <dd class="text-gray-700 dark:text-gray-300">{{ ui.local_time(log.executed_at) }}</dd>
                 </div>
             </dl>
             {# The single most valuable thing this page can surface (epic text): the failed
@@ -112,8 +113,8 @@
     </div>
 </td>
 <script>
-    // Reveal the parent row now that real content has landed (mirrors row_detail.html), and
-    // flip the trigger button's aria-expanded so assistive tech reports the open state.
+    {# Reveal the parent row now that real content has landed (mirrors row_detail.html), and
+       flip the trigger button's aria-expanded so assistive tech reports the open state. #}
     (function() {
         var row = document.getElementById('audit-detail-{{ log.id }}');
         if (row) { row.classList.remove('hidden'); }
