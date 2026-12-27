@@ -192,3 +192,57 @@ async def test_a_barrier_failure_releases_the_held_lock_and_settles_the_contende
     # The row lock is gone: a NOWAIT lock attempt from a fresh connection succeeds immediately.
     async with session_factory() as session:
         await session.execute(select(Agent).where(Agent.id == _AGENT_ID).with_for_update(nowait=True))
+
+
+async def _contender_blocked_on_row(session_factory: async_sessionmaker[AsyncSession], holder: AsyncSession) -> tuple[asyncio.Task[str], int, int]:
+    """Start a contender that queues on ``holder``'s row lock (a ``transactionid`` wait); return it and both backend pids."""
+    holder_pid = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+    contender_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def _contend() -> str:
+        async with session_factory() as session:
+            contender_pid.set_result((await session.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+            await session.execute(update(Agent).where(Agent.id == _AGENT_ID).values(name="renamed"))
+            await session.commit()
+        return "done"
+
+    task = asyncio.create_task(_contend())
+    return task, await contender_pid, holder_pid
+
+
+async def _settle(holder: AsyncSession, task: asyncio.Task[str]) -> None:
+    await holder.close()
+    assert await task == "done"
+
+
+@pytest.mark.parametrize(
+    ("which", "locktype", "accepted"),
+    [
+        ("contender", None, True),
+        ("holder", None, False),
+        ("contender", "transactionid", True),
+        ("contender", "advisory", False),
+    ],
+    ids=["own-pid", "other-pid", "own-locktype", "other-locktype"],
+)
+async def test_pid_and_locktype_filters_accept_the_match_and_reject_the_mismatch(
+    committed_db: tuple[AsyncEngine, async_sessionmaker[AsyncSession]], which: str, locktype: str | None, accepted: bool
+) -> None:
+    """``backend_pid`` / ``locktype`` narrow the barrier: the matching waiter is seen, a waiter of another pid or lock type is not.
+
+    The contender really is queued on a row lock (``transactionid``), so a filter that ignored its
+    argument would return at once on the rejected cases; the short ceiling makes a correct rejection prompt.
+    """
+    _engine, session_factory = committed_db
+    await _seed_agent(session_factory)
+    holder = await _hold_agent_row(session_factory)
+    task, contender_pid, holder_pid = await _contender_blocked_on_row(session_factory, holder)
+    pid = contender_pid if which == "contender" else holder_pid
+    try:
+        if accepted:
+            await wait_for_blocked_waiter(session_factory, task, ceiling=30, backend_pid=pid, locktype=locktype)
+        else:
+            with pytest.raises(LockBarrierError, match="hang protection"):
+                await wait_for_blocked_waiter(session_factory, task, ceiling=1, backend_pid=pid, locktype=locktype)
+    finally:
+        await _settle(holder, task)

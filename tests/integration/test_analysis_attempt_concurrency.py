@@ -289,8 +289,6 @@ async def test_failure_callback_serializes_with_new_enqueue_without_nested_pool_
     from datetime import UTC, timedelta
     from types import SimpleNamespace
 
-    from sqlalchemy import text
-
     from phaze.config import get_settings
     from phaze.config_backends import LocalBackend
     from phaze.models.agent import Agent
@@ -301,8 +299,8 @@ async def test_failure_callback_serializes_with_new_enqueue_without_nested_pool_
     from phaze.services import analysis_attempt
     from phaze.services.analysis_enqueue import enqueue_process_file
     from phaze.tasks.reenqueue import recover_orphaned_work
+    from tests._lock_barrier import wait_for_blocked_waiter
     from tests._queue_fakes import make_agent_live
-    from tests.db_guard import BLOCKED_WAITER_SQL
 
     _, default_maker = committed_db
     engine = create_async_engine(default_maker.kw["bind"].url, pool_size=2, max_overflow=0, pool_timeout=1)
@@ -354,10 +352,7 @@ async def test_failure_callback_serializes_with_new_enqueue_without_nested_pool_
         producer = asyncio.create_task(enqueue_process_file(queue, file, "test-fileserver", "/models"))
         try:
             # Observe the producer queued on the callback's key lock from an independent connection.
-            async with default_maker() as observer:
-                async with asyncio.timeout(3):
-                    while not await observer.scalar(text(BLOCKED_WAITER_SQL)):
-                        await asyncio.sleep(0.01)
+            await wait_for_blocked_waiter(default_maker, producer)
             assert not producer.done()
         finally:
             release.set()
@@ -387,7 +382,7 @@ async def test_cancelled_enqueue_releases_session_lock_and_context(
     from sqlalchemy.ext.asyncio import AsyncConnection
 
     from phaze.services.analysis_attempt import _LOCK_KEY
-    from tests.db_guard import BLOCKED_WAITER_SQL
+    from tests._lock_barrier import wait_for_blocked_waiter
 
     _, default_maker = committed_db
     engine = create_async_engine(default_maker.kw["bind"].url, pool_size=pool_size, max_overflow=0, pool_timeout=1)
@@ -446,10 +441,7 @@ async def test_cancelled_enqueue_releases_session_lock_and_context(
             await holder.commit()
         task = asyncio.create_task(producer())
         if cancel_at == "blocked_acquisition":
-            async with default_maker() as observer:
-                async with asyncio.timeout(3):
-                    while not await observer.scalar(text(BLOCKED_WAITER_SQL)):
-                        await asyncio.sleep(0.01)
+            await wait_for_blocked_waiter(default_maker, task)
             task.cancel()
         elif cancel_at == "broker_insert":
             await asyncio.wait_for(entered.wait(), 5)
