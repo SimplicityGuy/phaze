@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -17,10 +17,10 @@ from phaze.services.analysis_attempt import serialize_analysis_enqueue
 from phaze.tasks import awaiting_ownership, release_awaiting_cloud
 from phaze.tasks.awaiting_ownership import reconcile_awaiting_ownership
 from phaze.tasks.release_awaiting_cloud import stage_cloud_window
+from tests._lock_barrier import wait_for_blocked_waiter
 from tests._queue_fakes import DedupFakeTaskRouter
 from tests.analyze.tasks.test_awaiting_ownership import _conflict
 from tests.analyze.tasks.test_drain_head_of_line import _CloudStub, _patch_backends
-from tests.db_guard import BLOCKED_WAITER_SQL
 
 
 async def _seed_conflict(maker: Any) -> Any:
@@ -77,10 +77,7 @@ async def test_delete_rechecks_generation_after_waiting_for_row_update(committed
         monkeypatch.setattr(awaiting_ownership, "try_lock_analysis_attempt", update_while_locked)
         reaper = asyncio.create_task(reconcile_awaiting_ownership({"async_session": maker}))
         try:
-            async with asyncio.timeout(5):
-                async with maker() as observer:
-                    while not await observer.scalar(text(BLOCKED_WAITER_SQL)):
-                        await asyncio.sleep(0.01)
+            await wait_for_blocked_waiter(maker, reaper)
             await writer.commit()
             assert (await asyncio.wait_for(reaper, 5))["transferred"] == 0
             async with maker() as observer:

@@ -24,16 +24,8 @@ from phaze.services.local_source_import import decide_local_source, get_selected
 from phaze.services.provider_persistence import lock_source_bucket
 from phaze.services.scan_deletion import delete_file_cascade
 from phaze.tracklist_providers.domain import SourceIdentity, SourceRead
-from tests.db_guard import BLOCKED_WAITER_SQL
+from tests._lock_barrier import wait_for_blocked_waiter
 from tests.integration.test_local_source_import import decision, inventory
-
-
-async def wait_for_backend_lock(db, backend_pid):
-    """Prove this importer has queued on its DB lock, not merely not been scheduled."""
-    sql = BLOCKED_WAITER_SQL.replace("a.datname = current_database()", "a.datname = current_database() AND a.pid = :pid")
-    async with asyncio.timeout(5):
-        while not await db.scalar(text(sql), {"pid": backend_pid}):
-            await asyncio.sleep(0.005)
 
 
 async def cleanup(maker, media, companion):
@@ -106,7 +98,7 @@ async def test_import_waits_for_inventory_change_then_refuses_stale_applicabilit
                     return await import_local_source(db, ImportLocalSource(media_id=media.id, raw_observation_id=raw))
 
             task = asyncio.create_task(importing())
-            await wait_for_backend_lock(changing, await waiter_pid)
+            await wait_for_blocked_waiter(maker, task, backend_pid=await waiter_pid)
             if change == "delete":
                 await asyncio.wait_for(delete_file_cascade(changing, companion.id), timeout=5)
             else:
@@ -164,8 +156,7 @@ async def test_report_and_import_share_bucket_before_globally_sorted_inventory(a
         reporting = asyncio.create_task(report())
         await ready.wait()
         importing = asyncio.create_task(import_one())
-        async with maker() as observer:
-            await wait_for_backend_lock(observer, await waiter_pid)
+        await wait_for_blocked_waiter(maker, importing, backend_pid=await waiter_pid)
         release.set()
         results = await asyncio.wait_for(asyncio.gather(reporting, importing), timeout=5)
         assert results[1].tracklist_status == "found"

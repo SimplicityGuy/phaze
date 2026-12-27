@@ -105,19 +105,38 @@ def _contender_outcome(contender: asyncio.Task[Any]) -> str:
     return f"it returned {contender.result()!r}"
 
 
+def _blocked_waiter_query(backend_pid: int | None, locktype: str | None) -> tuple[str, dict[str, Any]]:
+    """``BLOCKED_WAITER_SQL`` with optional pid / lock-type predicates appended, and their bound parameters."""
+    sql = BLOCKED_WAITER_SQL.removesuffix(")")
+    params: dict[str, Any] = {}
+    if backend_pid is not None:
+        sql += " AND a.pid = :backend_pid"
+        params["backend_pid"] = backend_pid
+    if locktype is not None:
+        sql += " AND l.locktype = :locktype"
+        params["locktype"] = locktype
+    return sql + ")", params
+
+
 async def wait_for_blocked_waiter(
     session_factory: async_sessionmaker[AsyncSession],
     contender: asyncio.Task[Any],
     *,
     ceiling: float = WEDGED_CONTENDER_CEILING_SEC,
+    backend_pid: int | None = None,
+    locktype: str | None = None,
 ) -> None:
     """Return once some backend IN THIS DATABASE is queued on a lock; raise if ``contender`` ends first.
+
+    ``backend_pid`` narrows "some backend" to that one backend, and ``locktype`` narrows the lock it waits on
+    (``'advisory'``, ``'transactionid'``, ...), each as a bound parameter. Both default to ``None``: no filter.
 
     ``contender`` is the task expected to block behind the caller's held lock. It is watched, never
     awaited or cancelled here: on failure the caller still owns it (release the held lock, then await
     it) so it is not left pending.
     """
     engine: AsyncEngine = session_factory.kw["bind"]
+    sql, params = _blocked_waiter_query(backend_pid, locktype)
     loop = asyncio.get_running_loop()
     async with engine.connect() as raw:
         probe = await raw.execution_options(isolation_level="AUTOCOMMIT")
@@ -132,7 +151,7 @@ async def wait_for_blocked_waiter(
                     "lock-serialization test that is the regression; otherwise the contender failed before "
                     "reaching the lock. This is the barrier, not the race assertion under test."
                 )
-            if (await probe.execute(text(BLOCKED_WAITER_SQL))).scalar():
+            if (await probe.execute(text(sql), params)).scalar():
                 return
             if loop.time() - started > ceiling:
                 raise LockBarrierError(

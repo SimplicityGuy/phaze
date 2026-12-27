@@ -20,7 +20,7 @@ from phaze.services.companion_acquisition import get_latest_source_attempts
 from phaze.services.companion_capture import enqueue_companion_capture, store_capture_report
 from phaze.services.companion_import_backfill import count_backfill, create_run, enumerate_page, list_run_items, process_item, run_status
 from phaze.tracklist_providers.domain import SourceRead
-from tests.db_guard import BLOCKED_WAITER_SQL
+from tests._lock_barrier import wait_for_blocked_waiter
 from tests.integration.test_local_source_import import TEXT, inventory
 
 
@@ -162,10 +162,7 @@ async def test_concurrent_attempt_uuid_cannot_cross_source_intents(async_engine,
             await store_capture_report(holding, companions[0].agent_id, report(companions[0], status="unavailable", identifier=attempt_id))
             waiter = asyncio.create_task(submit_other_intent())
             waiter_pid = await asyncio.wait_for(backend, timeout=5)
-            scoped_waiter = text(BLOCKED_WAITER_SQL.removesuffix(")") + " AND a.pid = :waiter_pid AND l.locktype = 'advisory')")
-            async with asyncio.timeout(5):
-                while not await holding.scalar(scoped_waiter, {"waiter_pid": waiter_pid}):
-                    assert not waiter.done(), "second source intent must queue behind the held attempt lock"
+            await wait_for_blocked_waiter(factory, waiter, backend_pid=waiter_pid, locktype="advisory")
             assert not waiter.done()
         assert await asyncio.wait_for(waiter, timeout=5) == "rejected"
         async with factory() as db:
