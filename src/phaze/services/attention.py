@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Any, Protocol
 from urllib.parse import quote
 
+from phaze.services.execution_preflight import PreflightUpgradeAgent, describe_unsendable_agents
 from phaze.utils.humanize import count_noun, format_count
-from phaze.web.template_globals import open_label
+from phaze.web.template_globals import ADD_FILE_SERVER_COMMAND, open_label, register_file_server_words
 
 
 class AttentionInputs(Protocol):
@@ -35,6 +36,15 @@ class AttentionInputs(Protocol):
 
     @property
     def lanes(self) -> list[dict[str, Any]]: ...
+
+    @property
+    def registered_fileservers(self) -> int | None: ...
+
+    @property
+    def revoked_fileservers(self) -> int | None: ...
+
+    @property
+    def blocked_agents(self) -> list[PreflightUpgradeAgent]: ...
 
 
 def _stage_count(bucket: dict[str, int | None], key: str) -> int:
@@ -204,7 +214,13 @@ def _capacity_attention_items(metadata: dict[str, int | None], analyze: dict[str
                     scope=stage_name,
                 )
             )
-    if inputs.active_fileservers == 0:
+    if inputs.registered_fileservers == 0:
+        # phaze-yic78: nothing is registered, so there is nothing to start. The one step is to register one.
+        title, detail = register_file_server_words(revoked=inputs.revoked_fileservers or 0)
+        item = _attention_item(50, title, detail, "/s/agents", open_label("agents"), identity="fileserver-unavailable", count=1)
+        item["command"] = ADD_FILE_SERVER_COMMAND
+        items.append(item)
+    elif inputs.active_fileservers == 0:
         items.append(
             _attention_item(
                 50,
@@ -214,6 +230,22 @@ def _capacity_attention_items(metadata: dict[str, int | None], analyze: dict[str
                 open_label("agents"),
                 identity="fileserver-unavailable",
                 count=1,
+            )
+        )
+    if inputs.blocked_agents:
+        # phaze-yic78: the SAME sentences the Execute page uses for the same agents (which one, stopped or old, last seen when).
+        reason, action = describe_unsendable_agents(inputs.blocked_agents)
+        held = sum(agent.count for agent in inputs.blocked_agents)
+        items.append(
+            _attention_item(
+                48,
+                "Approved changes cannot be sent",
+                f"{reason} {action}",
+                "/s/apply",
+                open_label("apply"),
+                identity="execute-agents-blocked",
+                count=held,
+                scope="execute",
             )
         )
     return items

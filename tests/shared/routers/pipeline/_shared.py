@@ -152,6 +152,9 @@ async def _publish_analysis_attention(session: AsyncSession, *, lanes: list[dict
         queued_behind_quota_count=0,
         stage_paused={"metadata": False, "analyze": False},
         active_fileservers=1,
+        registered_fileservers=None,
+        revoked_fileservers=None,
+        blocked_agents=[],
     )
     set_attention_snapshot(derive_attention_items({}, {}, (0, failed, 0), inputs), known=True)
 

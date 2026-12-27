@@ -357,6 +357,9 @@ async def test_page_turns_red_for_claims_never_started(client: AsyncClient, sess
         queued_behind_quota_count=0,
         stage_paused={"metadata": False, "analyze": False},
         active_fileservers=1,
+        registered_fileservers=None,
+        revoked_fileservers=None,
+        blocked_agents=[],
     )
     set_attention_snapshot(derive_attention_items({}, {}, (0, 0, 0), inputs), known=analysis_attention_known(lanes, 0, None))
     body = (await client.get("/s/analyze", headers={"HX-Request": "true"})).text

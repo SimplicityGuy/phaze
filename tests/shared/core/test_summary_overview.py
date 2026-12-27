@@ -377,8 +377,12 @@ async def test_summary_independent_reads_run_in_parallel_under_the_shared_bound(
     async def activity(_session: object) -> dict[str, int | None]:
         return {"today": 0, "lifetime": 0}
 
+    async def no_blocked_agents(_session: object) -> list[object]:
+        return []
+
     monkeypatch.setattr(shell_mod, "_stats_fanout", lambda: fanout)
     monkeypatch.setattr(shell_mod, "_read_in_own_session", bounded_read)
+    monkeypatch.setattr(shell_mod, "get_agents_holding_unsendable_work", no_blocked_agents)
     monkeypatch.setattr(shell_mod, "get_stage_progress", stage_progress)
     monkeypatch.setattr(shell_mod, "get_proposal_stats", proposal_stats)
     monkeypatch.setattr(shell_mod, "get_analysis_stalled_count", zero)

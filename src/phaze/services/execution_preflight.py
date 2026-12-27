@@ -55,13 +55,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from phaze.constants import AGENT_LIVENESS_ALIVE_SECONDS
 from phaze.models.agent import Agent
-from phaze.services.agent_capabilities import agent_versions, execute_lane
+from phaze.models.file import FileRecord
+from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.services.agent_capabilities import EXECUTE_CLAIM_CAPABILITY, agent_versions, execute_capable_agent_ids, execute_lane, lane_status
 from phaze.services.agent_liveness import classify
 from phaze.services.collision import detect_collisions
 from phaze.services.destination_display import display_destination
@@ -70,6 +72,7 @@ from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
     get_approved_dispatch_selection,
 )
+from phaze.services.stage_status import dedup_resolved_clause
 from phaze.utils.humanize import relative_time
 from phaze.version import APP_VERSION
 
@@ -157,6 +160,12 @@ class PreflightUpgradeAgent:
     # server is not reported as one that is too old. Defaults keep an agent built without them "alive but old", the pre-existing reading.
     status: AgentStatus = "alive"
     last_seen: str = "never"
+    # phaze-yic78: for an agent that is alive, whether its EXECUTE lane reports without the claim check ("old": an image that predates it,
+    # the only state an upgrade fixes) or has stopped reporting while its other lanes beat on ("silent": start it, never upgrade it).
+    execute_lane: Literal["old", "silent"] = "old"
+    # When the EXECUTE lane itself last reported (its capability receipt), ``None`` when it never did. Never ``last_seen``: other lanes
+    # keep that fresh, so it would say "last seen 5s ago" about a worker that has been silent for hours.
+    lane_seen: str | None = None
 
     @property
     def described(self) -> str:
@@ -405,8 +414,23 @@ def _names(agents: Sequence[PreflightUpgradeAgent]) -> str:
 
 
 def _is_old(agent: PreflightUpgradeAgent) -> bool:
-    """A live agent whose lane has not reported the claim check: the only state an upgrade fixes."""
-    return agent.status == "alive"
+    """A live agent whose execute lane reports without the claim check: the only state an upgrade fixes."""
+    return agent.status == "alive" and agent.execute_lane == "old"
+
+
+def execute_lane_state(last_status: Any, versions: Sequence[str]) -> Literal["old", "silent"]:
+    """Why a LIVE agent has no current execute claim: its image is old, or its execute worker is not reporting (phaze-yic78).
+
+    Every lane keeps the agent's ``last_seen_at`` fresh, so a live agent can still have a silent execute worker. Silent: the
+    lane never reported, or reported the capability and then went quiet (its receipt is older than the liveness window), or
+    the agent already runs this server's version, which has the check. Old: the lane's beat is there and carries no claim check.
+    """
+    if list(versions) == [APP_VERSION]:
+        return "silent"
+    status = lane_status(last_status, execute_lane())
+    if status is None or status.get(EXECUTE_CLAIM_CAPABILITY) is True:
+        return "silent"
+    return "old"
 
 
 def _upgrade_label(agents: Sequence[PreflightUpgradeAgent]) -> str:
@@ -426,6 +450,11 @@ def _upgrade_blocked_phrase(agents: Sequence[PreflightUpgradeAgent]) -> str:
 
 
 def _agent_reason(agent: PreflightUpgradeAgent) -> str:
+    if agent.status == "alive" and agent.execute_lane == "silent":
+        return (
+            f"{agent.name}'s {execute_lane()} worker is not reporting{f' (last reported {agent.lane_seen})' if agent.lane_seen else ''}, "
+            f"although the agent's other workers are. Only that worker moves files."
+        )
     if agent.status == "alive":
         return (
             f"{agent.described} has not reported, within the last {AGENT_LIVENESS_ALIVE_SECONDS} seconds, "
@@ -445,7 +474,7 @@ def _upgrade_reason(agents: Sequence[PreflightUpgradeAgent]) -> str:
 def _upgrade_next_action(agents: Sequence[PreflightUpgradeAgent]) -> str:
     old = [agent for agent in agents if _is_old(agent)]
     revoked = [agent for agent in agents if agent.status == "revoked"]
-    silent = [agent for agent in agents if agent.status in {"never", "stale", "dead"}]
+    silent = [agent for agent in agents if agent.status in {"never", "stale", "dead"} or (agent.status == "alive" and agent.execute_lane == "silent")]
     steps: list[str] = []
     if old:
         steps.append(f"Upgrade {_names(old)}: set PHAZE_IMAGE_TAG={APP_VERSION} in that host's .env, then run just up-agent there.")
@@ -566,6 +595,40 @@ def _build_work_rows(
     return [exclusion for exclusion in candidates if exclusion.count > 0 or exclusion.unknown]
 
 
+def _execute_lane_seen(last_status: Any, now: datetime) -> str | None:
+    """How long ago the execute lane last reported, from its capability receipt; ``None`` when it has none (never, or unreadable)."""
+    status = lane_status(last_status, execute_lane())
+    receipt = status.get(f"{EXECUTE_CLAIM_CAPABILITY}_received_at") if status else None
+    try:
+        return relative_time(datetime.fromisoformat(receipt), now=now) if isinstance(receipt, str) else None
+    except ValueError:
+        return None
+
+
+async def get_agents_holding_unsendable_work(session: AsyncSession) -> list[PreflightUpgradeAgent]:
+    """The agents that hold approved rows the next dispatch would leave unsent because the agent is not ready (phaze-yic78).
+
+    The same rule as the Execute preflight's ``awaiting_upgrade``: an approved row that is not a set-aside copy, on a
+    non-revoked agent that has not reported the claim check (:func:`execute_capable_agent_ids`). Summary names these agents
+    with :func:`describe_unsendable_agents`, the words Execute itself uses. One grouped count, no row read.
+    """
+    capable = await execute_capable_agent_ids(session)
+    result = await session.execute(
+        select(FileRecord.agent_id, func.count())
+        .select_from(RenameProposal)
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .join(Agent, FileRecord.agent_id == Agent.id)
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause())
+        .group_by(FileRecord.agent_id)
+    )
+    return await _resolve_upgrade_agents(session, {agent_id: int(count) for agent_id, count in result.all() if agent_id not in capable})
+
+
+def describe_unsendable_agents(agents: Sequence[PreflightUpgradeAgent]) -> tuple[str, str]:
+    """``(what is wrong, what to do)`` for ``agents``, in the exact sentences the Execute page shows for them."""
+    return _upgrade_reason(agents), _upgrade_next_action(agents)
+
+
 async def _resolve_agent_names(session: AsyncSession, agent_ids: list[str]) -> dict[str, str]:
     """Map agent id -> display name, mirroring ``start_execution``'s own name resolution."""
     if not agent_ids:
@@ -590,6 +653,8 @@ async def _resolve_upgrade_agents(session: AsyncSession, counts: dict[str, int])
             tuple(agent_versions(agent.last_status)),
             classify(agent, now),
             relative_time(agent.last_seen_at, now=now),
+            execute_lane_state(agent.last_status, agent_versions(agent.last_status)),
+            _execute_lane_seen(agent.last_status, now),
         )
         for agent in result.scalars().all()
     ]
