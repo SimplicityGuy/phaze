@@ -145,7 +145,10 @@ USING IT
         restored = await undo_resolve(session, parsed_states)  # drops unusable ELEMENTS itself
 """
 
+from collections.abc import Mapping
+import ipaddress
 import json
+import re
 from typing import Any, cast
 from urllib.parse import urlsplit
 import uuid
@@ -158,13 +161,117 @@ import structlog
 
 
 __all__ = [
+    "ALWAYS_ALLOWED_HOSTS",
+    "API_NAMES_SETTING",
+    "DEFAULT_API_TLS_SANS",
     "MALFORMED_PAYLOAD_STATUS",
     "MAX_ARRAY_ITEMS",
+    "allowed_api_hosts",
     "execute_guarding_vanished_file",
+    "host_is_allowed",
+    "parse_host_header",
     "parse_json_array_payload",
     "require_companion_command_origin",
     "require_same_origin_form",
 ]
+
+
+API_NAMES_SETTING = "PHAZE_API_TLS_SANS"
+"""The setting that lists phaze's own names. Its presence switches the Host check on (phaze-ggg10)."""
+
+DEFAULT_API_TLS_SANS = "localhost,127.0.0.1,api"
+"""The names phaze answers to when :data:`API_NAMES_SETTING` is present but lists none.
+
+The same default ``phaze.entrypoint`` bakes into the certificate, so an empty setting means the
+same names to the certificate and to the Host check.
+"""
+
+ALWAYS_ALLOWED_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "::1", "api")
+"""Names accepted whatever the setting says: the host itself and the compose service name agents use."""
+
+_HOST_NAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+"""A DNS-ish host name after lower-casing and dropping one trailing dot. ``_`` is allowed: Docker names use it."""
+
+_MAX_HOST_HEADER = 300
+"""Longer than any real ``name:port`` (a DNS name is at most 253 characters); a longer Host is malformed."""
+
+
+def _normalise_name(name: str) -> str | None:
+    """One configured name in the form :func:`parse_host_header` returns, or ``None`` if it is not a name.
+
+    A ``*.`` prefix is kept: it is a certificate-style wildcard covering exactly one more label.
+    """
+    raw = name.strip().removeprefix("[").removesuffix("]")
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        pass
+    raw = raw.lower().removesuffix(".")
+    wildcard = raw.startswith("*.")
+    if not _HOST_NAME.fullmatch(raw.removeprefix("*.")):
+        return None
+    return raw if wildcard else raw.removeprefix("*.")
+
+
+def allowed_api_hosts(env: Mapping[str, str]) -> frozenset[str] | None:
+    """The names phaze answers to, or ``None`` when :data:`API_NAMES_SETTING` is absent (no Host check).
+
+    The names are the entries of ``PHAZE_API_TLS_SANS``, the certificate name in ``PHAZE_API_HOST``
+    and :data:`ALWAYS_ALLOWED_HOSTS`. A setting that is present but lists no name (empty, or only
+    commas and spaces) means :data:`DEFAULT_API_TLS_SANS`, never "no check": only an ABSENT setting
+    switches the check off, which is how the test clients (``http://test``) run.
+    """
+    sans = env.get(API_NAMES_SETTING)
+    if sans is None:
+        return None
+    entries = [entry for entry in (part.strip() for part in sans.split(",")) if entry]
+    if not entries:
+        entries = DEFAULT_API_TLS_SANS.split(",")
+    names = (*entries, env.get("PHAZE_API_HOST", ""), *ALWAYS_ALLOWED_HOSTS)
+    return frozenset(normalised for normalised in (_normalise_name(name) for name in names if name.strip()) if normalised is not None)
+
+
+def parse_host_header(value: str) -> str | None:
+    """The name in a ``Host`` header, without its port, in comparable form; ``None`` when malformed.
+
+    ``[::1]:8000`` gives ``::1``; ``Phaze.LAN.:8443`` gives ``phaze.lan``. Userinfo, a path, a
+    bare IPv6 address without brackets, an empty or out-of-range port, whitespace and control
+    characters are all malformed. ``X-Forwarded-Host`` is never read: this is the client's own
+    ``Host`` header and nothing else.
+    """
+    if not value or len(value) > _MAX_HOST_HEADER or any(not 33 <= ord(char) <= 126 for char in value):
+        return None
+    if value.startswith("["):
+        literal, bracket, port = value[1:].partition("]")
+        if not bracket:
+            return None
+        try:
+            host = str(ipaddress.IPv6Address(literal))
+        except ValueError:
+            return None
+    else:
+        name, colon, digits = value.partition(":")
+        port = colon + digits
+        try:
+            host = str(ipaddress.IPv4Address(name))
+        except ValueError:
+            host = name.lower().removesuffix(".")
+            if not _HOST_NAME.fullmatch(host):
+                return None
+    if port and not (port.startswith(":") and port[1:].isdigit() and 0 < int(port[1:]) <= 65535):
+        return None
+    return host
+
+
+def host_is_allowed(host: str, allowed: frozenset[str]) -> bool:
+    """Whether ``host`` (from :func:`parse_host_header`) is one of ``allowed`` (from :func:`allowed_api_hosts`).
+
+    A ``*.example.lan`` entry covers ``a.example.lan`` and nothing deeper, as it does in a certificate.
+    """
+    if host in allowed:
+        return True
+    _first, dot, parent = host.partition(".")
+    return bool(dot) and f"*.{parent}" in allowed
 
 
 def _origin(value: str, *, referer: bool = False) -> tuple[str, str, int] | None:

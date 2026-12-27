@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 import contextlib
 from contextlib import asynccontextmanager
+import os
 from typing import TYPE_CHECKING, cast
 
 from fastapi import APIRouter, FastAPI
@@ -63,6 +64,7 @@ from phaze.routers import (
     tags,
     tracklists,
 )
+from phaze.routers.request_guards import allowed_api_hosts
 from phaze.routers.shell.error_pages import install_error_handlers
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.runtime_config import get_runtime_config_store
@@ -378,11 +380,17 @@ _ROUTERS: tuple[APIRouter, ...] = (
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(title="Phaze", version=APP_VERSION, lifespan=lifespan)
-    # phaze-zfbb0: refuse cross-site state-changing requests before routing, for every route at
-    # once (including the /saq mount added in lifespan), and send frame/sniffing headers on every
-    # response. Added FIRST so it sits INSIDE telemetry: Starlette wraps the last-added middleware
-    # outermost, and the refused 403s must still be counted.
-    app.add_middleware(RequestSecurityMiddleware)
+    # phaze-64ozp (login) slot: add the login middleware HERE, above RequestSecurityMiddleware.
+    # Starlette runs the last-added middleware first, so a middleware added here runs AFTER the
+    # Host and same-origin checks and before routing.
+    #
+    # phaze-zfbb0 + phaze-ggg10: refuse a Host that is not one of phaze's names (every method), then
+    # cross-site state-changing requests, before routing, for every route at once (including the
+    # /saq mount added in lifespan), and send frame/sniffing headers on every response. Added
+    # before telemetry so it sits INSIDE it: the refused 400s and 403s must still be counted. The
+    # names are read from the environment once, here; an absent PHAZE_API_TLS_SANS (the test
+    # clients) switches the Host check off, and the middleware logs that at startup.
+    app.add_middleware(RequestSecurityMiddleware, allowed_hosts=allowed_api_hosts(os.environ))
     # Install before routers so all requests use bounded-cardinality route labels.
     app.add_middleware(TelemetryMiddleware)
     for router in _ROUTERS:

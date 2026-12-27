@@ -22,7 +22,11 @@ services:
       dockerfile: Dockerfile
     command: uv run python -m phaze.entrypoint
     ports:
-      - "${API_PORT:-8000}:8000"
+      # phaze-ggg10: loopback by default, like POSTGRES_BIND_IP and REDIS_BIND_IP below. Set
+      # API_BIND_IP to the app server's private LAN IP so file servers, cloud and Kueue agents and
+      # browsers on other machines can reach the API; at the default only this host can. Never
+      # a public IP. (The name and the default are the implementer's decision, phaze-ggg10.)
+      - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     env_file: .env
     environment:
       # phaze-hti8: Redis runs with `--requirepass ${REDIS_PASSWORD}` (below), so

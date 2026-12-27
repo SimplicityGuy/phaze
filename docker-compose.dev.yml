@@ -15,6 +15,11 @@
 services:
   api:
     command: uv run uvicorn phaze.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      # phaze-ggg10: this command skips phaze.entrypoint, which is what normally hands uvicorn
+      # the names phaze answers to. Setting them here keeps the Host check on under `just up-dev`
+      # (plain HTTP, where DNS rebinding is otherwise open). Same default as the entrypoint.
+      - "PHAZE_API_TLS_SANS=${PHAZE_API_TLS_SANS:-localhost,127.0.0.1,api}"
     volumes:
       - ./src:/app/src
 
