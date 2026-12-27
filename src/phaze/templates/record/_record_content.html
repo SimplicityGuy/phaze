@@ -62,6 +62,12 @@
             {% else %}
             <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">No proposed changes awaiting review.</p>
             {% endif %}
+            {# phaze-0dt94: a link only. The approval boundary (ADR-0008 (changes review approval boundary)) stays in Changes Review; this opens that view on THIS file's proposal, whatever its status. #}
+            {% if proposal_total | default(0) %}
+            <a href="/s/rename?file={{ file.id }}" data-record-proposal-link
+               {% if record_presentation == 'drawer' %}hx-get="/s/rename?file={{ file.id }}" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true"{% endif %}
+               class="mt-3 inline-flex min-h-11 items-center text-sm text-link hover:underline sm:min-h-0">Open this file's proposal in Changes Review</a>
+            {% endif %}
         </div>
 
         {# 2 — The SET PANEL: the windowed multi-lane timeline (phaze-x1qr3.5's energy area, mood

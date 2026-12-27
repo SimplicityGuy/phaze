@@ -26,7 +26,7 @@
        If the refresh itself fails, the numbers are no longer known to be current, so they become dashes. #}
     <div id="changes-counts-refresh" hidden aria-hidden="true"
          hx-get="/proposals/review-counts" hx-trigger="changes-review-changed from:body delay:300ms" hx-sync="this:replace" hx-swap="none"
-         hx-vals='js:{status: new URLSearchParams(location.search).get("status") || "", q: new URLSearchParams(location.search).get("q") || ""}'
+         hx-vals='js:{status: new URLSearchParams(location.search).get("status") || "", q: new URLSearchParams(location.search).get("q") || "", group: new URLSearchParams(location.search).get("group") || "", file: new URLSearchParams(location.search).get("file") || "", g: Array.from(document.querySelectorAll("[data-group-digest]")).slice(0, 100).map((heading) => heading.dataset.groupDigest)}'
          x-data="{
             unknown() {
                 document.querySelectorAll('[data-changes-count] [data-not-status-pill]').forEach((chip) => { chip.textContent = '—'; });

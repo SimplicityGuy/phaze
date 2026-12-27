@@ -21,6 +21,7 @@ from phaze.services.proposal_queries import (
     proposal_review_digest,
 )
 from phaze.services.review_changes import (
+    ChangesFilePage,
     ChangesReviewPage,
     ChangesReviewStats,
     PendingProposalRows,
@@ -49,6 +50,8 @@ from phaze.services.tag_proposal import compute_proposed_tags
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from phaze.routers.column_sort import SortState
@@ -80,6 +83,8 @@ __all__ = [
     "build_dupe_group_card",
     "count_cue_review_candidates",
     "dedupe_subcount_text",
+    "get_changes_file_page",
+    "get_changes_group_counts",
     "get_changes_review_page",
     "get_changes_review_stats",
     "get_cue_review_cards",
@@ -142,6 +147,7 @@ async def get_changes_review_page(
     threshold: int = 90,
     search: str = "",
     sort: SortState | None = None,
+    group_by_folder: bool = False,
 ) -> ChangesReviewPage:
     """Return atomic filename/destination decisions under the canonical review vocabulary.
 
@@ -152,6 +158,8 @@ async def get_changes_review_page(
         extra["search"] = search
     if sort is not None:
         extra["sort"] = sort
+    if group_by_folder:
+        extra["group_by_folder"] = True
     return await _changes_reader().get_changes_review_page(session, status=status, page=page, page_size=page_size, threshold=threshold, **extra)
 
 
@@ -161,6 +169,16 @@ async def get_changes_review_stats(session: AsyncSession, *, search: str = "") -
     With ``search`` (phaze-p0iy7), the counts of the rows matching it.
     """
     return await _changes_reader().get_changes_review_stats(session, search=search)
+
+
+async def get_changes_file_page(session: AsyncSession, raw_file_id: str, *, threshold: int = 90) -> ChangesFilePage:
+    """Return the proposal ``/s/rename?file=<id>`` shows, or the plain reason there is none (phaze-0dt94)."""
+    return await _changes_reader().get_changes_file_page(session, raw_file_id, threshold=threshold)
+
+
+async def get_changes_group_counts(session: AsyncSession, *, status: str, search: str, digests: Collection[str]) -> dict[str, int] | None:
+    """Return ``{digest: rows}`` of each named folder under the tab and search, in one query (phaze-0dt94)."""
+    return await _changes_reader().get_changes_group_counts(session, status=status, search=search, digests=digests)
 
 
 async def get_pending_proposal_rows(session: AsyncSession, *, confidence_threshold: float = 0.9) -> PendingProposalRows:

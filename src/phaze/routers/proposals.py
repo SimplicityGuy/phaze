@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlencode
 import uuid
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
@@ -28,6 +27,7 @@ from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SH
 # the SAME builder its GET uses. The edge is one-way -- routers/shell.py does not import this
 # module -- so there is no cycle.
 from phaze.routers.shell import build_changes_counts_context, build_changes_review_context, changes_view
+from phaze.routers.shell.stage_context import changes_bulk_query
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.destination_display import display_destination
@@ -902,7 +902,7 @@ async def bulk_approval_preview(
         "skipped_count": len(set(selected)) - len(eligible) if scope == "selected" else None,
         "eligible_ids": [str(token.proposal_id) for token in eligible],
         "review_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in eligible],
-        "view_query": urlencode(view.params() | {"selected": request.query_params.get("selected", ""), "threshold": str(threshold)}),
+        "view_query": changes_bulk_query(request, view, selected=request.query_params.get("selected", ""), threshold=threshold),
         "preview_rows": [
             {
                 "id": str(proposal.id),

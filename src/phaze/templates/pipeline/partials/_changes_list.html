@@ -378,13 +378,14 @@
         {% set count = _cs[value] if _cs is not none else none %}
         <a href="{{ changes_urls[value] }}" data-changes-nav
            hx-get="{{ changes_urls[value] }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
-           {% if changes_view.status == value %}aria-current="page"{% endif %}
-           class="{{ ui.tab_class(changes_view.status == value) }}">
+           {% if changes_view.status == value and not changes_file %}aria-current="page"{% endif %}
+           class="{{ ui.tab_class(changes_view.status == value and not changes_file) }}">
             {# phaze-3n885: the chip's wrapper id is what GET /proposals/review-counts swaps (_changes_counts.html). #}
             {{ label }} <span id="changes-tab-count-{{ value }}" data-changes-count>{{ ui.tab_count(count) }}</span>
         </a>
         {% endfor %}
     </nav>
+    {% if changes_file %}{% include "pipeline/partials/_changes_file_notice.html" %}{% endif %}
 
     {# phaze-mhys1: Z must be seen wherever the list is scrolled. A zero-height sticky box between the tabs and the toolbar holds the message to the right of the button: it takes no room when empty, shifts no row when a message appears, and (pointer-events-none) takes no click from a tab or the button. The status node is always rendered, never display:none, so a screen reader announces the text when it arrives. #}
     <div class="pointer-events-none sticky top-0 z-20 h-0"><p role="status" aria-live="polite" aria-atomic="true" data-undo-status x-text="undoMessage" class="pointer-events-none relative ml-auto w-[calc(100%-9rem)] rounded-md bg-white px-2 py-1 text-right text-sm text-info empty:bg-transparent empty:p-0 dark:bg-phaze-bg"></p></div>
@@ -396,7 +397,7 @@
        on change. `data-changes-nav` lets sync() keep the selection and threshold in the form's request. #}
     <form id="changes-search-bar" role="search" aria-label="Search and sort decisions" data-changes-search-bar data-changes-nav
           action="/s/rename" method="get" hx-get="/s/rename" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
-          hx-trigger="submit, change from:#changes-sort, change from:#changes-order"
+          hx-trigger="submit, change from:#changes-sort, change from:#changes-order, change from:#changes-group"
           class="mb-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
         <input type="hidden" name="status" value="{{ changes_view.status }}">
         <input type="hidden" name="page_size" value="{{ changes_view.page_size }}">
@@ -409,6 +410,8 @@
             </div>
         </div>
         <div class="flex gap-2">
+            {# phaze-0dt94: grouping is a view choice in the URL (group=folder), never a filter. #}
+            <label class="flex min-h-11 items-center gap-2 text-sm sm:min-h-0 sm:self-end sm:pb-1"><input type="checkbox" id="changes-group" name="group" value="folder"{% if changes_group %} checked{% endif %}> Group by folder</label>
             <div class="flex flex-1 flex-col gap-1">
                 <label for="changes-sort" class="text-xs text-muted">Sort by</label>
                 <select id="changes-sort" name="sort" class="min-h-11 rounded-md border border-gray-300 bg-white px-2 py-1 text-sm sm:min-h-0 dark:border-phaze-border dark:bg-phaze-bg">
@@ -428,10 +431,12 @@
     <p class="-mt-2 mb-4 text-sm" data-changes-search-summary>Showing only decisions matching <strong class="break-all">“{{ changes_search }}”</strong>. The tab counts are matches; the header counts the whole queue.
         <a href="{{ changes_clear_search_url }}" data-changes-nav hx-get="{{ changes_clear_search_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="ml-1 inline-flex min-h-11 items-center text-link hover:underline sm:min-h-0">Clear search</a></p>
     {% endif %}
+    {% if not changes_file %}
     <div class="mb-4">
         <button type="button" id="changes-bulk-toggle" aria-expanded="false" :aria-expanded="bulkOpen.toString()" aria-controls="changes-bulk-panel"
                 @click="bulkOpen ? closeBulk() : openBulk()" class="{{ ui.btn('secondary', 'sm') }}">Bulk approval</button>
     </div>
+    {% endif %}
     {# A finished bulk action reports here, directly under the button, with its batch undo. #}
     {% if changes_toast is defined and changes_toast %}
     {{ ui.action_status(changes_toast) }}
@@ -445,6 +450,8 @@
     {% endif %}
     {% endif %}
 
+    {# phaze-0dt94: the file view has no bulk approval: no button, panel, checkboxes or tag section, so no bulk write can come from it. #}
+    {% if not changes_file %}
     <section id="changes-bulk-panel" x-show="bulkOpen" x-cloak style="display: none" @keydown.escape="bulkEscape($event)" aria-labelledby="bulk-threshold-heading" class="mb-4 rounded-lg border border-gray-200 bg-white p-4 dark:border-phaze-border dark:bg-phaze-panel">
         <h2 id="bulk-threshold-heading" class="text-sm font-semibold">Preview bulk approval</h2>
         <form data-bulk-preview-request hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML"
@@ -461,8 +468,9 @@
         <p x-show="!previewReady && !previewLoading && !previewFailed && !previewQuiet" x-cloak class="mt-2 text-xs text-muted">Selection or threshold changed. Refresh the preview to review current eligibility.</p>
         <div id="changes-approval-preview" aria-live="polite" :aria-live="previewQuiet ? 'off' : 'polite'"></div>
     </section>
+    {% endif %}
 
-    <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_view.query() }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
+    <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_bulk_query }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
         <input type="hidden" name="threshold" value="{{ changes_threshold | default(90) }}" :value="threshold">
         <section aria-labelledby="proposal-changes-heading" class="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">
             <div class="flex flex-col gap-3 border-b border-gray-200 p-4 sm:flex-row sm:items-start sm:justify-between dark:border-phaze-border">
@@ -471,15 +479,19 @@
                     <p class="mt-1 text-xs text-muted "><span x-text="selected.length">0</span> selected on this reviewed page.</p>
                 </div>
                 {# phaze-tckiy: the guard (`disabled` + `data-hx-guard`) sits on the buttons and the business rule on this fieldset, because Alpine owns the buttons' `disabled` and the guard would otherwise re-enable them. #}
+                {% if not changes_file %}
                 <fieldset :disabled="selected.length === 0" class="flex min-w-0 flex-wrap gap-2 border-0 p-0">
                     <button type="button" data-selected-preview data-bulk-preview-request @click="bulkOpen = true" hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML" hx-sync="#changes-approval-preview:replace" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'md') }}">Preview eligible selection</button>
                     <button type="submit" name="action" value="reject" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('secondary', 'md') }}">Reject selected pending</button>
                 </fieldset>
+                {% endif %}
             </div>
             {% if changes_proposals %}
                 {% for p in changes_proposals %}
+                {% set head = changes_group_heads.get(p.id | string) if changes_group_heads is defined else none %}
+                {% if head %}{% include "pipeline/partials/_changes_group_heading.html" %}{% endif %}
                 <div class="flex items-start gap-3 border-b border-gray-200 px-4 pt-3 dark:border-phaze-border">
-                    {% with oob=false, pid=p.id, review_token=p.review_token, selectable=(p.status == "needs_review" and not p.conflicts and not p.violations), filename=p.filename %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}
+                    {% if not changes_file %}{% with oob=false, pid=p.id, review_token=p.review_token, selectable=(p.status == "needs_review" and not p.conflicts and not p.violations), filename=p.filename %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}{% endif %}
                     <div class="min-w-0 flex-1 -mx-4 -mt-3">
                     {% with row_id_prefix="rename-row", pid=p.id, file=p.filename,
                             profile=p.set_profile,
@@ -498,6 +510,9 @@
                     </div>
                 </div>
                 {% endfor %}
+            {% elif changes_file %}
+                {# The notice above says why: no proposal, no such file, a malformed id. #}
+                {{ ui.state('empty', 'No proposal to show', changes_file.message or 'There is no proposal to show for this file.') }}
             {% elif changes_unreadable | default(false) %}
                 {{ ui.state('error', 'Decisions could not be read', 'The filename and destination decisions could not be read from the database, so this list and its counts are unknown, not empty. Reload to try again.') }}
             {% elif changes_search %}
@@ -520,7 +535,7 @@
     </form>
     <div id="changes-bulk-result" aria-live="polite"></div>
 
-    {% if changes_view.status in ("all", "needs_review", "blocked") %}
+    {% if changes_view.status in ("all", "needs_review", "blocked") and not changes_file %}
     <section aria-labelledby="tag-changes-heading" class="mt-4 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">
         <div class="flex flex-col gap-3 border-b border-gray-200 p-4 sm:flex-row sm:items-start sm:justify-between dark:border-phaze-border">
             <div>

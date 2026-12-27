@@ -20,6 +20,7 @@ to them.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import urlencode
 import uuid
@@ -59,11 +60,19 @@ from phaze.services.pipeline import (
     get_stage_progress,
 )
 from phaze.services.pipeline.review_counts import note_review_pending
-from phaze.services.proposal_queries import CHANGES_SEARCH_MAX_LENGTH, changes_search_matches, get_proposal_stats, normalize_changes_search
+from phaze.services.proposal_queries import (
+    CHANGES_SEARCH_MAX_LENGTH,
+    Pagination,
+    changes_search_matches,
+    get_proposal_stats,
+    normalize_changes_search,
+)
 from phaze.services.review import (
     ChangesReviewStats,
     count_cue_review_candidates,
     dedupe_subcount_text,
+    get_changes_file_page,
+    get_changes_group_counts,
     get_changes_review_page,
     get_changes_review_stats,
     get_cue_review_cards,
@@ -71,7 +80,7 @@ from phaze.services.review import (
     get_proposal_workspace_page,
     get_tagwrite_review_page,
 )
-from phaze.services.review_changes import CHANGES_TAB_KEYS, CHANGES_TABS
+from phaze.services.review_changes import CHANGES_TAB_KEYS, CHANGES_TABS, GROUP_DIGEST_LENGTH, ChangesFilePage, ChangesReviewPage, group_digest
 from phaze.services.review_tagwrite import TagwriteReviewPage, get_recent_completed_tagwrite_links
 from phaze.utils.humanize import NO_DATA, format_count
 
@@ -324,6 +333,100 @@ def changes_view(request: Request) -> ListViewState:
     return view.with_(q=normalize_changes_search(view.q), sort=sort.key, order=sort.order)
 
 
+GROUP_BY_FOLDER = "folder"
+"""The one value of ``group`` that groups Changes Review by destination folder (phaze-0dt94); anything else is the flat list."""
+_MAX_GROUP_DIGESTS = 100
+_DIGEST_RE = re.compile(rf"[0-9a-f]{{{GROUP_DIGEST_LENGTH}}}")
+IN_PLACE_HEADING = "Rename in place (no folder change)"
+FILE_MESSAGES = {
+    "malformed": "That is not a file id, so there is no proposal to show.",
+    "unknown_file": "No file has that id, so there is no proposal to show.",
+    "no_proposal": "This file has no proposal. Nothing has been proposed for it.",
+    "unreadable": "The proposal could not be read from the database. Reload to try again.",
+}
+
+
+def changes_group(request: Request) -> bool:
+    """``?group=folder`` asks for the folder-grouped list; any other value (or none) is the flat one. Never an error."""
+    return request.query_params.get("group") == GROUP_BY_FOLDER
+
+
+def changes_bulk_query(request: Request, view: ListViewState, *, selected: str, threshold: int) -> str:
+    """THE query string every bulk URL carries: the view (tab, search, sort, page), grouping, selection and threshold.
+
+    The preview requests, the approve form the preview answers with, the bulk form and the batch undo all take it
+    from here, so a bulk action's answer re-renders the same view: the grouping is not lost to a URL that omitted it.
+    """
+    params: dict[str, Any] = view.params() | {"selected": selected, "threshold": str(threshold)}
+    if changes_group(request):
+        params["group"] = GROUP_BY_FOLDER
+    return urlencode(params)
+
+
+def changes_file_param(request: Request) -> str | None:
+    """``?file=<id>`` as typed (trimmed), or ``None`` when absent or empty. Its meaning is checked by the reader, not here."""
+    raw = (request.query_params.get("file") or "").strip()
+    return raw[:100] or None
+
+
+def changes_group_digests(request: Request) -> list[str]:
+    """The folder digests (``g``) the live-count refresh sends: at most 100, each exactly 12 hex digits, the rest ignored."""
+    seen: list[str] = []
+    for raw in request.query_params.getlist("g")[: _MAX_GROUP_DIGESTS * 2]:
+        if _DIGEST_RE.fullmatch(raw) and raw not in seen:
+            seen.append(raw)
+        if len(seen) == _MAX_GROUP_DIGESTS:
+            break
+    return seen
+
+
+def changes_file_notice(page: ChangesFilePage) -> dict[str, Any]:
+    """What the file view's notice says: the tab the shown proposal is under now, or the plain message when none is shown."""
+    tab_label = dict(CHANGES_TABS).get(page.tab or "")
+    return {
+        "outcome": page.outcome,
+        "message": FILE_MESSAGES.get(page.outcome),
+        "tab": page.tab,
+        "tab_label": tab_label,
+        "tab_url": f"/s/rename?{urlencode({'status': page.tab})}" if page.tab else None,
+        "others": page.others,
+    }
+
+
+def _group_heads(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The heading before each run of rows with one folder, keyed by the id of the run's first row (str)."""
+    heads: dict[str, dict[str, Any]] = {}
+    previous: str | None = None
+    for row in rows:
+        key = row["group_key"]
+        if key != previous:
+            digest = group_digest(key)
+            heads[str(row["id"])] = {
+                "digest": digest,
+                "label": row["group_display"] if key else IN_PLACE_HEADING,
+                "key": key,
+                "roots": set(),
+                "in_place": not key,
+                "count": row.get("group_count"),
+                "shown": 0,
+                "continued_from": False,
+                "continues": False,
+            }
+            last = heads[str(row["id"])]
+            previous = key
+        last["shown"] += 1
+        last["roots"].add(row.get("scan_root"))
+    for head in heads.values():
+        # Rows of one folder under DIFFERENT scan roots (two file servers, one relative folder): a root in the label would be
+        # wrong for some of them, so the heading says only the relative folder, which is true for all.
+        if len(head.pop("roots")) > 1 and head["key"]:
+            head["label"] = head["key"]
+    if heads:
+        next(iter(heads.values()))["continued_from"] = bool(rows[0].get("group_continued_from_previous"))
+        list(heads.values())[-1]["continues"] = bool(rows[-1].get("group_continues_on_next"))
+    return heads
+
+
 async def _changes_stats_pair(session: AsyncSession, search: str) -> tuple[ChangesReviewStats | None, ChangesReviewStats | None]:
     """The tab counts of ``search`` and the corpus counts. One read when there is no search: they are the same numbers."""
     if not search:
@@ -355,7 +458,18 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
     counts = combine_changes_counts(proposal_stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
     if counts.review_pending is not None:
         note_review_pending(counts.review_pending)
-    return {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
+    context: dict[str, Any] = {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
+    # phaze-0dt94: a heading's count and the file view's notice are live too, out of band, never the rows. The folder
+    # digests (not names) come from the page; the file id is the one in the URL.
+    file_raw = changes_file_param(request)
+    if file_raw is not None:
+        context["changes_file"] = changes_file_notice(await get_changes_file_page(session, file_raw))
+    elif changes_group(request):
+        digests = changes_group_digests(request)
+        found = await get_changes_group_counts(session, status=view.status, search=view.q, digests=digests)
+        # A folder with no row left under this tab is absent from the grouped result: it reads 0, not "unchanged".
+        context["changes_group_live"] = {} if found is None else {digest: found.get(digest, 0) for digest in digests}
+    return context
 
 
 async def build_changes_review_context(request: Request, session: AsyncSession, *, threshold: int | None = None) -> dict[str, Any]:
@@ -370,15 +484,30 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         raise HTTPException(status_code=422, detail="Threshold must be from 90 to 99")
 
     sort = CHANGES_SORT.resolve(sort=view.sort, order=view.order)
-    proposals = await get_changes_review_page(
-        session,
-        status=view.status,
-        page=view.page,
-        page_size=view.page_size,
-        threshold=threshold,
-        search=view.q,
-        sort=sort,
-    )
+    file_raw = changes_file_param(request)
+    grouped = changes_group(request) and file_raw is None
+    file_notice: dict[str, Any] | None = None
+    if file_raw is not None:
+        # phaze-0dt94: ?file=<id> wins. The search, tab and page in the URL are ignored; the one proposal is the whole list.
+        file_page = await get_changes_file_page(session, file_raw, threshold=threshold)
+        file_notice = changes_file_notice(file_page)
+        view = view.with_(q="", page=1)
+        proposals = ChangesReviewPage(
+            rows=file_page.rows,
+            pagination=Pagination(page=1, page_size=view.page_size, total=len(file_page.rows)),
+            stats=await get_changes_review_stats(session),
+        )
+    else:
+        proposals = await get_changes_review_page(
+            session,
+            status=view.status,
+            page=view.page,
+            page_size=view.page_size,
+            threshold=threshold,
+            search=view.q,
+            sort=sort,
+            group_by_folder=grouped,
+        )
     # phaze-p0iy7: the reader clamps an out-of-range page; every link is built from the page it actually showed.
     view = view.with_(page=proposals.pagination.page)
     corpus_stats = (await get_changes_review_stats(session)) if view.q else proposals.stats
@@ -386,12 +515,16 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
     tag_rows = _tag_rows_for(tag_page, view.status, view.q)
     counts = combine_changes_counts(proposals.stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
     extra = {"threshold": str(threshold)} if threshold != 90 else {}
+    if grouped:
+        extra["group"] = GROUP_BY_FOLDER
     if selected:
         extra["selected"] = ",".join(selected)
 
     def url_for(*, status: str | None = None, page: int | None = None, selected_ids: list[str] | None = None, q: str | None = None) -> str:
         params = view.params(status=status or view.status, page=page or view.page, q=view.q if q is None else q)
         params["selected"] = ",".join(selected if selected_ids is None else selected_ids)
+        if grouped:
+            params["group"] = GROUP_BY_FOLDER
         if threshold != 90:
             params["threshold"] = str(threshold)
         return f"/s/rename?{urlencode(params)}"
@@ -404,6 +537,9 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
     )
     return {
         "changes_view": view,
+        "changes_group": grouped,
+        "changes_group_heads": _group_heads(proposals.rows) if grouped else {},
+        "changes_file": file_notice,
         "changes_sort": sort,
         "changes_sort_choices": CHANGES_SORT_CHOICES,
         "changes_search": view.q,
@@ -411,7 +547,7 @@ async def build_changes_review_context(request: Request, session: AsyncSession, 
         "changes_clear_search_url": url_for(q="", page=1),
         "changes_other_matches": other_matches,
         "changes_threshold": threshold,
-        "changes_bulk_query": urlencode(view.params() | {"selected": ",".join(selected), "threshold": str(threshold)}),
+        "changes_bulk_query": changes_bulk_query(request, view, selected=",".join(selected), threshold=threshold),
         "changes_proposals": proposals.rows,
         "changes_pagination": proposals.pagination,
         "changes_stats": counts.stats,
