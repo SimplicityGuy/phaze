@@ -749,6 +749,68 @@ The same pattern works for the agent's bearer token on a file server — mount t
 
 ## Upgrading: server first, then agents
 
+### Read first: the API does not start until the operator password is set
+
+After this upgrade every page and action of phaze needs one shared operator password, and the `api`
+service does not start without it: `docker-compose.yml` now runs it with `PHAZE_CONTROL_ENV=production`
+(unless `.env` says otherwise), the api image treats an unset `PHAZE_CONTROL_ENV` as production too
+(`PHAZE_API_DEFAULT_ENV=production`, so `docker run` and a hand-written Compose file are the same), and in
+production a missing `PHAZE_OPERATOR_PASSWORD` stops startup with
+`PHAZE_CONTROL_ENV=production requires PHAZE_OPERATOR_PASSWORD (or PHAZE_OPERATOR_PASSWORD_FILE)`.
+Add this line to the app server's `.env` **before** `just up`, with your own passphrase of at least 12
+characters (for example the output of `openssl rand -base64 24`):
+
+```bash
+PHAZE_OPERATOR_PASSWORD=<your passphrase, at least 12 characters>
+```
+
+Or keep it in a file and set `PHAZE_OPERATOR_PASSWORD_FILE` to its path inside the container (see
+[Secrets via files](#secrets-via-files-docker-secrets)); an empty `PHAZE_OPERATOR_PASSWORD=` line left
+beside it counts as unset, so the file is read. A password of only spaces stops startup; one shorter than 12
+characters starts, with a warning in the api log. Then `just up` and open phaze: it asks for the
+password once per browser, and the session lasts 7 days from that login (fixed; using phaze does not extend
+it). Agents, the deployment reporter and `/health` keep their own tokens and need no login, and a batch
+already running is never stopped by a login ending.
+
+**Scripts** log in once and keep the cookie. Put `{"password": "..."}` in a file only you can read, then:
+
+```bash
+curl --cacert ./certs/phaze-ca.crt -c phaze.cookies -H 'Content-Type: application/json' \
+  --data @login.json https://localhost:8000/login
+curl --cacert ./certs/phaze-ca.crt -b phaze.cookies https://localhost:8000/admin/agents
+```
+
+The login answers `204`; a wrong password `401`; more than 5 tries in 15 minutes from one browser (or,
+for a browser that never logged in, from one address) `429` with `Retry-After`.
+
+**Locked out by the attempt limit** (somebody else typed wrong passwords from your address, before your
+browser ever logged in): wait the 15 minutes the message names, or clear the counters at once on the app
+server:
+
+```bash
+docker compose exec api uv run python -c 'import redis; from phaze.config import get_settings; r = redis.Redis.from_url(get_settings().redis_url); keys = list(r.scan_iter("phaze:login:attempts:*")); print(f"cleared {r.delete(*keys) if keys else 0} attempt counter(s)")'
+```
+
+It runs inside the `api` container, which already has the Valkey password, so nothing has to be loaded into
+your own shell first. It deletes only the attempt counters, never a session. The same command is the fix when
+the login says phaze cannot read its login attempt counter (something other than phaze wrote a value that is not
+a count into Valkey): until it is cleared, phaze refuses logins from that browser or address and checks no password.
+
+The address is the one uvicorn reports. uvicorn takes it from `X-Forwarded-For` when the connection comes
+from `127.0.0.1` or `::1` (its `FORWARDED_ALLOW_IPS` default), so a client on the api container's own
+loopback, or a bare `uvicorn` on a host where every local program is loopback, can pick a new address, and so
+a new budget, per try. Clients reaching the published port arrive from Docker's bridge address and cannot.
+(Accepted as low risk.)
+
+**To end every session** (the log-out button in the header ends only that browser's), from a logged-in
+script: `curl --cacert ./certs/phaze-ca.crt -b phaze.cookies -H 'Content-Type: application/json' --data '{"everywhere": "1"}' https://localhost:8000/logout`.
+Changing `PHAZE_OPERATOR_PASSWORD` and restarting the api also ends every session and every browser's
+remembered login. Sessions live in Valkey, so phaze refuses (never opens) while Valkey is down.
+
+`just up-dev` (`docker-compose.dev.yml`) keeps `PHAZE_CONTROL_ENV=dev`: with no password it runs open, and
+every page says so. (The scrypt check, the Valkey sessions, the 7-day life, the attempt limit and the names
+are implementation choices, not settings.)
+
 ### Read first: the API listens on 127.0.0.1, and answers only to its own names
 
 This release changes who can reach the application server's API. Do both steps below **before** you run `just up`

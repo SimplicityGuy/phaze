@@ -512,6 +512,7 @@
     "agent_token_prefix": "phaze_agent_",
     "analysis_stall_timeout_sec": 1800,
     "anthropic_api_key": null,
+    "api_default_env": "dev",
     "auto_migrate": true,
     "backends": [
       {
@@ -567,6 +568,7 @@
     "log_level": "INFO",
     "models_path": "/models",
     "openai_api_key": null,
+    "operator_password": null,
     "push_max_attempts": 3,
     "queue_url": "postgresql://phaze:phaze@postgres:5432/phaze",
     "redis_password": null,
@@ -613,6 +615,10 @@
     ],
     "anthropic_api_key": [
       "anthropic_api_key"
+    ],
+    "api_default_env": [
+      "PHAZE_API_DEFAULT_ENV",
+      "api_default_env"
     ],
     "auto_migrate": [
       "PHAZE_AUTO_MIGRATE",
@@ -780,6 +786,10 @@
     "openai_api_key": [
       "openai_api_key"
     ],
+    "operator_password": [
+      "PHAZE_OPERATOR_PASSWORD",
+      "operator_password"
+    ],
     "push_max_attempts": [
       "PHAZE_PUSH_MAX_ATTEMPTS",
       "push_max_attempts"
@@ -873,6 +883,10 @@
     "openai_api_key": [
       "OPENAI_API_KEY_FILE"
     ],
+    "operator_password": [
+      "PHAZE_OPERATOR_PASSWORD_FILE",
+      "OPERATOR_PASSWORD_FILE"
+    ],
     "queue_url": [
       "PHAZE_QUEUE_URL_FILE",
       "QUEUE_URL_FILE"
@@ -889,6 +903,7 @@
     "database_url",
     "deployment_report_token",
     "openai_api_key",
+    "operator_password",
     "queue_url",
     "redis_url"
   ],
@@ -917,6 +932,8 @@
     "ANALYSIS_STALL_TIMEOUT_SEC_FILE",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_API_KEY_FILE",
+    "API_DEFAULT_ENV",
+    "API_DEFAULT_ENV_FILE",
     "AUTO_MIGRATE",
     "AUTO_MIGRATE_FILE",
     "BACKENDS",
@@ -1009,6 +1026,8 @@
     "MODELS_PATH_FILE",
     "OPENAI_API_KEY",
     "OPENAI_API_KEY_FILE",
+    "OPERATOR_PASSWORD",
+    "OPERATOR_PASSWORD_FILE",
     "PHAZE_ABORTING_REAP_SLACK_SECONDS",
     "PHAZE_ABORTING_REAP_SLACK_SECONDS_FILE",
     "PHAZE_ACTIVE_REAP_SLACK_SECONDS",
@@ -1031,6 +1050,8 @@
     "PHAZE_ANALYSIS_PROGRESS_INTERVAL_SEC_FILE",
     "PHAZE_ANALYSIS_STALL_TIMEOUT_SEC",
     "PHAZE_ANALYSIS_STALL_TIMEOUT_SEC_FILE",
+    "PHAZE_API_DEFAULT_ENV",
+    "PHAZE_API_DEFAULT_ENV_FILE",
     "PHAZE_AUTO_MIGRATE",
     "PHAZE_AUTO_MIGRATE_FILE",
     "PHAZE_BACKENDS_CONFIG_FILE",
@@ -1100,6 +1121,8 @@
     "PHAZE_LOG_JSON_FILE",
     "PHAZE_LOG_LEVEL",
     "PHAZE_LOG_LEVEL_FILE",
+    "PHAZE_OPERATOR_PASSWORD",
+    "PHAZE_OPERATOR_PASSWORD_FILE",
     "PHAZE_PUSH_CONNECT_TIMEOUT_SEC",
     "PHAZE_PUSH_CONNECT_TIMEOUT_SEC_FILE",
     "PHAZE_PUSH_KNOWN_HOSTS",

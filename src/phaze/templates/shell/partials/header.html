@@ -156,4 +156,17 @@
             </svg>
         </button>
     </div>
+
+    {# phaze-64ozp: log out of this browser. A plain form POST (no htmx), so it works before htmx has loaded; the browser
+       sends its own Origin, which the same-origin check needs. Shown only when the login is on and this request had a session. #}
+    {% if request is defined and request.state.phaze_logged_in is defined %}
+    <form method="post" action="/logout" class="shrink-0">
+        <button type="submit" id="logout-button" aria-label="Log out" title="Log out"
+                class="p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0013.5 3h-6a2.25 2.25 0 00-2.25 2.25v13.5A2.25 2.25 0 007.5 21h6a2.25 2.25 0 002.25-2.25V15m3 0l3-3m0 0l-3-3m3 3H9" />
+            </svg>
+        </button>
+    </form>
+    {% endif %}
 </header>

@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationInfo, field_validator, model_validator
 
 from phaze.services.analysis_sizing import derive_sizing
 from phaze.services.k8s_quantity import QUANTITY_FIELDS, validate_quantity
@@ -228,6 +228,10 @@ class KubeConfig(BaseModel):
         )
 
 
+_NAMED_SCHEMES = frozenset({"http", "https", "ftp", "ftps", "file", "s3", "gs", "ws", "wss"})
+"""Schemes an endpoint_url error may name. Any other "scheme" may be a key id typed without one (phaze-64ozp)."""
+
+
 class BucketConfig(BaseModel):
     """S3 staging-bucket entry."""
 
@@ -236,6 +240,10 @@ class BucketConfig(BaseModel):
     #     ``scope`` is a load-bearing sharing-cardinality invariant enforced across entries.
     #     ``endpoint_url`` carries the per-bucket HTTP(S) SSRF guard.
     #
+
+    # phaze-64ozp: a validation error never prints an input value (an endpoint_url may carry user:password@,
+    # and a model-level error would print the access keys). The message still names the field and the rule.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     id: str
     scope: Literal["shared", "cluster-specific"]
@@ -267,9 +275,18 @@ class BucketConfig(BaseModel):
         A scheme-less value (``minio.homelab:9000``) or a non-http scheme (``file://``) is rejected
         at construction so an SSRF-shaped endpoint can never reach the S3 client.
         """
-        parsed = urlparse(value)
+        # Never echo the value, nor urlparse's own error: either may carry user:password@ (phaze-64ozp). urlparse
+        # raises ValueError for an unclosed IPv6 bracket or a netloc that changes under NFKC, and that message
+        # quotes the whole netloc. ``from None`` keeps it out of the exception chain too.
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            msg = "endpoint_url must be a well-formed http(s) URL with a host (this one cannot be parsed)"
+            raise ValueError(msg) from None
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            msg = f"endpoint_url must be a well-formed http(s) URL with a host, got {value!r}"
+            # The scheme is named only when it is a known one: ``KEYID:secret@host`` parses as scheme ``keyid``.
+            scheme = repr(parsed.scheme) if parsed.scheme in _NAMED_SCHEMES else ("none" if not parsed.scheme else "not a known one")
+            msg = f"endpoint_url must be a well-formed http(s) URL with a host (got scheme {scheme})"
             raise ValueError(msg)
         return value
 

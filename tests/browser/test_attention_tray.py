@@ -275,7 +275,7 @@ async def incident_seed(incident_server: tuple[str, str]) -> AsyncGenerator[Seed
         async with make_session() as session:
             assert await session.scalar(text("SELECT current_database()")) == dsn.rsplit("/", 1)[1]
             assert await session.scalar(text("SELECT count(*) FROM files")) == 0
-            async with AsyncClient(base_url=url) as client:
+            async with AsyncClient(base_url=url, cookies={"phaze_session": browser_harness.operator_session(url)}) as client:
                 response = await client.get("/shell/attention", headers={"HX-Request": "true"})
                 response.raise_for_status()
                 # A new app can be unknown or report no fileserver before the seed registers

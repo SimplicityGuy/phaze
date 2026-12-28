@@ -31,7 +31,9 @@ class BaseSettings(SecretFileSettingsMixin, RedisPasswordSettingsMixin):
     resolution and validator ordering.
     """
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # phaze-64ozp: a validation error never prints an input value (a model-level error would print every setting, secrets
+    # included). The message still names the setting and the rule it broke.
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True)
 
     # Keep the documented PHAZE_DATABASE_URL alias alongside the legacy bare name.
     database_url: str = Field(
