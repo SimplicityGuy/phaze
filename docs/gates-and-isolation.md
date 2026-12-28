@@ -571,11 +571,11 @@ The test suite resolves its target from `TEST_DATABASE_URL`, validated by a sing
 - **Port 5433, never 5432.** 5433 is the ephemeral test harness (`just up-test-db`); 5432 is
   reserved for the developer's own database. The fixtures create and drop schema, so a default
   pointing at 5432 is a live-data-loss shape, not just a confusing error. An unset
-  `TEST_DATABASE_URL` defaults to `postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_test`,
+  `TEST_DATABASE_URL` defaults to `postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_test`,
   so the bare `uv run pytest` above stays safe and needs no extra setup.
 
 Every run prints its resolved target in the pytest header
-(`phaze test database: 'phaze_test' on localhost:5433 (from TEST_DATABASE_URL, exclusive)`) — check
+(`phaze test database: 'phaze_test' on 127.0.0.1:5433 (from TEST_DATABASE_URL, exclusive)`) — check
 it before trusting a green run. `exclusive` means this pytest process holds the session lock
 described below. The header renders the other state as the literal
 `unlocked (Postgres unreachable or bypass set)`, and it has **three** causes, not one:
@@ -611,7 +611,7 @@ Two things follow, and they pull in opposite directions:
 An exported triplet is still honoured **verbatim** and provisions nothing — CI depends on that,
 since it exports its own DSN against a 5432 service container — with **one narrow exception**
 (phaze-qov36). A triplet of exactly the shape `just provision-test-db-seat` prints (`phaze_<seat>_test` and
-`phaze_<seat>_migrations_test` on `localhost:5433`, `redis://localhost:6380/<n>`), whose `<n>` is the
+`phaze_<seat>_migrations_test` on `127.0.0.1:5433`, `redis://127.0.0.1:6380/<n>`, or the same with `localhost`, which seats printed before phaze-yflu8.3 and old shell exports still carry), whose `<n>` is the
 Redis DB the registry holds for that seat, with `CI` unset and `PHAZE_TEST_PARALLEL` unset or `1`, is
 split by `just test-validate` into two lane seats, `<seat>-lane-a` and `<seat>-lane-b`. Both are
 provisioned through the real `provision-test-db-seat` and released after the run, including on failure and on
@@ -693,9 +693,9 @@ than hand-constructing the DSN from `<name>` yourself — the two agree only whe
 hyphens.
 
 ```bash
-export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_<derived>_test"
-export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_<derived>_migrations_test"
-export PHAZE_REDIS_URL="redis://localhost:6380/<index>"
+export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_<derived>_test"
+export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_<derived>_migrations_test"
+export PHAZE_REDIS_URL="redis://127.0.0.1:6380/<index>"
 ```
 
 **Why Redis matters as much as Postgres.** Two redis-backed test modules

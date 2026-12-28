@@ -123,7 +123,7 @@ def test_test_db_for_emits_a_redis_url_export(tmp_path: Path, run_provisioner: C
     assert "PHAZE_REDIS_URL" in exports, f"`just provision-test-db-seat` must emit a PHAZE_REDIS_URL export, not just the Postgres ones:\n{stdout}"
     # The index must be the one the allocator handed back, and must never be 0 -- DB 0 is the
     # registry itself and the shared seat every worktree used to land on (phaze-fwo7).
-    assert exports["PHAZE_REDIS_URL"].strip('"') == "redis://localhost:6380/9", exports["PHAZE_REDIS_URL"]
+    assert exports["PHAZE_REDIS_URL"].strip('"') == "redis://127.0.0.1:6380/9", exports["PHAZE_REDIS_URL"]
     # All three, together, in one command: a fix that emitted only Postgres would be the defect.
     assert set(exports) == {"TEST_DATABASE_URL", "MIGRATIONS_TEST_DATABASE_URL", "PHAZE_REDIS_URL"}, exports
     # ...and the Postgres pair must be the per-seat databases, never the shared `phaze_test`.
