@@ -26,6 +26,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.services.attention import analysis_attention_known, derive_attention_items
 from phaze.services.backends import derive_cloud_hold_reason, get_analysis_activity_counts, get_analysis_live_count, get_backend_lane_snapshot
+from phaze.services.execution_preflight import PreflightUpgradeAgent, get_agents_holding_unsendable_work
 from phaze.services.pipeline import (
     _read_in_own_session,
     _stats_fanout,
@@ -39,10 +40,11 @@ from phaze.services.pipeline import (
     stage_orphan_counts_known,
 )
 from phaze.services.pipeline.common import capture_read_degradations, measure_read
+from phaze.services.pipeline.review_counts import get_cached_review_counts
 from phaze.services.proposal_queries import ProposalStats, get_proposal_stats
 from phaze.services.stage_status import done_clause, inflight_clause
 from phaze.utils.humanize import count_noun, format_count
-from phaze.web.template_globals import PAGE_NAMES, open_label
+from phaze.web.template_globals import ADD_FILE_SERVER_COMMAND, PAGE_NAMES, open_label, register_file_server_words
 
 
 if TYPE_CHECKING:
@@ -130,6 +132,12 @@ class SummaryOverviewInputs:
     # phaze-g9gua: the per-source fallbacks this snapshot's flow reads took (see _FlowMeasurements).
     # None -- every pure caller -- trusts the supplied numbers; the real Summary read always supplies it.
     flow_read_failures: Mapping[str, tuple[str, ...]] | None = None
+    # phaze-yic78: file servers REGISTERED (not revoked) and revoked ones -- None is unmeasured, which never claims a fresh install --
+    # the agents holding approved work the dispatch would leave unsent, and Execute's own ready count (the rail's number).
+    registered_fileservers: int | None = None
+    revoked_fileservers: int | None = None
+    blocked_agents: list[PreflightUpgradeAgent] = field(default_factory=list)
+    ready_to_execute: int | None = None
 
 
 def _stage_ready_to_start_work(bucket: dict[str, int | None], paused: bool) -> bool:
@@ -522,6 +530,45 @@ def _build_attention_items(
     return derive_attention_items(metadata, analyze, failures, inputs)
 
 
+# phaze-yic78: the incidents that stop the operator's OWN next step (Execute) from doing anything. Each attention kind, against what it
+# blocks -- reviewing proposed changes reads stored proposals and needs no agent, no lane and no stage, so NO incident blocks Review:
+#   no file server / an agent holding approved work that is not ready ......... blocks Execute (nothing can be sent)
+#   metadata or analysis failures, orphaned work, stuck or unavailable or held lanes, over-capacity, cloud jobs blocked or held,
+#   a paused stage .............................................................. block upstream work only (files not yet proposed)
+_EXECUTE_BLOCKING_INCIDENTS = frozenset({"fileserver-unavailable", "execute-agents-blocked"})
+
+
+def _also_incidents(attention: list[dict[str, str | int]]) -> str:
+    return f" {count_noun(len(attention), 'incident', verbs=('needs', 'need'))} attention below." if attention else ""
+
+
+def _recommended_operator_work(
+    attention: list[dict[str, str | int]], proposal_pending: int | None, ready_to_execute: int | None
+) -> dict[str, str] | None:
+    """The operator's own work first (phaze-yic78): review what waits, then execute what is ready, with the incidents as one line.
+
+    An incident still wins where it stops the step: Execute with no file server to send to is not the next step.
+    """
+    if proposal_pending:
+        return {
+            "title": f"Review {format_count(proposal_pending)} proposed changes",
+            "detail": f"{count_noun(proposal_pending, 'proposal', verbs=('awaits', 'await'))} an operator decision.{_also_incidents(attention)}",
+            "href": "/s/rename",
+            "action": open_label("rename"),
+            "tone": "attention",
+        }
+    blocks_execute = any(item.get("id") in _EXECUTE_BLOCKING_INCIDENTS for item in attention)
+    if ready_to_execute and not blocks_execute:
+        return {
+            "title": f"Execute {format_count(ready_to_execute)} approved changes",
+            "detail": f"{count_noun(ready_to_execute, 'approved proposal', verbs=('is', 'are'))} ready to apply.{_also_incidents(attention)}",
+            "href": "/s/apply",
+            "action": open_label("apply"),
+            "tone": "attention",
+        }
+    return None
+
+
 def _recommended_when_attention_or_empty(attention: list[dict[str, str | int]], total_files: int | None) -> dict[str, str] | None:
     """Point to the sole incident list, or offer the empty-collection prompt -- else ``None``.
 
@@ -644,16 +691,31 @@ def _derive_recommended_action(
     proposal_pending: int,
     proposal_approved: int,
     stage_paused: dict[str, bool],
+    *,
+    registered_fileservers: int | None = None,
+    revoked_fileservers: int | None = None,
+    ready_to_execute: int | None = None,
 ) -> dict[str, str]:
-    """Pick the single "what to do next" card -- first match wins, same priority order as
-    the original elif chain: an attention item or empty collection, then an actionable or
-    paused stage, then the pipeline-order fallback.
+    """Pick the single "what to do next" card -- first match wins: no registered file server, then the operator's own work
+    (review, execute), then an attention item or empty collection, then an actionable or paused stage, then the
+    pipeline-order fallback.
     """
+    if registered_fileservers == 0:
+        title, detail = register_file_server_words(revoked=revoked_fileservers or 0)
+        return {
+            "title": title,
+            "detail": detail,
+            "command": ADD_FILE_SERVER_COMMAND,
+            "href": "/s/agents",
+            "action": open_label("agents"),
+            "tone": "attention",
+        }
     metadata = stage_progress["metadata"]
     analyze = stage_progress["analyze"]
     proposals = stage_progress["proposals"]
     return (
-        _recommended_when_attention_or_empty(attention, total_files)
+        _recommended_operator_work(attention, proposal_pending, ready_to_execute)
+        or _recommended_when_attention_or_empty(attention, total_files)
         or _recommended_when_stage_actionable(metadata, analyze, stage_paused)
         or _recommended_default(metadata, analyze, proposals, proposal_pending, proposal_approved)
     )
@@ -677,13 +739,23 @@ def _derive_summary_overview(stage_progress: dict[str, dict[str, int | None]], i
     failures = _summary_failure_totals(metadata, analyze, inputs.orphan_counts)
     attention = _build_attention_items(metadata, analyze, failures, inputs)
     recommended = _derive_recommended_action(
-        attention, total_files, stage_progress, inputs.proposal_pending, inputs.proposal_approved, inputs.stage_paused
+        attention,
+        total_files,
+        stage_progress,
+        inputs.proposal_pending,
+        inputs.proposal_approved,
+        inputs.stage_paused,
+        registered_fileservers=inputs.registered_fileservers,
+        revoked_fileservers=inputs.revoked_fileservers,
+        ready_to_execute=inputs.ready_to_execute,
     )
     return {
         "total_files": total_files,
         "resolved_enrichment": inputs.enriched_count,
         "proposal_pending": values.pending_rows,
         "proposal_approved": values.approved_rows,
+        "ready_to_execute": inputs.ready_to_execute,
+        "needs_file_server": inputs.registered_fileservers == 0,
         "flow": flow,
         "flow_counts": flow_counts(values),
         "flow_edges": _build_flow_edges(values),
@@ -699,6 +771,17 @@ def _derive_summary_overview(stage_progress: dict[str, dict[str, int | None]], i
         "is_partially_configured": inputs.active_fileservers == 0,
         "is_degraded": bool(attention),
     }
+
+
+def _cached_ready_to_execute() -> int | None:
+    """Execute's own ready count, the number the rail already shows (phaze-yic78); ``None`` until it has been measured.
+
+    ``services/pipeline/review_counts.py`` computes it off-request every few seconds with ``count_ready`` -- the rule the Execute
+    preflight's total is held equal to (``test_the_rail_ready_count_is_exactly_what_the_execute_page_will_run``) -- so reading it
+    here costs nothing and cannot disagree with Execute. Summary itself does not refresh: it shows the figure as of render.
+    """
+    counts = get_cached_review_counts()
+    return int(counts["executeReady"]) if counts["reviewCountsKnown"] else None
 
 
 async def _get_summary_aggregates(session: AsyncSession) -> dict[str, int | None]:
@@ -731,19 +814,23 @@ async def _get_summary_aggregates(session: AsyncSession) -> dict[str, int | None
     active_fileservers = (
         select(func.count(Agent.id)).where(Agent.kind == "fileserver", Agent.revoked_at.is_(None), Agent.last_seen_at.is_not(None)).scalar_subquery()
     )
+    registered_fileservers = select(func.count(Agent.id)).where(Agent.kind == "fileserver", Agent.revoked_at.is_(None)).scalar_subquery()
+    revoked_fileservers = select(func.count(Agent.id)).where(Agent.kind == "fileserver", Agent.revoked_at.is_not(None)).scalar_subquery()
     try:
         async with session.begin_nested():
-            row = (await session.execute(select(enriched, active_fileservers))).one()
+            row = (await session.execute(select(enriched, active_fileservers, registered_fileservers, revoked_fileservers))).one()
     except Exception:
         # Broad by design: this is a single aggregate SELECT feeding the Summary overview's
         # "enriched" / "active file-servers" tiles. ANY failure here (driver error, pool
         # exhaustion, transient network blip) degrades to None-valued tiles rather than 500
         # the whole overview render -- the same degrade-safe contract every other Summary
         # source in _build_summary_context follows.
-        return {"enriched": None, "active_fileservers": None}
+        return {"enriched": None, "active_fileservers": None, "registered_fileservers": None, "revoked_fileservers": None}
     return {
         "enriched": int(row[0] or 0),
         "active_fileservers": int(row[1] or 0),
+        "registered_fileservers": int(row[2] or 0),
+        "revoked_fileservers": int(row[3] or 0),
     }
 
 
@@ -816,7 +903,10 @@ async def _read_summary_context(app_state: Any, session: AsyncSession) -> dict[s
             _read_in_own_session(
                 fanout,
                 _get_summary_aggregates,
-                cast("dict[str, int | None]", {"enriched": None, "active_fileservers": None}),
+                cast(
+                    "dict[str, int | None]",
+                    {"enriched": None, "active_fileservers": None, "registered_fileservers": None, "revoked_fileservers": None},
+                ),
             ),
             _read_in_own_session(fanout, lambda own_session: get_analysis_live_count(own_session, app_state), None),
             _read_in_own_session(
@@ -830,6 +920,7 @@ async def _read_summary_context(app_state: Any, session: AsyncSession) -> dict[s
     lanes = await _read_in_own_session(
         fanout, lambda own_session: get_backend_lane_snapshot(own_session, app_state), cast("list[dict[str, Any]]", [])
     )
+    blocked_agents = await _read_in_own_session(fanout, get_agents_holding_unsendable_work, cast("list[PreflightUpgradeAgent]", []))
     inputs = SummaryOverviewInputs(
         proposal_pending=proposal_stats.pending,
         proposal_approved=proposal_stats.approved,
@@ -847,6 +938,10 @@ async def _read_summary_context(app_state: Any, session: AsyncSession) -> dict[s
         analyses_lifetime=analysis_activity["lifetime"],
         lanes=lanes,
         flow_read_failures=flow_read_failures,
+        registered_fileservers=aggregates.get("registered_fileservers"),
+        revoked_fileservers=aggregates.get("revoked_fileservers"),
+        blocked_agents=blocked_agents,
+        ready_to_execute=_cached_ready_to_execute(),
     )
     overview = _derive_summary_overview(stage_progress, inputs)
     overview["attention_known"] = (

@@ -744,12 +744,14 @@ async def test_kind_column_header_present(smoke: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_empty_state(empty_smoke: AsyncClient) -> None:
-    """Empty agents table renders the UI-SPEC §Empty State LOCKED copy."""
+    """Empty agents table says to register a file server (phaze-yic78 replaced the old "provision a token via psql" copy)."""
     response = await empty_smoke.get("/admin/agents/_table")
     assert response.status_code == 200
     body = response.text
-    assert "No agents registered yet" in body
+    assert "Register a file server" in body
+    assert "phaze agents add" in body
     assert "just up-agent" in body
+    assert "psql" not in body
     # The polling cadence is still emitted on the empty-state section.
     assert 'hx-trigger="every 5s"' in body
 
@@ -1736,5 +1738,5 @@ async def test_no_rows_branch_still_carries_detail_row_id(empty_smoke: AsyncClie
     detail row — the carrier rides in the hidden fallback table the no-rows branch emits.
     """
     body = (await empty_smoke.get("/admin/agents/_table", params={"clane": "vanished-lane"})).text
-    assert "No agents registered yet" in body
+    assert "Register a file server" in body
     assert '<tr id="compute-lane-detail-row-vanished-lane" hx-preserve></tr>' in body

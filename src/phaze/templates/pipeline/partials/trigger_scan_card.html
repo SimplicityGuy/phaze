@@ -19,6 +19,13 @@
          class="border border-gray-200 dark:border-phaze-border rounded-lg p-4 space-y-4">
     {# phaze-gmh3f: a SUB-heading. The section it sits in is already headed by Discover's "SCAN FILES" eyebrow, so this is no longer an 18px bold h2 competing with it. #}
     <h3 id="trigger-scan-heading" class="text-sm font-semibold text-gray-900 dark:text-gray-100">Trigger Scan</h3>
+    {# phaze-yic78: with no registered file server there is nothing to scan from, so the card says so and shows the one step, never a live Start Scan over an empty list. #}
+    {% if not agents %}
+    {% set _words = register_file_server_words() %}
+    <p class="text-sm font-semibold text-gray-900 dark:text-gray-100">{{ _words[0] }}</p>
+    <p class="text-sm text-muted ">{{ _words[1] }}</p>
+    {% with command = add_file_server_command %}{% include "admin/partials/_add_file_server_command.html" %}{% endwith %}
+    {% else %}
     <p class="text-sm text-muted ">
         Walk a directory on a registered agent and ingest discovered files.
     </p>
@@ -62,5 +69,6 @@
             <span id="scan-submit-spinner" class="htmx-indicator ml-2 text-sm text-muted ">Enqueuing…</span>
         </div>
     </form>
+    {% endif %}
     <div id="scan-submit-result" aria-live="polite"></div>
 </section>
