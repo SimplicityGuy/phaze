@@ -90,7 +90,7 @@
 {% set _sec = ui.btn('secondary', 'sm') ~ _touch %}
 {% set _tag_approval = row_id_prefix == 'tagwrite-row' %}
 <div id="{{ row_id_prefix }}-{{ pid }}"
-     data-review-row data-review-file="{{ file }}" tabindex="-1"
+     data-review-row data-review-file="{{ file }}" tabindex="-1"{% if focus_row | default(false) %} x-init="$nextTick(() => $el.focus({ preventScroll: true }))"{% endif %}
      class="scroll-mt-12 px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
      x-data='{ editing:false, proposalError:null, fieldErrors:{}, proposalRefused(event) {
         {# phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence. phaze-ijym2: a refused Save also names its fields (`fields.filename` / `fields.folder`); those sentences go beside their inputs, which keep what was typed (htmx swaps nothing on a 4xx), instead of into the row-level line. #}
@@ -164,6 +164,7 @@
                verb here is a no-op for them and the fix for the tag facet. #}
             <button type="button" data-review-action="undo" hx-{{ undo_method|default('patch') }}="{{ undo_url }}" {% if not _tag_approval %}hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}'{% endif %} hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _sec }}">UNDO</button>
             {% endif %}
+            {% if row_state == 'failed' and review_again_url is defined and review_again_url %}{% include "pipeline/partials/_review_again_button.html" %}{% endif %}
         </div>
         {% else %}
         {# Pending action cluster -- Alpine LOCAL island (x-data above); swaps to Save edit / Discard while editing.
@@ -289,6 +290,7 @@
     {# phaze-5xnfk: the proposer's reason is evidence FOR the change, so it is plain text labelled Why, never a Warning. #}
     <p data-row-reason class="mt-2 text-xs text-gray-700 dark:text-gray-300"><span class="font-semibold">Why:</span> {{ reason }}</p>
     {% endif %}
+    {% include "pipeline/partials/_attempt_notes.html" %}
     {% if extension_change is defined and extension_change %}
     <p data-extension-change class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"><span class="font-semibold">Extension changes:</span> <code>{{ extension_change[0] or "none" }}</code> &rarr; <code>{{ extension_change[1] or "none" }}</code></p>
     {% endif %}

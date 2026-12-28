@@ -198,7 +198,11 @@ _ADDED_SINCE_PRE_REFACTOR = {
     "extension_change",
     "destination_display",
     "scan_root",
-}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg; phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root
+    "last_failure",
+    "moved_to",
+    "attempt_notice",
+    "move_edit",
+}  # violations: phaze-vecbf; llm_model: phaze-qe6dp (Propose rows only); set_aside: phaze-lolyg; phaze-5xnfk: reason, extension_change, destination_display; phaze-ijym2: scan_root; phaze-gj5rw: last_failure, moved_to, attempt_notice, move_edit
 
 
 def _rekey(rows: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -254,6 +258,8 @@ async def test_changes_review_page_parity(
     assert all(row["other_warnings"] == ["No destination change; the file will be renamed in its current directory."] for row in new_page.rows)
     # phaze-vecbf: every seeded destination is valid, so no row carries a violation.
     assert all(row["violations"] == [] for row in new_page.rows)
+    # phaze-gj5rw: no seeded row has an attempt on record, so the additive attempt keys are None on every row.
+    assert all((row["last_failure"], row["moved_to"], row["attempt_notice"], row["move_edit"]) == (None,) * 4 for row in new_page.rows)
     # phaze-mt925: an executed row's bucket is now "executed", where the pre-refactor module filed it under "approved".
     new_rows = [{**row, "status": "approved" if row["status"] == "executed" else row["status"]} for row in _strip_added(new_page.rows)]
     assert _rekey(old_page.rows) == new_rows

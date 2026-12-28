@@ -455,6 +455,7 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
         confidence=0.95,
         status=status.value,
         reason=None,
+        context_used=None,
         updated_at=SimpleNamespace(isoformat=lambda: "2026-12-15T00:00:00+00:00"),
     )
     row = _build_changes_review_row(proposal, set(), lambda _p: "digest")  # type: ignore[arg-type]

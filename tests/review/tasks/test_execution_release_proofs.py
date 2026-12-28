@@ -26,6 +26,7 @@ from phaze.schemas.agent_proposals import RECOVERED_MOVE_OPERATION
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services import execution_cancel
 from phaze.services.execution_evidence import harvest_commit_flags
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution
 from tests._saq_jobs_seed import seed_job
 from tests.review.tasks._execution_contract_scenarios import _make_job_mock
@@ -252,4 +253,4 @@ async def test_the_same_bytes_put_at_the_destination_by_someone_else_write_no_fl
     assert f"moved:{first}" not in job.meta
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value
-    assert str(dst) in (row.reason or "")
+    assert str(dst) in (last_failure_text(row) or "")

@@ -28,6 +28,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.agent_client import PhazeAgentClient
 from phaze.services.execution_cancel import cancel_batch, reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution, execution_filesystem
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._saq_jobs_seed import create_saq_jobs
@@ -275,7 +276,7 @@ async def test_a_move_killed_between_publish_and_marker_ends_failed_with_both_co
     assert result["status"] == "completed_with_errors"
     rows = await _rows(session)
     assert rows[first].status == ProposalStatus.FAILED.value
-    assert "destination already exists, refusing to overwrite" in (rows[first].reason or "")
+    assert "destination already exists, refusing to overwrite" in (last_failure_text(rows[first]) or "")
     assert sorted(row.status for row in rows.values()) == ["executed", "executed", "failed"]
     letter = rows[first].proposed_filename.removeprefix("clean_").removesuffix(".mp3")
     source, published = tmp_path / "incoming" / f"messy_{letter}.mp3", tmp_path / "Clean" / f"clean_{letter}.mp3"

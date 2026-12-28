@@ -133,6 +133,13 @@ A second delivery of a finished job asks again for every proposal. The agent com
 constant and skips such a proposal: nothing moved, nothing counted, no audit row. Any other 409 is a refusal.
 """
 
+MISSING_SOURCE_PHRASE = "the source is missing"
+"""Words every agent failure for a proposal whose source was already gone carries (``tasks/execution._settle_missing_source``).
+
+The controller reads them (``services.proposal_review_again.attempt_evidence``) to tell the operator, on a row reviewed
+again, that the file may already be at its destination. One constant, so the two sides cannot drift apart.
+"""
+
 RECOVERED_MOVE_OPERATION = "move (recovered)"
 """``ExecutionLog.operation`` of a row the CONTROLLER wrote from an agent's commit flag (phaze-7c4gr).
 

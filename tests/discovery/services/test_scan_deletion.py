@@ -46,7 +46,13 @@ from phaze.models.scheduling_ledger import SchedulingLedger
 from phaze.models.stage_skip import StageSkip
 from phaze.models.tag_write_log import TagWriteLog
 from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
-from phaze.services.scan_deletion import RetentionBlockedError, delete_file_cascade, delete_scan_cascade
+from phaze.services.scan_deletion import (
+    RetentionBlockedError,
+    delete_file_cascade,
+    delete_scan_cascade,
+    retention_blockers,
+    scope_retention_blockers,
+)
 
 
 if TYPE_CHECKING:
@@ -70,7 +76,10 @@ _EXPECTED_COUNTS = {
     "tracklist_tracks": 1,
     "tracklist_versions": 1,
     "tracklists": 1,
-    "execution_log": 1,
+    # phaze-gj5rw: 0. A pending proposal with audit-log rows is a failed rename sent back to review, which REFUSES a
+    # scan delete (``reviewed_again``), so the default graph carries none. The step that deletes them is exercised by
+    # ``test_the_quarantine_delete_still_removes_audit_rows_before_their_proposal`` (``audited=True``).
+    "execution_log": 0,
     "proposals": 1,
     "analysis": 1,
     "metadata": 1,
@@ -118,15 +127,17 @@ def _make_file(batch_id: uuid.UUID | None, suffix: str, file_type: str = "mp3") 
     )
 
 
-async def _seed_full_graph(session: AsyncSession, *, applied: bool = False) -> uuid.UUID:
+async def _seed_full_graph(session: AsyncSession, *, applied: bool = False, audited: bool = False) -> uuid.UUID:
     """Seed one batch with the full descendant FK graph; return the batch id.
 
     ``applied=True`` adds a tag_write_log row, which is operator-applied work: a scan delete over it is
     refused (phaze-brsc4). The default seeds machine-derived state only, which a scan delete discards.
+    ``audited=True`` gives the pending proposal an execution_log row: a failed rename sent back to review
+    (phaze-gj5rw), which a scan delete refuses too.
 
     Builds: 1 ScanBatch -> 2 files (media + companion). The media file carries
     metadata + analysis + tag_write_log + a proposal (which
-    carries an execution_log) + a tracklist -> version -> track -> discogs_link.
+    carries an execution_log when ``audited``) + a tracklist -> version -> track -> discogs_link.
     The two files are joined by one file_companions row.
     """
     batch = ScanBatch(
@@ -189,17 +200,18 @@ async def _seed_full_graph(session: AsyncSession, *, applied: bool = False) -> u
     proposal = RenameProposal(id=uuid.uuid4(), file_id=media.id, proposed_filename="better.mp3")
     session.add(proposal)
     await session.flush()
-    session.add(
-        ExecutionLog(
-            id=uuid.uuid4(),
-            proposal_id=proposal.id,
-            operation="move",
-            source_path=media.original_path,
-            destination_path="/data/music/better.mp3",
-            sha256_verified=True,
-            status="completed",
+    if audited:
+        session.add(
+            ExecutionLog(
+                id=uuid.uuid4(),
+                proposal_id=proposal.id,
+                operation="move",
+                source_path=media.original_path,
+                destination_path="/data/music/better.mp3",
+                sha256_verified=True,
+                status="completed",
+            )
         )
-    )
 
     tracklist = Tracklist(
         id=uuid.uuid4(),
@@ -734,3 +746,72 @@ async def test_file_cascade_allow_retained_deletes_for_an_already_moved_file(ses
 
     assert counts["files"] == 1
     assert counts["proposals"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logged", [True, False])
+@pytest.mark.parametrize("status", [s.value for s in ProposalStatus])
+async def test_a_failed_rename_sent_back_to_review_blocks_as_it_did_while_failed(session: AsyncSession, status: str, logged: bool) -> None:
+    """phaze-gj5rw (review R1 F2): what a scan delete does with a file whose proposal has audit-log rows.
+
+    Before this bead every such proposal was non-pending (a row gets audit rows only once it is dispatched), so it
+    blocked by its own status. Review again is the one way a PENDING row keeps them, and it blocks the same way, as
+    ``reviewed_again``. Every other status, with or without audit rows, blocks exactly as before; a pending row
+    without audit rows still goes with the scan.
+    """
+    batch, record = await _batch_with_one_file(session)
+    proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+    session.add(proposal)
+    await session.flush()
+    if logged:
+        session.add(
+            ExecutionLog(
+                id=uuid.uuid4(),
+                proposal_id=proposal.id,
+                operation="move",
+                source_path=record.original_path,
+                destination_path="better.mp3",
+                sha256_verified=False,
+                status="failed",
+                error_message="copy: destination already exists, refusing to overwrite",
+            )
+        )
+        await session.flush()
+    expected = (
+        {"reviewed_again": 1}
+        if status == ProposalStatus.PENDING.value and logged
+        else {}
+        if status == ProposalStatus.PENDING.value
+        else {f"proposal:{status}": 1}
+    )
+
+    assert await scope_retention_blockers(session, FileRecord.batch_id == batch.id) == expected
+    assert await retention_blockers(session, record, content_changed=True, retiring=True) == list(expected)
+    if expected:
+        before = await _snapshot(session)
+        with pytest.raises(RetentionBlockedError) as excinfo:
+            await delete_scan_cascade(session, batch.id)
+        assert excinfo.value.blockers == expected
+        assert await _snapshot(session) == before
+    else:
+        counts = await delete_scan_cascade(session, batch.id)
+        assert counts["proposals"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_quarantine_delete_still_removes_audit_rows_before_their_proposal(session: AsyncSession) -> None:
+    """phaze-gj5rw: the cascade's execution_log step, now reachable only where a retained file is deleted on purpose.
+
+    A scan delete refuses the audited graph; ``delete_file_cascade(allow_retained=True)`` (junk quarantine) deletes
+    it, audit rows first, so a dropped step would fail here on the proposals foreign key instead of passing silently.
+    """
+    batch_id = await _seed_full_graph(session, audited=True)
+    with pytest.raises(RetentionBlockedError) as excinfo:
+        await delete_scan_cascade(session, batch_id)
+    assert excinfo.value.blockers == {"reviewed_again": 1}
+    media_id = (await session.execute(select(FileRecord.id).where(FileRecord.batch_id == batch_id, FileRecord.file_type == "mp3"))).scalar_one()
+
+    counts = await delete_file_cascade(session, media_id, allow_retained=True)
+
+    assert (counts["execution_log"], counts["proposals"], counts["files"]) == (1, 1, 1)
+    assert await _count(session, ExecutionLog) == 0

@@ -41,6 +41,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
 from phaze.services.execution_cancel import reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._saq_jobs_seed import create_saq_jobs, seed_job
@@ -359,8 +360,8 @@ async def test_another_file_with_the_same_bytes_at_the_destination_is_never_adop
     assert (counters["completed"], counters["failed"]) == ("2", "1")
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value
-    assert str(destination) in (row.reason or "")
-    assert "no record that this proposal moved it there" in (row.reason or "")
+    assert str(destination) in (last_failure_text(row) or "")
+    assert "no record that this proposal moved it there" in (last_failure_text(row) or "")
     files = {f.id: f for f in await _files(session)}
     other = files[other_before[0]]
     assert (other.id, other.current_path, other.original_path, other.sha256_hash) == other_before, "the other file's row is untouched"
@@ -385,9 +386,9 @@ async def test_a_missing_source_with_nothing_at_the_destination_fails_with_a_cle
     assert (counters["failed"], counters.get("copied")) == ("1", "2"), "a failure at step copy implies no copy"
     row = (await _proposals(session))[target.id]
     assert row.status == ProposalStatus.FAILED.value
-    assert row.reason is not None
-    assert row.reason.startswith("copy: the source is missing and nothing is at the destination ")
-    assert row.reason.endswith(f"/Clean/clean_{letter}.mp3; nothing was moved.")
+    assert last_failure_text(row) is not None
+    assert (last_failure_text(row) or "").startswith("copy: the source is missing and nothing is at the destination ")
+    assert (last_failure_text(row) or "").endswith(f"/Clean/clean_{letter}.mp3; nothing was moved.")
     assert await _logs(session, target.id) == [("failed", "move")]
 
 
@@ -452,7 +453,7 @@ async def test_an_agent_without_this_bead_ends_failed_as_before(
     assert result["error_count"] == 1, "no fail-closed job: the claim gave a verdict"
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value, "without the evidence the move is not adopted, as before"
-    assert not (row.reason or "").startswith("claim:")
+    assert not (last_failure_text(row) or "").startswith("claim:")
 
 
 def test_the_seeded_dead_job_blob_is_the_shape_saq_stores(tmp_path: Path) -> None:
@@ -549,7 +550,9 @@ async def test_a_proven_move_whose_destination_now_holds_other_bytes_is_not_adop
     assert result["error_count"] == 1
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value
-    assert (row.reason or "").startswith(f"verify: the source is missing and {destination} holds different content from this file (sha256 ")
+    assert (last_failure_text(row) or "").startswith(
+        f"verify: the source is missing and {destination} holds different content from this file (sha256 "
+    )
     assert destination.read_bytes() == b"something else entirely"
 
 

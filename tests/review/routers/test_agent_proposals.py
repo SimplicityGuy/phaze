@@ -16,6 +16,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import agent_proposals
+from phaze.services.proposal_review_again import EXECUTION_FAILURE_KEY, last_failure_text, model_reason
 
 
 if TYPE_CHECKING:
@@ -304,9 +305,44 @@ async def test_failed_error_message_with_nul_is_sanitized_not_500(session: Async
     session.expire_all()
     p = (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
     assert p.status == ProposalStatus.FAILED.value
-    assert p.reason is not None
-    assert "\x00" not in p.reason
-    assert p.reason == "move failed: binary tool output"
+    # phaze-gj5rw: the error goes under its own key; ``reason`` stays the model's "Why".
+    assert last_failure_text(p) == "move failed: binary tool output"
+    assert p.context_used == {EXECUTION_FAILURE_KEY: {"error": "move failed: binary tool output"}}
+    assert p.reason is None
     # The joint update was NOT rolled back by the sanitize fix -- proposal + file both landed.
     f = (await session.execute(select(FileRecord).where(FileRecord.id == file_id))).scalar_one()
     assert f is not None
+
+
+async def test_a_failure_report_keeps_the_models_reason_even_when_the_row_fails_twice(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str]
+) -> None:
+    """phaze-gj5rw (review R1 F2): the error used to overwrite ``reason``, so the model's words were lost and a row reviewed
+    again showed the error as its "Why". Now the error has its own key, and the first model reason survives a second failure."""
+    agent, raw_token = seed_test_agent
+    _file_id, proposal_id = await _seed_file_and_proposal(session, agent.id)
+    row = await session.get(RenameProposal, proposal_id)
+    assert row is not None
+    row.reason = "The folder names the event."
+    row.context_used = {"artist": "Artist"}
+    await session.commit()
+    async with _make_client(session, raw_token) as ac:
+        first = await ac.patch(
+            f"/api/internal/agent/proposals/{proposal_id}/state", json={"proposal_state": "failed", "error_message": "copy: first"}
+        )
+    assert first.status_code == 200, first.text
+    # Reviewed again and dispatched again (a test shortcut for the state the revived row reaches), then it fails once more.
+    row = await session.get(RenameProposal, proposal_id, populate_existing=True)
+    assert row is not None
+    row.status = ProposalStatus.EXECUTING.value
+    await session.commit()
+    async with _make_client(session, raw_token) as ac:
+        second = await ac.patch(
+            f"/api/internal/agent/proposals/{proposal_id}/state", json={"proposal_state": "failed", "error_message": "copy: second"}
+        )
+    assert second.status_code == 200, second.text
+    session.expire_all()
+    p = (await session.execute(select(RenameProposal).where(RenameProposal.id == proposal_id))).scalar_one()
+    assert (p.reason, model_reason(p)) == ("The folder names the event.", "The folder names the event.")
+    assert last_failure_text(p) == "copy: second"
+    assert p.context_used == {"artist": "Artist", EXECUTION_FAILURE_KEY: {"error": "copy: second"}}
