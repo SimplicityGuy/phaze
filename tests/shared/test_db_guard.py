@@ -124,10 +124,10 @@ def test_explicit_harness_port_is_honoured_without_changing_the_live_session(por
     monkeypatch.delenv("PHAZE_QUEUE_URL", raising=False)
     guard = _load_guard()
 
-    assert guard["DEFAULT_TEST_DATABASE_URL"] == f"postgresql+asyncpg://phaze:phaze@localhost:{port}/phaze_test"
+    assert guard["DEFAULT_TEST_DATABASE_URL"] == f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{port}/phaze_test"
     assert guard["integration_dsns"]() == (
-        f"postgresql://phaze:phaze@localhost:{port}/phaze_test",
-        f"postgresql+asyncpg://phaze:phaze@localhost:{port}/phaze_test",
+        f"postgresql://phaze:phaze@127.0.0.1:{port}/phaze_test",
+        f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{port}/phaze_test",
     )
 
 

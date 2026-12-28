@@ -255,9 +255,9 @@ constructing the DSN from `<name>` yourself — they agree only when `<name>` ha
 Export **all three**:
 
 ```bash
-export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_<derived>_test"
-export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_<derived>_migrations_test"
-export PHAZE_REDIS_URL="redis://localhost:6380/<index>"
+export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_<derived>_test"
+export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_<derived>_migrations_test"
+export PHAZE_REDIS_URL="redis://127.0.0.1:6380/<index>"
 ```
 
 Exporting only the first is the common mistake: Redis stays shared and one seat's fixture sweep

@@ -116,6 +116,6 @@ redis_db="$(bash "${script_dir}/redis-seat-registry.sh" allocate \
   --origin "$origin")"
 
 # The three exports, and nothing else, on stdout.
-echo "export TEST_DATABASE_URL=\"postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/${main_db}\""
-echo "export MIGRATIONS_TEST_DATABASE_URL=\"postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/${migrations_db}\""
-echo "export PHAZE_REDIS_URL=\"redis://localhost:${redis_port}/${redis_db}\""
+echo "export TEST_DATABASE_URL=\"postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/${main_db}\""
+echo "export MIGRATIONS_TEST_DATABASE_URL=\"postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/${migrations_db}\""
+echo "export PHAZE_REDIS_URL=\"redis://127.0.0.1:${redis_port}/${redis_db}\""

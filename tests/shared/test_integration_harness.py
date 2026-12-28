@@ -238,7 +238,7 @@ def test_dedicated_redis_db_zero_cannot_be_shared_between_runs() -> None:
     source = HARNESS.read_text(encoding="utf-8")
 
     assert '-p "$valkey_publish" "$valkey_image"' in source
-    assert 'PHAZE_REDIS_URL="redis://localhost:${valkey_port}/0"' in source
+    assert 'PHAZE_REDIS_URL="redis://127.0.0.1:${valkey_port}/0"' in source
     assert "every run owns a separate Valkey container" in source
 
 

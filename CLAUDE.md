@@ -239,7 +239,7 @@ echo "WAITED_SEC=$waited"   # into the gate log, before the gate
 - **Port 5433, never 5432.** 5433 is the ephemeral harness; 5432 is the developer's own database, and
   the fixtures create and drop schema — a default pointing there is a live-data-loss shape.
 
-Unset defaults to `postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_test`. Every run prints its
+Unset defaults to `postgresql+asyncpg://phaze:phaze@127.0.0.1:5433/phaze_test`. Every run prints its
 resolved target in the pytest header — **check it before trusting a green run**. `exclusive` means
 this process holds the session lock; `unlocked (…)` has three causes (Postgres unreachable at session
 start, `PHAZE_TEST_DB_ALLOW_SHARED=1`, or `--collect-only`), and in the first two the run is not

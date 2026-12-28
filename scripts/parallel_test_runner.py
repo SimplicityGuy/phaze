@@ -40,8 +40,10 @@ _EXPORT_RE = re.compile(r'^export ([A-Z_]+)="([^"]+)"$')
 # seat. Only a triplet of exactly this shape can be a local harness seat worth splitting into
 # lanes; anything else -- CI's 5432 service container, the shared `phaze_test`, a hand-built DSN --
 # is an explicit environment contract and stays verbatim.
-_LOCAL_SEAT_DSN_RE = re.compile(r"postgresql\+asyncpg://phaze:phaze@localhost:(?P<port>[0-9]+)/phaze_(?P<seat>[a-z][a-z0-9_]*)_test")
-_LOCAL_SEAT_REDIS_RE = re.compile(r"redis://localhost:(?P<port>[0-9]+)/(?P<index>[1-9][0-9]*)")
+_LOCAL_SEAT_DSN_RE = re.compile(
+    r"postgresql\+asyncpg://phaze:phaze@(?P<host>localhost|127\.0\.0\.1):(?P<port>[0-9]+)/phaze_(?P<seat>[a-z][a-z0-9_]*)_test"
+)
+_LOCAL_SEAT_REDIS_RE = re.compile(r"redis://(?P<host>localhost|127\.0\.0\.1):(?P<port>[0-9]+)/(?P<index>[1-9][0-9]*)")
 _VALKEY_EXHAUSTED_MARKER = "allocatable Valkey logical DBs"
 CALLER_SEAT_DECLINED = 3
 CALLER_SEAT_FATAL = 5
@@ -145,14 +147,16 @@ def classify_caller_seat(environ: Mapping[str, str], *, pg_port: str, redis_port
         return CallerSeatVerdict(None, f"the caller's triplet is incomplete ({', '.join(missing)} unset)")
     main = _LOCAL_SEAT_DSN_RE.fullmatch(environ["TEST_DATABASE_URL"])
     if main is None or main["port"] != pg_port:
-        return CallerSeatVerdict(None, f"TEST_DATABASE_URL is not a `just provision-test-db-seat` seat database on localhost:{pg_port}")
+        return CallerSeatVerdict(
+            None, f"TEST_DATABASE_URL is not a `just provision-test-db-seat` seat database on 127.0.0.1:{pg_port} (or localhost)"
+        )
     seat_id = main["seat"]
-    migrations = f"postgresql+asyncpg://phaze:phaze@localhost:{pg_port}/phaze_{seat_id}_migrations_test"
+    migrations = f"postgresql+asyncpg://phaze:phaze@{main['host']}:{pg_port}/phaze_{seat_id}_migrations_test"
     if environ["MIGRATIONS_TEST_DATABASE_URL"] != migrations:
         return CallerSeatVerdict(None, f"MIGRATIONS_TEST_DATABASE_URL is not the migrations database of seat {seat_id!r}")
     redis = _LOCAL_SEAT_REDIS_RE.fullmatch(environ["PHAZE_REDIS_URL"])
     if redis is None or redis["port"] != redis_port:
-        return CallerSeatVerdict(None, f"PHAZE_REDIS_URL is not a seat's logical DB on localhost:{redis_port}")
+        return CallerSeatVerdict(None, f"PHAZE_REDIS_URL is not a seat's logical DB on 127.0.0.1:{redis_port} (or localhost)")
     remedy = "Re-run `just provision-test-db-seat <your seat name>` and re-export the three lines it prints."
     try:
         registered = seat_index(seat_id)
