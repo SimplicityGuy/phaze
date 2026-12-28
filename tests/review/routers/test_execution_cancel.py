@@ -11,11 +11,13 @@ doubles -- the abort's real behaviour against a real PostgresQueue is pinned in
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 import uuid
 
+from bs4 import BeautifulSoup
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import update
@@ -141,7 +143,13 @@ async def test_an_htmx_cancel_sends_the_operator_back_to_a_fresh_apply_workspace
     response = await client.post(f"/execution/batches/{batch_id}/cancel", headers={"HX-Request": "true"})
 
     assert response.status_code == 200
-    assert response.headers["HX-Location"] == '{"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML"}'
+    assert json.loads(response.headers["HX-Location"]) == {
+        "path": "/s/apply",
+        "target": "#stage-workspace",
+        "swap": "innerHTML",
+        "push": "false",
+        "values": {"cancel": "cancelled"},
+    }
 
 
 async def test_cancel_needs_same_origin_evidence(session: AsyncSession, redis_client: redis_async.Redis) -> None:
@@ -191,13 +199,95 @@ async def test_cancel_is_idempotent_and_never_releases_a_newer_batchs_lock(
     again = await client.post(f"/execution/batches/{batch_id}/cancel")
 
     assert again.status_code == 200
-    assert "0 proposals returned to Approved" in again.text
+    # phaze-kpvij (review R1 F7): a batch that had already ended is not reported as cancelled.
+    assert "This batch had already finished" in again.text
+    assert "Nothing was cancelled." in again.text
+    assert "Batch cancelled" not in again.text
     assert "A new batch can be started now" not in again.text
     assert await redis_client.get(ACTIVE_DISPATCH_KEY) == newer, "the newer batch keeps its lock"
     assert await redis_client.hget(f"exec:{newer}", "status") == "running"
     unknown = await client.post(f"/execution/batches/{uuid.uuid4()}/cancel")
     assert unknown.status_code == 200
     assert await redis_client.get(ACTIVE_DISPATCH_KEY) == newer
+
+
+async def _cancel_location_values(client: AsyncClient, batch_id: str) -> dict[str, str]:
+    response = await client.post(f"/execution/batches/{batch_id}/cancel", headers={"HX-Request": "true"})
+    assert response.status_code == 200, response.text
+    return dict(json.loads(response.headers["HX-Location"])["values"])
+
+
+async def _cancel_notice(client: AsyncClient, values: dict[str, str]) -> str | None:
+    """The Apply workspace's cancel notice, as the operator reads it, for the values a cancel sent."""
+    soup = BeautifulSoup((await client.get("/s/apply", params=values, headers={"HX-Request": "true"})).text, "html.parser")
+    notice = soup.select_one("#apply-cancel-result")
+    return None if notice is None else " ".join(notice.get_text(" ").split())
+
+
+async def test_cancel_on_a_finished_batch_says_it_had_already_finished_and_cancelled_nothing(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis, aborted: list[str]
+) -> None:
+    """phaze-kpvij (review R1 F7): nothing marked, nothing released, nothing moving -- so nothing was cancelled, and the page says so."""
+    client, _enqueue = app_client
+    await _agent(session)
+    proposal = await _proposal(session)
+    batch_id = await _start(client, session, redis_client)
+    await session.execute(update(RenameProposal).where(RenameProposal.id == proposal.id).values(status=ProposalStatus.EXECUTED.value))
+    await session.commit()
+    await redis_client.hset(f"exec:{batch_id}", mapping={"status": "complete", "completed": "1"})
+    await redis_client.delete(ACTIVE_DISPATCH_KEY)
+
+    plain = await client.post(f"/execution/batches/{batch_id}/cancel")
+    values = await _cancel_location_values(client, batch_id)
+
+    assert "This batch had already finished" in plain.text
+    assert "Nothing was cancelled." in plain.text
+    assert "Batch cancelled" not in plain.text
+    assert values == {"cancel": "finished"}
+    assert await _cancel_notice(client, values) == "ⓘ Already finished This batch had already finished. Nothing was cancelled."
+    assert await redis_client.hget(f"exec:{batch_id}", "status") == "complete", "a finished batch is not relabelled"
+
+
+async def test_cancel_after_the_batch_record_expired_reports_the_rows_it_released(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis, aborted: list[str]
+) -> None:
+    """The hash and the lock are gone but the rows are still held: nothing is marked, yet something WAS done, and that is what is said."""
+    client, _enqueue = app_client
+    await _agent(session)
+    proposal = await _proposal(session)
+    batch_id = await _start(client, session, redis_client)
+    await redis_client.delete(f"exec:{batch_id}", ACTIVE_DISPATCH_KEY)
+
+    plain = await client.post(f"/execution/batches/{batch_id}/cancel")
+
+    assert "The batch had already ended" in plain.text
+    assert "1 proposal returned to Approved." in plain.text
+    assert "already finished" not in plain.text
+    assert (await _row(session, proposal.id)).status == ProposalStatus.APPROVED.value
+    # The same state over htmx: re-hold the row so the second cancel has the same thing to release.
+    await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.id == proposal.id)
+        .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=uuid.UUID(batch_id))
+    )
+    await session.commit()
+    values = await _cancel_location_values(client, batch_id)
+    assert values == {"cancel": "released"}
+    notice = await _cancel_notice(client, values)
+    assert notice is not None
+    assert "Nothing was running to cancel, but the batch still held proposals." in notice
+    assert "Nothing was cancelled" not in notice
+
+
+@pytest.mark.parametrize("junk", ["", "Batch cancelled", "<script>alert(1)</script>", "FINISHED", "cancelled "])
+async def test_the_workspace_shows_no_cancel_notice_for_anything_but_its_fixed_words(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, junk: str
+) -> None:
+    client, _enqueue = app_client
+    await _agent(session)
+    body = (await client.get("/s/apply", params={"cancel": junk}, headers={"HX-Request": "true"})).text
+    assert 'id="apply-cancel-result"' not in body
+    assert "<script>alert(1)</script>" not in body
 
 
 async def test_cancel_without_a_readable_broker_still_releases_and_says_so(

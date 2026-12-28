@@ -855,9 +855,52 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
     )
     # phaze-4hhli (review R1 F2): a batch already in flight is shown on load, not only after a click.
     # Its claimed rows are EXECUTING, so the preflight above reads "nothing approved" while it runs.
+    # phaze-kpvij: a start that sent work, and a running card whose batch has just ended, come back here naming the batch
+    # (``started`` / ``batch``) so its card, and its final counts once it has ended, stay on the page.
     redis_client = getattr(request.app.state, "redis", None)
-    active_batch = await load_active_batch_context(redis_client, session) if redis_client is not None else None
-    return {"stats": stats, "preflight": preflight, "active_batch": active_batch, "execute_refused": _execute_refused_notice(request)}
+    started = _batch_id_param(request, "started")
+    shown = started or _batch_id_param(request, "batch")
+    active_batch = await load_active_batch_context(redis_client, session, batch_id=shown) if redis_client is not None else None
+    started_now = active_batch is not None and started is not None and active_batch["batch_id"] == str(started)
+    return {
+        "stats": stats,
+        "preflight": preflight,
+        "active_batch": active_batch,
+        "batch_running": active_batch is not None and active_batch["status"] == "running",
+        # Only for the batch this press started, and only when the batch named is the one on the card.
+        "started_now": started_now,
+        "skipped_revoked": _small_count_param(request, "skipped_revoked") if started_now else 0,
+        "execute_refused": _execute_refused_notice(request),
+        "cancel_result": _cancel_result_notice(request),
+    }
+
+
+# The words ``routers/execution.cancel_result`` can send. Anything else in ``cancel`` is ignored, never shown.
+CANCEL_RESULTS = frozenset({"cancelled", "released", "finished"})
+_SMALL_COUNT_DIGITS = 6
+
+
+def _batch_id_param(request: Request, name: str) -> uuid.UUID | None:
+    """A batch id from the query string, or ``None``. It is only a key to look up: a batch that does not exist shows nothing."""
+    raw = request.query_params.get(name)
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return None
+
+
+def _small_count_param(request: Request, name: str) -> int:
+    """A whole number of at most six digits from the query string, else 0. For display only."""
+    raw = request.query_params.get(name, "")
+    return int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= _SMALL_COUNT_DIGITS else 0
+
+
+def _cancel_result_notice(request: Request) -> str | None:
+    """What the last cancel did, from the one fixed word its HX-Location sends here (phaze-kpvij), or ``None``."""
+    result = request.query_params.get("cancel")
+    return result if result in CANCEL_RESULTS else None
 
 
 _EXECUTE_REFUSED_KINDS = frozenset({"changed", "started"})
