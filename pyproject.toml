@@ -19,7 +19,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "cryptography>=51.0.1",
     "essentia-tensorflow>=2.1b6.dev1438; sys_platform != 'linux' or platform_machine == 'x86_64'",
-    "fastapi>=0.168.3",
+    "fastapi>=0.168.5",
     "httpx>=0.29.0",
 
     # Phase 54 (KSUBMIT-01): control-plane Kubernetes client. Submits suspended Kueue Jobs
@@ -64,7 +64,7 @@ dependencies = [
     # Re-measure its verdicts and update that constant in the SAME commit as the bump. This comment
     # is a pointer, not a coupling -- nothing enforces it, and the cost of forgetting lands on
     # whoever gates next, ~23 minutes into a suite, in a file they did not touch (phaze-85zxu).
-    "litellm>=1.101.3,<1.102.0",
+    "litellm>=1.101.6,<1.102.0",
     "lxml>=6.2.1",
     "mutagen>=1.48.1",
     "numpy>=2.5.5",
@@ -85,7 +85,7 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http>=1.46.2",
     "opentelemetry-sdk>=1.46.1",
 
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
     "pydantic-settings>=2.16.4",
 
     # Direct dep since v4.0.1: config.py reads the configured `.env` for `<VAR>_FILE`
@@ -115,7 +115,7 @@ dependencies = [
     # bridge raises ImportError without it; patchright used to pull it in transitively and its removal
     # (phaze-7muoo) left the api image without it, because the dev-group pin never reaches the image.
     "sqlalchemy[asyncio]>=2.1.10",
-    "sse-starlette>=4.0.1",
+    "sse-starlette>=4.0.2",
     "structlog>=26.1.0",
     "tenacity>=9.2.1",
     "uvicorn>=0.58.0",
