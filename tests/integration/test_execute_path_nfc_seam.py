@@ -118,8 +118,14 @@ def _make_agent_client(session: AsyncSession, token: str) -> PhazeAgentClient:
     )
 
 
+_BATCH_ID = uuid.uuid4()
+"""The batch that claimed the seeded proposal, and the one the execute report names."""
+
+
 async def _seed_file_and_approved_proposal(session: AsyncSession, agent_id: str) -> tuple[uuid.UUID, uuid.UUID]:
-    """Seed the pre-execution state: a file at its ingest location plus an APPROVED rename proposal.
+    """Seed the state before the execute report: a file at its ingest location plus a rename proposal claimed by
+    :data:`_BATCH_ID` (EXECUTING), as dispatch leaves it. phaze-7c4gr: the state PATCH refuses a report on an
+    APPROVED row with no audit evidence that its move started, so the row must be the one dispatch claimed.
 
     ``current_path`` starts NFC because ingest normalizes it -- the point of the test is what the
     EXECUTE path leaves behind, so the starting row must be in the form ingest actually produces.
@@ -148,7 +154,8 @@ async def _seed_file_and_approved_proposal(session: AsyncSession, agent_id: str)
             proposed_filename=_FILENAME_NFD,
             proposed_path="performances/sets",
             confidence=0.9,
-            status=ProposalStatus.APPROVED,
+            status=ProposalStatus.EXECUTING,
+            exec_batch_id=_BATCH_ID,
         )
     )
     await session.commit()
@@ -193,7 +200,7 @@ async def _run_execute_path_report(
                 item=item,
                 execution_log_id=uuid.uuid4(),
                 progress_request_id=uuid.uuid4(),
-                payload=ExecuteApprovedBatchPayload(batch_id=uuid.uuid4(), agent_id=agent.id, proposals=[item]),
+                payload=ExecuteApprovedBatchPayload(batch_id=_BATCH_ID, agent_id=agent.id, proposals=[item]),
                 is_last=False,
                 start_log=ExecutionLogCreate(
                     id=uuid.uuid4(),

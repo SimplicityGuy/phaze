@@ -19,6 +19,14 @@ proposal is still claimed for this batch with this destination (phaze-hbfms,
 reason, nothing moved, the job carries on with the next proposal. Any other
 answer, a 404 from a controller older than the check above all, fails the job
 closed before the file is touched.
+
+A move that finished but whose reports were lost (phaze-7c4gr, review R1 F1). The job writes
+``moved:<proposal_id>`` right after the commit and, in the same write, pins its SAQ ttl to 0, so the
+row and that flag outlive the job; the controller copies the flag into the audit log
+(``services.execution_evidence``). When the batch is released and the proposal re-dispatched, the
+fresh job finds the source gone; the claim answer names the recorded move, and the job adopts it
+only when the destination holds the file's bytes (:func:`_settle_missing_source`). Without that
+record it fails visibly, naming the destination, and touches no other file's row.
 """
 
 from __future__ import annotations
@@ -34,8 +42,20 @@ from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
 from phaze.enums.execution import ExecutionStatus
 from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
-from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch
-from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
+from phaze.schemas.agent_proposals import (
+    ALREADY_EXECUTED_BY_THIS_BATCH,
+    PriorMove,
+    ProposalExecutionClaim,
+    ProposalStatePatch,
+    destination_display,
+)
+from phaze.schemas.agent_tasks import (
+    EXEC_LOG_ID_PREFIX,
+    EXEC_MOVED_FLAG_PREFIX,
+    EXEC_TTL_BEFORE_PIN_KEY,
+    ExecuteApprovedBatchPayload,
+    ExecuteBatchProposalItem,
+)
 from phaze.services.agent_client import AgentApiClientError
 from phaze.tasks import execution_filesystem as _filesystem
 
@@ -52,9 +72,13 @@ logger = structlog.get_logger(__name__)
 FailedAtStep = _filesystem.FailedAtStep
 _MoveStep = _filesystem.MoveStep
 
-_MOVED_FLAG_PREFIX = "moved:"
+_MOVED_FLAG_PREFIX = EXEC_MOVED_FLAG_PREFIX
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
 _CLAIM_REFUSED_PREFIX = "claim_refused:"
+# phaze-7c4gr: the job's SAQ ``ttl`` before the first ``moved:`` flag pinned it to 0 (keep the row forever). A job
+# that dies with a committed move unreported keeps its row, flags included, until the controller has copied them
+# into the audit log (``services.execution_evidence``); a job that returns normally gets this value back.
+TTL_BEFORE_PIN_KEY = EXEC_TTL_BEFORE_PIN_KEY
 
 # How many SAQ heartbeat touches fit in one heartbeat deadline (phaze-3me4j). 3 tolerates a dropped
 # touch, the same cadence ``process_file`` keeps (``tasks/functions._HEARTBEAT_TOUCHES_PER_DEADLINE``).
@@ -137,6 +161,17 @@ def _report_progress_failure(item: ExecuteBatchProposalItem, is_last: bool, exc:
     raise ExecBatchTerminalReportError(msg) from exc
 
 
+@dataclass(frozen=True)
+class _ClaimVerdict:
+    """The controller's answer to the pre-move claim check, as this job acts on it."""
+
+    refusal: str | None = None
+    # phaze-7c4gr (review R1 F4): this batch already executed the proposal; a second delivery skips it.
+    already_executed: bool = False
+    # phaze-7c4gr (review R1 F1): an earlier attempt of this proposal finished a move, per the controller's audit log.
+    prior_move: PriorMove | None = None
+
+
 @dataclass
 class _ReportContext:
     """Per-proposal API/reporting values shared by both terminal paths."""
@@ -173,7 +208,7 @@ async def _finalize_execution_log(
 async def _post_exec_batch_progress_terminal(
     ctx: _ReportContext,
     *,
-    terminal_step: Literal["deleted", "failed"],
+    terminal_step: Literal["deleted", "failed", "skipped"],
     failed_at_step: FailedAtStep | Literal["claim"] | None = None,
 ) -> None:
     try:
@@ -262,13 +297,13 @@ async def _report_claim_refused(ctx: _ReportContext, reason: str) -> None:
     await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=_CLAIM_STEP)
 
 
-async def _claim_refusal(
+async def _claim(
     api: PhazeAgentClient,
     item: ExecuteBatchProposalItem,
     payload: ExecuteApprovedBatchPayload,
     job: Any | None,
-) -> str | None:
-    """Ask the controller whether ``item`` is still this batch's to move; ``None`` means yes, a string is the refusal.
+) -> _ClaimVerdict:
+    """Ask the controller whether ``item`` is still this batch's to move; a verdict with no refusal means yes.
 
     The job is frozen at dispatch, so without this ask the controller's only answer would come in reply
     to the post-move report, after the file had already moved.
@@ -281,25 +316,33 @@ async def _claim_refusal(
     under ``claim_refused:`` and replayed from there, so a refused proposal is asked once. A proposal
     with none of these keys never reached its first file operation, so it is asked again -- the check
     is a read, and a fresh answer before the first write is the safer one.
+
+    phaze-7c4gr. A refusal whose detail is :data:`ALREADY_EXECUTED_BY_THIS_BATCH` is not persisted: it is a
+    second delivery of a job this batch already finished, and asking again gives the same answer. A yes may
+    carry the controller's record of an earlier finished move (``prior_move``), which only a missing source
+    consults (:func:`_settle_missing_source`).
     """
     job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
     refused_key = f"{_CLAIM_REFUSED_PREFIX}{item.proposal_id}"
     if refused_key in job_meta:
-        return str(job_meta[refused_key])
-    for prefix in (_MOVED_FLAG_PREFIX, _MOVE_INTENT_PREFIX, "failed_step:"):
-        if f"{prefix}{item.proposal_id}" in job_meta:
-            return None
+        return _ClaimVerdict(refusal=str(job_meta[refused_key]))
+    if _move_began_in_this_job(item, job_meta):
+        return _ClaimVerdict()
     claim = ProposalExecutionClaim(batch_id=payload.batch_id, proposed_path=item.proposed_path, proposed_filename=item.proposed_filename)
     try:
-        await api.claim_execution_proposal(item.proposal_id, claim)
+        answer = await api.claim_execution_proposal(item.proposal_id, claim)
     except AgentApiClientError as exc:
         if exc.status_code != 409:
             raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
+        if exc.detail == ALREADY_EXECUTED_BY_THIS_BATCH:
+            logger.info("execute_approved_batch: proposal %s was already executed by this batch; skipped", item.proposal_id)
+            return _ClaimVerdict(already_executed=True)
         reason = f"claim: refused by the controller, nothing was moved: {exc.detail or 'no longer claimed for this batch'}"[:500]
     except Exception as exc:
         raise ExecClaimUnavailableError(f"claim check for proposal {item.proposal_id} gave no verdict: {exc}") from exc
     else:
-        return None
+        # ``getattr``: a client from before phaze-7c4gr returns ``None`` for a yes, which carries no earlier move.
+        return _ClaimVerdict(prior_move=getattr(answer, "prior_move", None))
     logger.warning("execute_approved_batch: proposal %s not moved: %s", item.proposal_id, reason)
     if job is not None:
         updated_job_meta = dict(getattr(job, "meta", None) or {})
@@ -308,7 +351,12 @@ async def _claim_refusal(
             await job.update(meta=updated_job_meta)
         except Exception as persist_exc:
             raise ExecOutcomePersistenceError("claim refusal metadata was not acknowledged") from persist_exc
-    return reason
+    return _ClaimVerdict(refusal=reason)
+
+
+def _move_began_in_this_job(item: ExecuteBatchProposalItem, job_meta: dict[str, Any]) -> bool:
+    """Whether an earlier attempt of THIS job reached ``item``'s first file operation (its keys are in the job's metadata)."""
+    return any(f"{prefix}{item.proposal_id}" in job_meta for prefix in (_MOVED_FLAG_PREFIX, _MOVE_INTENT_PREFIX, "failed_step:"))
 
 
 async def _compute_proposed(
@@ -361,10 +409,48 @@ async def _compute_proposed(
         updated_job_meta = dict(getattr(job, "meta", None) or {})
         updated_job_meta[_moved_flag_key(item.proposal_id)] = "1"
         try:
-            await job.update(meta=updated_job_meta)
+            await job.update(meta=updated_job_meta, **_pin_ttl(job, updated_job_meta))
         except Exception as exc:
             raise ExecCommittedReportError("committed move metadata was not acknowledged") from exc
     return result.proposed
+
+
+def _pin_ttl(job: Any, job_meta: dict[str, Any]) -> dict[str, int]:
+    """Keep this job's SAQ row until the controller has read its ``moved:`` flags (phaze-7c4gr).
+
+    Returns the ``ttl=0`` keyword for the same ``job.update`` that writes a ``moved:`` flag, and records the
+    job's own ttl under :data:`TTL_BEFORE_PIN_KEY` in ``job_meta`` the first time. SAQ deletes a finished row
+    ``ttl`` seconds after it finishes (``PostgresQueue._finish``); a dead job's flag is the one proof that THIS
+    proposal's move happened, and the batch it belongs to may be released a day later. A job whose ttl is
+    already 0 (kept forever by the operator's ``worker_keep_result``) needs no pin.
+    """
+    ttl = getattr(job, "ttl", None)
+    if TTL_BEFORE_PIN_KEY not in job_meta:
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl == 0:
+            return {}
+        job_meta[TTL_BEFORE_PIN_KEY] = str(ttl)
+    return {"ttl": 0}
+
+
+async def _restore_ttl(job: Any) -> None:
+    """Give a job that returns normally its own ttl back; every committed move it made has been reported.
+
+    Best effort: the job's work is done and reported, so a lost write must not fail it. ``Queue.update`` sets the
+    attribute before it writes, so the worker's own finish still uses the restored ttl; a row left pinned anyway is
+    released by the controller's harvest (``services.execution_evidence``).
+    """
+    stored = dict(getattr(job, "meta", None) or {}).get(TTL_BEFORE_PIN_KEY)
+    if stored is None:
+        return
+    try:
+        await job.update(ttl=int(stored))
+    except Exception as exc:  # the moves are reported; never turn a finished job into a failed one
+        logger.warning("execute_approved_batch: could not restore the job's ttl; the controller's harvest releases its row: %s", exc)
+
+
+_Outcome = Literal["done", "failed", "skipped"]
+
+_ADOPTED_PREFIX = "adopted:"
 
 
 async def _execute_one(
@@ -377,26 +463,38 @@ async def _execute_one(
     progress_request_id: uuid.UUID,
     job: Any | None,
     primitives: _filesystem.FilesystemPrimitives,
-) -> bool:
+) -> _Outcome:
     """Execute and report one proposal, isolating ordinary failures to that proposal."""
     sha_verified = item.sha256_hash is not None
-    dest_display = f"{item.proposed_path.rstrip('/')}/{item.proposed_filename}" if item.proposed_path else item.proposed_filename
     start_log = ExecutionLogCreate(
         id=execution_log_id,
         proposal_id=item.proposal_id,
         operation="move",
         source_path=item.source_path,
-        destination_path=dest_display,
+        destination_path=destination_display(item.proposed_path, item.proposed_filename),
         sha256_verified=False,
         status=ExecutionStatus.IN_PROGRESS,
     )
     report_ctx = _ReportContext(api, item, execution_log_id, progress_request_id, payload, is_last, start_log)
+    job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
+    adopted = job_meta.get(f"{_ADOPTED_PREFIX}{item.proposal_id}")
+    if adopted is not None:
+        # An earlier attempt of this job adopted the finished move; only its report is replayed.
+        await _report_adoption(report_ctx, adopted)
+        return "done"
     # phaze-hbfms: the claim check precedes every write, the audit row included, so a controller that
     # gives no verdict leaves nothing behind but the job's failure.
-    refusal = await _claim_refusal(api, item, payload, job)
-    if refusal is not None:
-        await _report_claim_refused(report_ctx, refusal)
-        return False
+    verdict = await _claim(api, item, payload, job)
+    if verdict.already_executed:
+        await _report_skipped(report_ctx)
+        return "skipped"
+    if verdict.refusal is not None:
+        await _report_claim_refused(report_ctx, verdict.refusal)
+        return "failed"
+    if not _move_began_in_this_job(item, job_meta):
+        destination = _missing_source_destination(item, scan_roots, primitives)
+        if destination is not None:
+            return await _settle_missing_source(report_ctx, job, destination, verdict.prior_move, primitives)
     start_logged = True
     try:
         await api.post_execution_log(start_log)
@@ -404,7 +502,6 @@ async def _execute_one(
         start_logged = False
         logger.warning("execute_approved_batch: could not record start log for %s: %s", item.proposal_id, exc)
 
-    job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
     failed_step_key = f"failed_step:{item.proposal_id}"
     failed_error_key = f"failed_error:{item.proposal_id}"
     if failed_step_key in job_meta:
@@ -416,18 +513,17 @@ async def _execute_one(
             job_meta[failed_error_key],
             start_logged=start_logged,
         )
-        return False
+        return "failed"
 
     step = _MoveStep()
     try:
         proposed = await _compute_proposed(item, scan_roots, job, step, primitives)
         await _report_success(report_ctx, proposed, start_logged=start_logged, sha_verified=sha_verified)
-        return True
+        return "done"
     except (ExecBatchTerminalReportError, ExecCommittedReportError, ExecOutcomePersistenceError):
         raise
     except Exception as exc:
         failed_step: FailedAtStep = _classify_failure_step(step.current, exc)
-        formatted_error = f"{failed_step}: {exc!s}"[:500]
         logger.warning(
             "execute_approved_batch: proposal %s failed at step=%s: %s",
             item.proposal_id,
@@ -435,16 +531,119 @@ async def _execute_one(
             exc,
             exc_info=True,
         )
-        if job is not None:
-            updated_job_meta = dict(getattr(job, "meta", None) or {})
-            updated_job_meta[failed_step_key] = failed_step
-            updated_job_meta[failed_error_key] = formatted_error
-            try:
-                await job.update(meta=updated_job_meta)
-            except Exception as persist_exc:
-                raise ExecOutcomePersistenceError("terminal failure metadata was not acknowledged") from persist_exc
-        await _report_failure(report_ctx, failed_step, formatted_error, start_logged=start_logged)
-        return False
+        await _fail(report_ctx, job, failed_step, f"{failed_step}: {exc!s}"[:500], start_logged=start_logged)
+        return "failed"
+
+
+async def _fail(ctx: _ReportContext, job: Any | None, failed_step: FailedAtStep, formatted_error: str, *, start_logged: bool) -> None:
+    """Persist a terminal failure in the job's metadata (so a replay only re-reports it), then report it."""
+    if job is not None:
+        updated_job_meta = dict(getattr(job, "meta", None) or {})
+        updated_job_meta[f"failed_step:{ctx.item.proposal_id}"] = failed_step
+        updated_job_meta[f"failed_error:{ctx.item.proposal_id}"] = formatted_error
+        try:
+            await job.update(meta=updated_job_meta)
+        except Exception as persist_exc:
+            raise ExecOutcomePersistenceError("terminal failure metadata was not acknowledged") from persist_exc
+    await _report_failure(ctx, failed_step, formatted_error, start_logged=start_logged)
+
+
+async def _report_skipped(ctx: _ReportContext) -> None:
+    """A proposal this batch already executed (phaze-7c4gr, review R1 F4): nothing moved, nothing written, nothing counted.
+
+    Only the sub-batch's LAST item reports, and only so ``sub_batch_terminal`` still reaches the controller and the
+    batch can end; terminal step ``skipped`` adds no count. A controller older than that step answers 422, which,
+    being the terminal event, raises for SAQ replay as any lost terminal event does: no count changes and the batch
+    is never marked failed by it (the controller is deployed first).
+    """
+    if ctx.is_last:
+        await _post_exec_batch_progress_terminal(ctx, terminal_step="skipped")
+
+
+def _missing_source_destination(item: ExecuteBatchProposalItem, scan_roots: list[str], primitives: _filesystem.FilesystemPrimitives) -> Path | None:
+    """The destination of a proposal whose source is gone before this job touched it; ``None`` when the source is there.
+
+    ``None`` too when a commit marker of this proposal sits at the destination (the engine's legacy-marker replay
+    reclaims that one), and when the paths cannot be resolved, so the normal path reports the same error it always has.
+    """
+    try:
+        source, root = primitives.resolve_containment(item.source_path, scan_roots)
+        if source.exists():
+            return None
+        destination = primitives.resolve_destination(item, source, root, scan_roots)
+        if primitives.commit_marker_present(destination, item.proposal_id):
+            return None
+    except Exception:  # the move path below reports it, at the step it has always been attributed to
+        return None
+    return destination
+
+
+async def _settle_missing_source(
+    ctx: _ReportContext,
+    job: Any | None,
+    destination: Path,
+    prior: PriorMove | None,
+    primitives: _filesystem.FilesystemPrimitives,
+) -> _Outcome:
+    """Decide a proposal whose source is gone (phaze-7c4gr, review R1 F1): adopt a move phaze recorded, or fail visibly.
+
+    Equal bytes are never enough on their own: another file can have the same content. The move is adopted only
+    when the controller's audit log records an earlier attempt of THIS proposal finishing a move from the file's
+    current path to THIS destination (``prior``: the agent's own COMPLETED row, or the controller's copy of the
+    dead job's ``moved:`` flag), the destination holds a regular file, and its sha256 is the file's. The adopted
+    move is reported with no new audit row, so one move keeps exactly one COMPLETED row. Every other case ends
+    FAILED with a reason naming the destination, and reports no new path, so no other file's row is touched.
+    """
+    item = ctx.item
+    display = destination_display(item.proposed_path, item.proposed_filename)
+    recorded = (
+        f" phaze's record shows this file was moved to {prior.destination_path}." if prior is not None and prior.destination_path != display else ""
+    )
+    if not destination.is_file():
+        what = "nothing is" if not destination.exists() else "something that is not a regular file is"
+        reason = f"copy: the source is missing and {what} at the destination {destination}; nothing was moved.{recorded}"
+        await _fail(ctx, job, "copy", reason[:500], start_logged=False)
+        return "failed"
+    if prior is None or prior.destination_path != display or item.sha256_hash is None:
+        recorded_here = prior is not None and prior.destination_path == display
+        why = "its content hash is unknown" if recorded_here else "phaze has no record that this proposal moved it there"
+        reason = f"copy: the source is missing and {destination} already holds a file, but {why}, so it was not adopted.{recorded}"
+        await _fail(ctx, job, "copy", reason[:500], start_logged=False)
+        return "failed"
+    actual = await _filesystem.offload_io(primitives.hash_file_for_offload, destination)
+    if actual != item.sha256_hash:
+        reason = f"verify: the source is missing and {destination} holds different content from this file (sha256 {actual}), so it was not adopted."
+        await _fail(ctx, job, "verify", reason[:500], start_logged=False)
+        return "failed"
+    primitives.remove_commit_markers(destination, item.proposal_id)
+    logger.warning(
+        "execute_approved_batch: proposal %s was already moved by an earlier attempt (audit row %s%s); adopting it",
+        item.proposal_id,
+        prior.execution_log_id,
+        ", recovered from the job's commit flag" if prior.recovered else "",
+    )
+    if job is not None:
+        updated_job_meta = dict(getattr(job, "meta", None) or {})
+        updated_job_meta[f"{_ADOPTED_PREFIX}{item.proposal_id}"] = str(destination)
+        try:
+            await job.update(meta=updated_job_meta)
+        except Exception as exc:
+            raise ExecOutcomePersistenceError("adopted move metadata was not acknowledged") from exc
+    await _report_adoption(ctx, str(destination))
+    return "done"
+
+
+async def _report_adoption(ctx: _ReportContext, destination: str) -> None:
+    """Report an adopted move: the proposal executed at ``destination``, then the progress event. No audit row is written."""
+    try:
+        await ctx.api.patch_proposal_state(
+            ctx.item.proposal_id,
+            ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=destination),
+        )
+    except Exception as report_exc:
+        logger.error("execute_approved_batch: reporting the adopted move of %s failed: %s", ctx.item.proposal_id, report_exc)
+        raise ExecCommittedReportError("adopted move inventory report was not acknowledged") from report_exc
+    await _post_exec_batch_progress_terminal(ctx, terminal_step="deleted")
 
 
 def _touch_interval_sec(job: Any) -> float:
@@ -481,7 +680,7 @@ def _load_or_seed_uuids(
     request_ids: dict[uuid.UUID, uuid.UUID] = {}
     changed = False
     for item in proposals:
-        log_key = f"log_id:{item.proposal_id}"
+        log_key = f"{EXEC_LOG_ID_PREFIX}{item.proposal_id}"
         request_key = f"req_id:{item.proposal_id}"
         if log_key in existing_meta:
             log_ids[item.proposal_id] = uuid.UUID(existing_meta[log_key])
@@ -530,6 +729,7 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
 
     processed = 0
     errors = 0
+    skipped = 0
     total = len(payload.proposals)
     # phaze-3me4j (review R1 F4): the job runs with timeout=0 and a heartbeat, so it must touch
     # itself while it makes progress -- bytes hashed or copied inside a proposal, and each
@@ -537,7 +737,7 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
     liveness = _filesystem.IoLiveness(_job_toucher(job), _touch_interval_sec(job)) if job is not None else None
     with _filesystem.io_liveness(liveness):
         for index, item in enumerate(payload.proposals):
-            ok = await _execute_one(
+            outcome = await _execute_one(
                 api,
                 item,
                 scan_roots,
@@ -549,12 +749,16 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
                 primitives,
             )
             processed += 1
-            if not ok:
+            if outcome == "failed":
                 errors += 1
+            elif outcome == "skipped":
+                skipped += 1
             if liveness is not None:
                 liveness.advance(1)
                 await liveness.maybe_touch()
 
+    if job is not None:
+        await _restore_ttl(job)
     final_status = "completed" if errors == 0 else "completed_with_errors"
     logger.info(
         "execute batch completed",
@@ -562,6 +766,7 @@ async def execute_approved_batch(ctx: dict[str, Any], **kwargs: Any) -> dict[str
         status=final_status,
         processed_count=processed,
         error_count=errors,
+        skipped_count=skipped,
     )
     return {
         "batch_id": str(payload.batch_id),

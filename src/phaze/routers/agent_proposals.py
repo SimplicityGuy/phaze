@@ -6,7 +6,9 @@ PATCH /api/internal/agent/proposals/{proposal_id}/state -- proposal-status trans
 
 Allowed transitions (derived from ``phaze.models.proposal.TRANSITIONS``, the single source of truth):
   ProposalStatus.EXECUTING -> {EXECUTED, FAILED}   (a row claimed at dispatch, phaze-jm3z5)
-  ProposalStatus.APPROVED  -> {EXECUTED, FAILED}   (a job queued before EXECUTING existed)
+  ProposalStatus.APPROVED  -> {EXECUTED, FAILED}   (a late report on a row its batch released, or a job queued
+                                                   before EXECUTING existed -- only with audit-log evidence that the
+                                                   move started, else 409: phaze-7c4gr, review R1 F5)
 
 Side effect on the FileRecord (when body.file_state is provided):
   EXECUTED + file_state="moved"     -> FileRecord.current_path=body.current_path (the real move destination)
@@ -32,15 +34,27 @@ from typing import Annotated
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import func, or_, update
+from fastapi.responses import JSONResponse
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from phaze.database import get_session
+from phaze.enums.execution import ExecutionStatus
 from phaze.models.agent import Agent
+from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_proposals import ProposalExecutionClaim, ProposalStatePatch, ProposalStateResponse
+from phaze.schemas.agent_proposals import (
+    ALREADY_EXECUTED_BY_THIS_BATCH,
+    RECOVERED_MOVE_OPERATION,
+    PriorMove,
+    ProposalClaimAnswer,
+    ProposalExecutionClaim,
+    ProposalStatePatch,
+    ProposalStateResponse,
+    destination_display,
+)
 from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
 from phaze.services.stage_status import dedup_resolved_clause
@@ -70,7 +84,10 @@ _ERROR_MESSAGE_MAX = 2000
 @router.post(
     "/{proposal_id}/claim",
     status_code=status.HTTP_204_NO_CONTENT,
-    description="204 when the proposal is still claimed for this batch with this reviewed destination; 409 otherwise.",
+    description=(
+        "204 when the proposal is still claimed for this batch with this reviewed destination; 200 with the earlier "
+        "finished move when the audit log has one; 409 otherwise."
+    ),
 )
 async def claim_proposal_for_execution(
     proposal_id: uuid.UUID,
@@ -123,6 +140,15 @@ async def claim_proposal_for_execution(
     like cancel's release (``executing``, this batch, not started), which keeps the two safe against
     each other: whichever commits first wins and the other matches nothing. The agent records the
     reason as a refused claim; the approval stands and returns to Execute if the group is undone.
+
+    phaze-7c4gr (review R1 F1, F4). Two more answers. A yes for a proposal whose earlier attempt already
+    finished a move from the file's current path (a COMPLETED audit row, see :func:`_prior_move`) is a 200
+    whose body (:class:`ProposalClaimAnswer`) names that move, so an agent finding the source gone can tell
+    "this proposal moved it" from "some file with the same bytes is there". An agent built before this bead
+    reads only the status code (``PhazeAgentClient._request`` raises on a non-2xx and the caller discards the
+    response), so it ignores the body and behaves exactly as before. And a row this same batch already
+    EXECUTED is refused with :data:`ALREADY_EXECUTED_BY_THIS_BATCH`, which the agent skips without counting
+    it as a failure.
     """
     # populate_existing: the verdict is about the row as committed NOW, never an identity-map copy a
     # longer-lived session loaded before a dispatch, release or re-review changed it.
@@ -146,8 +172,11 @@ async def claim_proposal_for_execution(
         .returning(RenameProposal.id)
     )
     if stamped.first() is not None:
+        prior = await _prior_move(session, proposal_id, file_record.current_path, destination_display(body.proposed_path, body.proposed_filename))
         await session.commit()
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        if prior is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=ProposalClaimAnswer(prior_move=prior).model_dump(mode="json"))
     released = await session.execute(
         update(RenameProposal)
         .where(
@@ -176,6 +205,9 @@ def _claim_refusal_reason(proposal: RenameProposal | None, body: ProposalExecuti
     """Why the claim check refused ``proposal``, in the words the agent records on its audit row."""
     if proposal is None:
         return "proposal no longer exists"
+    if proposal.status == ProposalStatus.EXECUTED.value and proposal.exec_batch_id == body.batch_id:
+        # phaze-7c4gr (review R1 F4): a second delivery of a job this batch already finished. The agent skips it.
+        return ALREADY_EXECUTED_BY_THIS_BATCH
     if proposal.status != ProposalStatus.EXECUTING.value:
         return f"proposal is {proposal.status}, not executing"
     if proposal.exec_batch_id != body.batch_id:
@@ -186,6 +218,71 @@ def _claim_refusal_reason(proposal: RenameProposal | None, body: ProposalExecuti
         return "proposed path changed since dispatch"
     # The row matched every condition when re-read: it changed between the UPDATE and this read.
     return "proposal changed while it was being claimed"
+
+
+async def _prior_move(session: AsyncSession, proposal_id: uuid.UUID, source_path: str, destination: str) -> PriorMove | None:
+    """The audit log's record that an earlier attempt of ``proposal_id`` finished moving the file away from ``source_path``.
+
+    phaze-7c4gr (review R1 F1). Only a COMPLETED row counts: the agent writes one after the move commits on
+    disk, and ``services.execution_evidence`` writes one from the job's own commit flag when the job died
+    before reporting. An IN_PROGRESS row proves only that an attempt was recorded: an agent writes one for a
+    refused claim too, and an attempt that died before touching the file leaves one. A row for ``destination``
+    is preferred; otherwise the newest, so the agent can name where phaze last moved the file.
+    """
+    row = (
+        await session.execute(
+            select(ExecutionLog.id, ExecutionLog.destination_path, ExecutionLog.operation)
+            .where(
+                ExecutionLog.proposal_id == proposal_id,
+                ExecutionLog.status == ExecutionStatus.COMPLETED.value,
+                ExecutionLog.source_path == source_path,
+            )
+            .order_by(case((ExecutionLog.destination_path == destination, 0), else_=1), ExecutionLog.executed_at.desc(), ExecutionLog.id)
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    return PriorMove(execution_log_id=row.id, destination_path=row.destination_path, recovered=row.operation == RECOVERED_MOVE_OPERATION)
+
+
+# The prefix the agent puts on a refused claim's audit row (``tasks/execution._claim``). Such a row records
+# that nothing moved, so it is no evidence that a move started.
+_CLAIM_REFUSAL_PREFIX = "claim:"
+
+
+async def _approved_report_has_evidence(session: AsyncSession, proposal_id: uuid.UUID, file_id: uuid.UUID, body: ProposalStatePatch) -> bool:
+    """Whether the audit log shows that a move of this APPROVED proposal really started (phaze-7c4gr, review R1 F5).
+
+    A row is APPROVED with no batch behind it after its batch was cancelled or released. A late report from
+    the job that ran it is still true and is accepted; anything else would write a move record that never
+    happened. ``executed`` needs this proposal's COMPLETED audit row from the file's current path (to the
+    reported destination, when one is sent); ``failed`` needs a FAILED row that is not a refused claim.
+    """
+    if body.proposal_state == ProposalStatus.EXECUTED.value:
+        # The file's current path, read in the query: no file row, no match.
+        current_path = select(FileRecord.current_path).where(FileRecord.id == file_id).scalar_subquery()
+        rows = (
+            await session.execute(
+                select(ExecutionLog.destination_path).where(
+                    ExecutionLog.proposal_id == proposal_id,
+                    ExecutionLog.status == ExecutionStatus.COMPLETED.value,
+                    ExecutionLog.source_path == current_path,
+                )
+            )
+        ).scalars()
+        reported = body.current_path
+        return any(reported is None or reported == destination or reported.endswith(f"/{destination}") for destination in rows)
+    found = await session.execute(
+        select(ExecutionLog.id)
+        .where(
+            ExecutionLog.proposal_id == proposal_id,
+            ExecutionLog.status == ExecutionStatus.FAILED.value,
+            or_(ExecutionLog.error_message.is_(None), ~ExecutionLog.error_message.startswith(_CLAIM_REFUSAL_PREFIX)),
+        )
+        .limit(1)
+    )
+    return found.first() is not None
 
 
 @router.patch(
@@ -260,6 +357,11 @@ async def patch_proposal_state(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"illegal transition {cur.value} -> {new.value}",
+        )
+    if cur is ProposalStatus.APPROVED and not await _approved_report_has_evidence(session, proposal_id, proposal.file_id, body):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"no record that a move of this proposal started; {cur.value} -> {new.value} refused",
         )
 
     # Apply joint mutation in one transaction (Pitfall 6: ONE commit only).

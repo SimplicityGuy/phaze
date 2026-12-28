@@ -175,6 +175,17 @@ class ScanDirectoryPayload(WirePayload):
     agent_id: str
 
 
+# SAQ job-metadata keys an ``execute_approved_batch`` job writes, which the CONTROLLER also reads from the dead
+# job's ``saq_jobs`` row (phaze-7c4gr, ``services.execution_evidence``). The job's own metadata is the agent's
+# private replay state everywhere else; these three are the part of it the controller is allowed to trust.
+EXEC_MOVED_FLAG_PREFIX = "moved:"
+"""``moved:<proposal_id>``: written right after that proposal's move committed on disk, before any report."""
+EXEC_LOG_ID_PREFIX = "log_id:"
+"""``log_id:<proposal_id>``: the id of that proposal's audit row in this job (stable across the job's retries)."""
+EXEC_TTL_BEFORE_PIN_KEY = "ttl_before_pin"
+"""The job's SAQ ttl before the first ``moved:`` flag pinned it to 0, so the row outlives a job that dies unreported."""
+
+
 class ExecuteBatchProposalItem(WirePayload):
     """Per-proposal details carried inside ExecuteApprovedBatchPayload.proposals.
 
