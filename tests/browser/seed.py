@@ -78,6 +78,7 @@ Both surviving entry points keep their original shapes deliberately:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -99,6 +100,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.models.set_profile import SetProfile
 from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
+from phaze.services.agent_capabilities import EXECUTE_CLAIM_CAPABILITY
 from phaze.services.analysis_windows import iter_subwindows
 from phaze.services.beat_grid import stored_beat_grid
 from phaze.services.set_projection import MOOD_ORDER, build_profile
@@ -106,7 +108,7 @@ from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -275,6 +277,7 @@ class Seeder:
     """
 
     session: AsyncSession
+    heartbeat: ExecuteHeartbeat | None = None
     _agents: set[str] = field(default_factory=set)
 
     # --- agents ---------------------------------------------------------------------------
@@ -296,6 +299,7 @@ class Seeder:
             existing = await self.session.get(Agent, agent_id)
             if existing is not None:
                 return existing
+        status = execute_capable_status()
         record = Agent(
             id=agent_id,
             name=name or agent_id,
@@ -304,11 +308,13 @@ class Seeder:
             last_seen_at=datetime.now(UTC),
             revoked_at=datetime.now(UTC) if revoked else None,
             # phaze-xxmru: a seeded agent reports the pre-move claim check, so Execute sends it work.
-            last_status=execute_capable_status(),
+            last_status=status,
         )
         self.session.add(record)
         await self.session.commit()
         self._agents.add(agent_id)
+        if self.heartbeat is not None and not revoked:
+            self.heartbeat.keep(agent_id, status)
         return record
 
     # --- files ----------------------------------------------------------------------------
@@ -768,6 +774,103 @@ class Seeder:
         return record
 
 
+# How often a seeded agent's execute capability is re-stamped. The real liveness window
+# (``AGENT_LIVENESS_ALIVE_SECONDS``, 90 s) is left exactly as it is; a real agent keeps beating, so a seeded
+# one that is meant to stay alive has to as well. A third of the window tolerates two missed ticks.
+EXECUTE_HEARTBEAT_INTERVAL_SEC = 30.0
+
+
+class ExecuteHeartbeat:
+    """Keeps NAMED seeded agents beating, as a real agent does, while it is running.
+
+    A seeded beat is one timestamp and the controller trusts it for 90 s only (phaze-xxmru), so a demo
+    or test that runs longer would see Execute lapse. The window is left exactly as it is; this re-stamps
+    the receipt on its own connection every ``interval_sec``.
+
+    * Only the agents added with :meth:`keep` are touched, never "every agent": other browser tests set an
+      agent stale or stopped on purpose, and a blanket re-stamp would revive it.
+    * It remembers the ``last_status`` it wrote. When the stored value is no longer that, something else
+      (a test) changed the agent, and the agent is dropped from the keep-alive for good.
+    * A failed stamp is kept and re-raised by :meth:`stop`, so the test sees it; nothing is swallowed.
+    """
+
+    def __init__(self, dsn: str, *, interval_sec: float = EXECUTE_HEARTBEAT_INTERVAL_SEC) -> None:
+        self._dsn = dsn
+        self._interval_sec = interval_sec
+        self._written: dict[str, dict[str, Any]] = {}
+        self._task: asyncio.Task[None] | None = None
+
+    def keep(self, agent_id: str, written: dict[str, Any]) -> None:
+        """Keep ``agent_id`` alive; ``written`` is the exact ``last_status`` the seeder just stored for it."""
+        self._written[agent_id] = dict(written)
+
+    @property
+    def kept(self) -> frozenset[str]:
+        """Ids still being kept alive (an agent a test changed is no longer in here)."""
+        return frozenset(self._written)
+
+    async def tick(self, session: AsyncSession) -> None:
+        """One re-stamp pass over the kept agents."""
+        for agent_id in list(self._written):
+            # FOR UPDATE: the read and the write are one step. A test that changes the agent in between waits
+            # for this commit, or lands before the read, where the mismatch below drops the agent.
+            record = await session.get(Agent, agent_id, populate_existing=True, with_for_update=True)
+            old = record.last_status if record is not None else None
+            if (
+                record is None
+                or record.revoked_at is not None
+                or not isinstance(old, dict)
+                or old.get(EXECUTE_CLAIM_CAPABILITY) is not True
+                or old != self._written[agent_id]
+            ):
+                del self._written[agent_id]
+                await session.rollback()
+                continue
+            record.last_status = {**old, **execute_capable_status(agent_version=str(old.get("agent_version", "test")))}
+            self._written[agent_id] = dict(record.last_status)
+            await session.commit()
+
+    async def _run(self) -> None:
+        engine, make_session = sessionmaker_for(self._dsn)
+        try:
+            while True:
+                await asyncio.sleep(self._interval_sec)
+                async with make_session() as session:
+                    await self.tick(session)
+        finally:
+            await engine.dispose()
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        """Stop and await the task; raise whatever made it fail."""
+        task, self._task = self._task, None
+        if task is None:
+            return
+        if task.done():
+            task.result()
+            return
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@asynccontextmanager
+async def execute_heartbeat(dsn: str, *, interval_sec: float = EXECUTE_HEARTBEAT_INTERVAL_SEC) -> AsyncIterator[ExecuteHeartbeat]:
+    """Run an :class:`ExecuteHeartbeat` for the block. Usable from any asyncio caller, pytest or a demo script.
+
+    A demo outside pytest keeps :func:`seed_populated`'s agent alive with
+    ``async with execute_heartbeat(dsn) as beat: await seed_populated(dsn, heartbeat=beat)``.
+    """
+    beat = ExecuteHeartbeat(dsn, interval_sec=interval_sec)
+    beat.start()
+    try:
+        yield beat
+    finally:
+        await beat.stop()
+
+
 def sessionmaker_for(dsn: str) -> tuple[Any, async_sessionmaker[AsyncSession]]:
     """Build a throwaway engine + sessionmaker for ``dsn``.
 
@@ -813,13 +916,13 @@ _MATRIX_TRACK_NAMES = (
 )
 _MATRIX_SET_NAMES = ("<set-01>.mp3", "<set-02>.mp3")
 
-# The in-container path placeholder from CLAUDE.md's vocabulary table, distinct from this module's
-# own ``ARCHIVE_MOUNT``: the matrix seeds the app's OWN filesystem view (what the running uvicorn
-# would see mounted), which is the in-container side of the same mount ``Seeder`` names host-side.
-_MATRIX_ARCHIVE_MOUNT = "<archive-mount-in-container>"
+# The matrix seeds the app's OWN filesystem view (what the running uvicorn would see mounted). It is an
+# ABSOLUTE, made-up path (phaze-6ink8): a bare ``<archive-mount-in-container>`` placeholder is relative, so
+# every path the UI resolved against a scan root rendered the SERVER's working folder in front of it.
+_MATRIX_ARCHIVE_MOUNT = ARCHIVE_MOUNT
 
 
-async def seed_populated(dsn: str, *, with_failures: bool = False) -> None:
+async def seed_populated(dsn: str, *, with_failures: bool = False, heartbeat: ExecuteHeartbeat | None = None) -> None:
     """Put rows behind every rail destination the responsive/state matrix visits.
 
     Unlike :class:`Seeder`, which builds one deliberately-shaped row (or a small linked handful) per
@@ -839,6 +942,7 @@ async def seed_populated(dsn: str, *, with_failures: bool = False) -> None:
     engine, make_session = sessionmaker_for(dsn)
     try:
         async with make_session() as session:
+            status = execute_capable_status()
             session.add(
                 Agent(
                     id=DEFAULT_AGENT_ID,
@@ -846,10 +950,13 @@ async def seed_populated(dsn: str, *, with_failures: bool = False) -> None:
                     kind="fileserver",
                     scan_roots=[_MATRIX_ARCHIVE_MOUNT],
                     last_seen_at=now,
-                    last_status={"state": "online"},
+                    # phaze-6ink8: an execute-capable agent, like the Seeder's, so Execute is available.
+                    last_status=status,
                 )
             )
             await session.commit()
+            if heartbeat is not None:
+                heartbeat.keep(DEFAULT_AGENT_ID, status)
 
             def _file(name: str, *, sha: str | None = None) -> FileRecord:
                 return FileRecord(
@@ -932,7 +1039,7 @@ async def seed_populated(dsn: str, *, with_failures: bool = False) -> None:
                     source_path=f"{_MATRIX_ARCHIVE_MOUNT}/{_MATRIX_SET_NAMES[0]}",
                     destination_path=f"{_MATRIX_ARCHIVE_MOUNT}/Artist - Event - <set-01> (2024).mp3",
                     sha256_verified=True,
-                    status="success",
+                    status=ExecutionStatus.COMPLETED.value,
                 )
             )
 
