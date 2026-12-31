@@ -2,10 +2,14 @@
    workspace by the route's HX-Location header and never shows this; a plain request reads it.
 
    Context: outcome (phaze.services.execution_cancel.CancelOutcome) and result, the fixed word
-   routers/execution.cancel_result chose from it (phaze-kpvij, review R1 F7): "cancelled", "released" or "finished".
+   routers/execution.cancel_result chose from it (phaze-kpvij, review R1 F7): "cancelled", "released", "finished", or
+   "waiting" (phaze-d3m3b: cancelled, and a running job of it cannot be read).
    The Apply workspace words the same three results in pipeline/partials/apply_workspace.html. #}
 <section role="status" data-batch-cancelled data-cancel-result="{{ result }}" class="rounded-xl border border-gray-200 p-4 dark:border-phaze-border">
-    {% if result == "finished" %}
+    {% if result == "waiting" %}
+    <h2 class="text-sm font-semibold">Batch cancelled, one job cannot be read</h2>
+    <p class="mt-2 text-sm text-muted">No new file will be started. A job of this batch cannot be read, so its files stay held until it has not changed for about 30 minutes. Then they go back to Approved by themselves.</p>
+    {% elif result == "finished" %}
     <h2 class="text-sm font-semibold">This batch had already finished</h2>
     <p class="mt-2 text-sm text-muted">Nothing was cancelled.</p>
     {% else %}

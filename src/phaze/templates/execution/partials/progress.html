@@ -123,17 +123,40 @@
     <span data-batch-end sse-swap="complete">{% if status == 'complete' %}{{ _end }}{% endif %}</span>
     <span data-batch-end sse-swap="complete_with_errors">{% if status == 'complete_with_errors' %}{{ _end }}{% endif %}</span>
     <span data-batch-end sse-swap="cancelled">{% if status == 'cancelled' %}{{ _end }}{% endif %}</span>
+    <span data-batch-end sse-swap="stopped">{% if status == 'stopped' %}{{ _end }}{% endif %}</span>
     {% endif %}
     {% if _live %}
     {# phaze-kpvij: when this batch ends, the Apply workspace is read again, so Execute comes back by itself and the
        list shows what is approved now. `batch` keeps this card, with its final counts, on the page that comes back. #}
-    <span hidden data-batch-end-refresh hx-get="/s/apply?batch={{ batch_id }}" hx-trigger="sse:complete, sse:complete_with_errors, sse:cancelled"
+    <span hidden data-batch-end-refresh hx-get="/s/apply?batch={{ batch_id }}" hx-trigger="sse:complete, sse:complete_with_errors, sse:cancelled, sse:stopped"
           hx-target="#stage-workspace" hx-swap="innerHTML"></span>
     {% endif %}
 
+    {# phaze-d3m3b: what the batch's jobs say, read from the broker when the card was drawn. Only facts that need
+       the operator, or that explain a wait: a job waiting out its retry delay, and a job SAQ cannot read. #}
+    {% if agents and job_notes %}
+    <ul data-batch-job-notes class="mt-4 space-y-1 text-sm">
+        {% for note in job_notes %}
+        <li data-batch-job-note="{{ note.kind }}" class="{% if note.kind == 'unreadable' %}text-danger{% else %}text-muted{% endif %}">
+            {% if note.kind == "retry" %}
+            The job on agent <span class="font-mono text-xs">{{ note.agent }}</span> failed{% if note.error %} ({{ note.error }}){% endif %}. It is waiting to try again{% if note.at %} at {{ ui.local_time(note.at, utc_line=false) }}{% endif %}.
+            {% elif note.kind == "unreadable" %}
+            Job <span class="font-mono text-xs break-all">{{ note.key }}</span> cannot be read, so no agent can run it as it is. Press Cancel batch: its files go back to Approved once the job has not changed for {{ note.wait_minutes }} minutes.
+            {% else %}
+            Job <span class="font-mono text-xs break-all">{{ note.key }}</span> cannot be read, so no agent can run it. Phaze stops this batch by itself and takes the job out of the queue; nothing to do.
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+
     {# Cancel stops the batch from starting any new file. A file already moving finishes; the rest go
-       back to Approved and the next Execute can dispatch them. Behind the shared confirm dialog. #}
-    {% if agents and status == 'running' %}
+       back to Approved and the next Execute can dispatch them. Behind the shared confirm dialog.
+       phaze-d3m3b: also for a status this card does not know -- unknown never reads as running, and Cancel frees it. #}
+    {% if agents and status not in ('complete', 'complete_with_errors', 'cancelled', 'stopped') %}
+    {% if status != 'running' %}
+    <p data-batch-status-unknown class="mt-4 text-sm text-muted">This batch's state cannot be read. Cancel batch frees it.</p>
+    {% endif %}
     <div class="mt-4 flex justify-end">
         <button type="button" data-cancel-batch
                 onclick="document.getElementById('cancel-batch-confirm').showModal()"

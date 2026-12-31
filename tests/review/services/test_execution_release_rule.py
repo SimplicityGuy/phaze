@@ -301,12 +301,16 @@ async def test_a_job_whose_flags_can_never_be_read_is_skipped_and_the_batch_is_r
     assert await _logs(session, broken) == []
 
 
-@pytest.mark.parametrize("status", ["queued", "active"])
+@pytest.mark.parametrize("status", ["active"])
 @pytest.mark.parametrize("blob", ["not json", "not utf-8", "nested too deep"])
 async def test_an_unfinished_job_that_cannot_be_read_holds_the_batch_until_it_is_gone(
     session: AsyncSession, agent_id: str, redis_client: redis_async.Redis, blob: str, status: str
 ) -> None:
-    """Fail closed: SAQ's own loader reads bytes ours does not, so an unfinished row we cannot read may still be run."""
+    """Fail closed: a RUNNING row SAQ cannot read holds the batch until it is gone, or until Cancel and the wait.
+
+    phaze-d3m3b: one loader, SAQ's own, so "unreadable" now means "SAQ cannot load it either". A QUEUED such row can
+    never run, and is taken out of the queue instead (``tests/review/services/test_execution_dead_batch.py``).
+    """
     proposal_id, _key = await _flagged(session, agent_id)
     key = f"saq:job:phaze-agent-{agent_id}-meta:{uuid.uuid4()}"
     await session.execute(
@@ -565,16 +569,20 @@ async def test_a_save_of_some_rows_leaves_the_job_pinned_and_a_save_of_all_unpin
 async def test_an_unfinished_job_in_a_wide_encoding_is_found_and_holds_the_batch(
     session: AsyncSession, agent_id: str, redis_client: redis_async.Redis, codec: str
 ) -> None:
-    """Finding 3: SAQ's ``json.loads`` reads these bytes, ours does not; the lock query must still find the row."""
+    """Finding 3: SAQ's ``json.loads`` reads these bytes; the lock query must find the row, and (phaze-d3m3b) read it the same way.
+
+    Read, the row is judged like any job: queued, so live, so the batch is held.
+    """
     proposal_id = await _executing(session, agent_id)
-    raw = json.dumps(_blob([_item(proposal_id)], {})).encode(codec)
+    raw = json.dumps({"queue": f"phaze-agent-{agent_id}-meta"} | _blob([_item(proposal_id)], {})).encode(codec)
     assert json.loads(raw)["kwargs"]["batch_id"] == str(_BATCH), "SAQ's loader reads it"
     key = await _job(session, agent_id, {}, status="queued")
     await session.execute(text("UPDATE saq_jobs SET job = :j WHERE key = :k"), {"j": raw, "k": key})
     await session.commit()
     await _age(session)
 
-    assert [job.key for job in await lock_batch_jobs(session, _BATCH)] == [key]
+    (locked,) = await lock_batch_jobs(session, _BATCH)
+    assert (locked.key, locked.blob is not None) == (key, True), "read with SAQ's own loader"
     await session.rollback()
     assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 0
     assert await _status(session, proposal_id) == ProposalStatus.EXECUTING.value
@@ -598,7 +606,11 @@ async def test_a_bad_pinned_ttl_loses_the_unpin_never_the_proof(
         assert await execution_evidence.harvest_commit_flags(session) == 1
 
     assert await _logs(session, proposal_id) == [("completed", RECOVERED_MOVE_OPERATION, True)]
-    assert await _expire_at(session, key) == [None], "the unpin is lost, and the row stays pinned for the next harvest"
+    if path == "release":
+        # phaze-d3m3b: a release deletes its dead job rows once their proofs are saved, so a /saq Retry has nothing to replay.
+        assert await _expire_at(session, key) == [], "proved, then deleted with the release"
+    else:
+        assert await _expire_at(session, key) == [None], "the unpin is lost, and the row stays pinned for the next harvest"
 
 
 @pytest.mark.parametrize("path", ["release", "harvest"])

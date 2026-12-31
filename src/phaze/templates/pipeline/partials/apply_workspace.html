@@ -72,7 +72,7 @@
        empty:hidden until it fires. #}
     {# NOTE the sink must stay byte-empty when no batch runs (whitespace defeats empty:hidden). phaze-4hhli (review R1 F2): a batch already in flight is rendered here on page load, the same card a
        refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch. #}
-    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, skipped_revoked = skipped_revoked, started_at = active_batch.started_at, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, reattached = not started_now %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
+    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, skipped_revoked = skipped_revoked, started_at = active_batch.started_at, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, stopped_reason = active_batch.stopped_reason, job_notes = active_batch.job_notes, reattached = not started_now %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
 
     {% if batch_running %}
     <p id="apply-batch-running-reason" data-batch-running-reason class="px-6 pt-2 text-xs text-muted">Execute is off while this batch runs. It comes back on by itself when the batch ends.</p>
@@ -83,6 +83,8 @@
     <div class="px-6 pt-4">
         {% if cancel_result == "finished" %}
         {{ ui.actionable_alert(title="Already finished", message="This batch had already finished. Nothing was cancelled.", tone="info", id="apply-cancel-result") }}
+        {% elif cancel_result == "waiting" %}
+        {{ ui.actionable_alert(title="Batch cancelled, one job cannot be read", message="No new file will be started. A job of this batch cannot be read, so its files stay held until it has not changed for about 30 minutes. Then they go back to Approved by themselves.", tone="attention", id="apply-cancel-result") }}
         {% elif cancel_result == "released" %}
         {{ ui.actionable_alert(title="The batch had already ended", message="Nothing was running to cancel, but the batch still held proposals. Those it had not started went back to Approved; a file already moving finishes and is recorded.", tone="info", id="apply-cancel-result") }}
         {% else %}

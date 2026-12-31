@@ -11,6 +11,7 @@ doubles -- the abort's real behaviour against a real PostgresQueue is pinned in
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -20,7 +21,7 @@ import uuid
 from bs4 import BeautifulSoup
 from httpx import ASGITransport, AsyncClient
 import pytest
-from sqlalchemy import update
+from sqlalchemy import text, update
 
 from phaze.database import get_session
 from phaze.main import create_app
@@ -469,3 +470,149 @@ async def test_the_progress_stream_closes_on_a_cancelled_batch(app_client: tuple
     assert "event: cancelled" in body
     assert "Batch cancelled. 1 completed and 0 failed before it stopped." in body
     assert "event: close" in body
+
+
+async def test_the_progress_stream_closes_on_a_stopped_batch_and_says_why(
+    app_client: tuple[AsyncClient, AsyncMock], redis_client: redis_async.Redis
+) -> None:
+    """phaze-d3m3b: ``stopped`` is terminal for the stream too, and its end sentence carries the reason."""
+    client, _enqueue = app_client
+    batch_id = uuid.uuid4()
+    await redis_client.hset(
+        f"exec:{batch_id}",
+        mapping={
+            "total": 3,
+            "completed": 1,
+            "failed": 0,
+            "status": "stopped",
+            "stopped_reason": "No job of this batch is left.",
+            "dispatch_summary": "[]",
+        },
+    )
+
+    body = (await client.get(f"/execution/progress/{batch_id}")).text
+
+    assert "event: stopped" in body
+    assert "Batch stopped. No job of this batch is left. 1 completed and 0 failed before it stopped." in body
+    assert "event: close" in body
+
+
+async def test_a_hash_without_a_status_never_reads_as_running(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis, aborted: list[str]
+) -> None:
+    """phaze-d3m3b (c): an unknown status must not read as running; the card says it cannot be read, and Cancel frees it."""
+    client, _enqueue = app_client
+    await _agent(session)
+    await _proposal(session)
+    batch_id = await _start(client, session, redis_client)
+    await redis_client.hdel(f"exec:{batch_id}", "status")
+
+    soup = BeautifulSoup((await client.get("/s/apply", headers={"HX-Request": "true"})).text, "html.parser")
+
+    card = soup.select_one("[data-batch-card]")
+    assert card is not None
+    assert card["data-batch-status"] == "unknown"
+    assert card.select_one("[sse-connect]") is None
+    assert soup.select_one("[data-batch-status-unknown]") is not None
+    assert soup.select_one("[data-cancel-batch]") is not None
+    assert soup.select_one("[data-batch-running-reason]") is None
+
+
+async def _unreadable_job(session: AsyncSession, batch_id: str, status: str) -> str:
+    await create_saq_jobs(session)
+    key = f"saq:job:{uuid.uuid4()}"
+    data = b"\x80" + json.dumps({"function": "execute_approved_batch", "kwargs": {"batch_id": batch_id}}).encode()
+    await session.execute(
+        text("INSERT INTO saq_jobs (key, job, queue, status) VALUES (:k, :j, :q, :s)"),
+        {"k": key, "j": data, "q": "phaze-agent-agent-a-meta", "s": status},
+    )
+    await session.commit()
+    return key
+
+
+async def test_the_running_card_names_a_job_that_cannot_be_read_and_cancel_says_how_long_the_wait_is(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis, aborted: list[str]
+) -> None:
+    """phaze-d3m3b (iii): before Cancel the card names the job, says what is wrong and says to press Cancel; after it, the wait."""
+    client, _enqueue = app_client
+    await _agent(session)
+    await _proposal(session)
+    batch_id = await _start(client, session, redis_client)
+    key = await _unreadable_job(session, batch_id, "active")
+
+    soup = BeautifulSoup((await client.get("/s/apply", headers={"HX-Request": "true"})).text, "html.parser")
+    note = soup.select_one('[data-batch-job-note="unreadable"]')
+    assert note is not None
+    assert " ".join(note.get_text(" ").split()) == (
+        f"Job {key} cannot be read, so no agent can run it as it is."
+        " Press Cancel batch: its files go back to Approved once the job has not changed for 30 minutes."
+    )
+
+    values = await _cancel_location_values(client, batch_id)
+    assert values == {"cancel": "waiting"}
+    assert await _cancel_notice(client, values) == (
+        "⚠ Batch cancelled, one job cannot be read No new file will be started. A job of this batch cannot be read, so its"
+        " files stay held until it has not changed for about 30 minutes. Then they go back to Approved by themselves."
+    )
+    plain = await client.post(f"/execution/batches/{batch_id}/cancel")
+    assert "Batch cancelled, one job cannot be read" in plain.text
+
+
+async def test_the_running_card_says_a_queued_unreadable_job_needs_nothing_and_a_retry_is_waiting_to_try_again(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis, aborted: list[str]
+) -> None:
+    client, _enqueue = app_client
+    await _agent(session)
+    await _proposal(session)
+    batch_id = await _start(client, session, redis_client)
+    await _unreadable_job(session, batch_id, "queued")
+    scheduled = (await now_ms(session)) // 1000 + 120
+    await seed_job(
+        session,
+        "phaze-agent-agent-a-meta",
+        key=f"saq:job:{uuid.uuid4()}",
+        status="queued",
+        blob={
+            "function": "execute_approved_batch",
+            "kwargs": {"batch_id": batch_id, "agent_id": "agent-a"},
+            "attempts": 1,
+            "scheduled": scheduled,
+            "error": "Traceback\nhttpx.ConnectError: controller down",
+        },
+    )
+    await session.commit()
+
+    soup = BeautifulSoup((await client.get("/s/apply", headers={"HX-Request": "true"})).text, "html.parser")
+    queued = soup.select_one('[data-batch-job-note="unreadable_queued"]')
+    retry = soup.select_one('[data-batch-job-note="retry"]')
+    assert queued is not None
+    assert "Phaze stops this batch by itself and takes the job out of the queue; nothing to do." in queued.get_text()
+    assert retry is not None
+    text_ = " ".join(retry.get_text(" ").split())
+    assert text_.startswith("The job on agent agent-a failed (httpx.ConnectError: controller down). It is waiting to try again at")
+    assert "stopped" not in text_.lower()
+
+
+def test_cancel_result_is_waiting_whenever_a_running_job_cannot_be_read() -> None:
+    from phaze.routers.execution import cancel_result
+
+    base = execution_cancel.CancelOutcome(
+        batch_id=uuid.uuid4(), marked=True, released_lock=True, aborted_jobs=0, running_jobs=0, jobs_unknown=False, released=1, still_moving=1
+    )
+    assert cancel_result(base) == "cancelled"
+    assert cancel_result(replace(base, unreadable_running=1)) == "waiting"
+    assert cancel_result(replace(base, marked=False, released=0, still_moving=0, unreadable_running=1)) == "waiting"
+
+
+async def test_a_sentinel_that_is_not_a_batch_id_still_draws_its_card(
+    app_client: tuple[AsyncClient, AsyncMock], redis_client: redis_async.Redis
+) -> None:
+    client, _enqueue = app_client
+    await redis_client.set(ACTIVE_DISPATCH_KEY, "not-a-uuid")
+    await redis_client.hset("exec:not-a-uuid", mapping={"status": "running", "total": "1"})
+    try:
+        response = await client.get("/s/apply", headers={"HX-Request": "true"})
+        assert response.status_code == 200
+        assert "data-batch-job-notes" not in response.text
+    finally:
+        await redis_client.delete("exec:not-a-uuid", ACTIVE_DISPATCH_KEY)

@@ -212,7 +212,7 @@ async def test_a_batch_that_has_ended_keeps_its_card_and_execute_comes_back(
     refresh = running.select_one("[data-batch-end-refresh]")
     assert refresh is not None, "a running card has nothing that brings Execute back when the batch ends"
     assert refresh["hx-get"] == f"/s/apply?batch={batch_id}"
-    assert refresh["hx-trigger"] == "sse:complete, sse:complete_with_errors, sse:cancelled"
+    assert refresh["hx-trigger"] == "sse:complete, sse:complete_with_errors, sse:cancelled, sse:stopped"
     assert refresh["hx-target"] == "#stage-workspace"
     await redis_client.hset(f"exec:{batch_id}", mapping={"status": "complete", "completed": "1"})
     await redis_client.delete(ACTIVE_DISPATCH_KEY)
@@ -228,6 +228,32 @@ async def test_a_batch_that_has_ended_keeps_its_card_and_execute_comes_back(
     assert not _execute_button(soup).has_attr("disabled"), "Execute did not come back when the batch ended"  # type: ignore[attr-defined]
     assert soup.select_one("#apply-confirm") is not None
     assert "1 ready to execute" in soup.select_one("[x-text]")["x-text"]  # type: ignore[index]
+
+
+async def test_a_batch_the_reconciler_stopped_says_so_and_why_and_execute_comes_back(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession, redis_client: redis_async.Redis
+) -> None:
+    """phaze-d3m3b acceptance 3: Execute shows that the batch stopped, and why, in plain words."""
+    client, _enqueue = app_client
+    await _agent(session)
+    await _proposal(session)
+    assert (await post_execute_start(client, session)).status_code == 200
+    batch_id = await redis_client.get(ACTIVE_DISPATCH_KEY)
+    reason = "The job on agent agent-a failed: OSError: [Errno 5] Input/output error"
+    await redis_client.hset(f"exec:{batch_id}", mapping={"status": "stopped", "stopped_reason": reason})
+    await redis_client.delete(ACTIVE_DISPATCH_KEY)
+    await _proposal(session, name="back-in-approved")
+
+    soup = await _apply(client, {"batch": str(batch_id)})
+
+    card = soup.select_one("#apply-execute-response")
+    assert _text(card.select_one("[data-batch-stopped]")) == (  # type: ignore[union-attr]
+        f"Batch stopped. {reason} 0 completed and 0 failed before it stopped."
+        " The files it still held are back in Approved: press Execute to try them again."
+    )
+    assert card.select_one("[sse-connect]") is None  # type: ignore[union-attr]
+    assert card.select_one("[data-cancel-batch]") is None  # type: ignore[union-attr]
+    assert not _execute_button(soup).has_attr("disabled"), "Execute came back"  # type: ignore[attr-defined]
 
 
 async def test_the_dialog_says_to_back_up_first(app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession) -> None:

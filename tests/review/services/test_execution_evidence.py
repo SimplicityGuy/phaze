@@ -59,9 +59,11 @@ async def _job(
     session: AsyncSession, agent_id: str, blob: dict[str, Any], *, status: str = "failed", expire_at: int | None = None, queue: str | None = None
 ) -> str:
     key = f"saq:job:phaze-agent-{agent_id}-meta:{uuid.uuid4()}"
+    queue = queue or f"phaze-agent-{agent_id}-meta"
+    # The blob names its own queue, as every blob SAQ writes does: SAQ's loader refuses one that does not (phaze-d3m3b).
     await session.execute(
         text("INSERT INTO saq_jobs (key, job, queue, status, expire_at) VALUES (:key, :job, :queue, :status, :expire_at)"),
-        {"key": key, "job": json.dumps(blob).encode(), "queue": queue or f"phaze-agent-{agent_id}-meta", "status": status, "expire_at": expire_at},
+        {"key": key, "job": json.dumps({"queue": queue, **blob}).encode(), "queue": queue, "status": status, "expire_at": expire_at},
     )
     await session.commit()
     return key
