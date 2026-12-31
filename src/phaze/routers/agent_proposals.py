@@ -31,6 +31,7 @@ can resolve `Annotated[AsyncSession, Depends(get_session)]` at app-build time
 """
 
 from typing import Annotated
+import unicodedata
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -55,6 +56,7 @@ from phaze.schemas.agent_proposals import (
     ProposalStateResponse,
     destination_display,
 )
+from phaze.services.execution_evidence import save_proofs_before_unstarted_release
 from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
 from phaze.services.stage_status import dedup_resolved_clause
@@ -177,21 +179,27 @@ async def claim_proposal_for_execution(
         if prior is None:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         return JSONResponse(status_code=status.HTTP_200_OK, content=ProposalClaimAnswer(prior_move=prior).model_dump(mode="json"))
-    released = await session.execute(
-        update(RenameProposal)
-        .where(
-            RenameProposal.id == proposal_id,
-            RenameProposal.status == ProposalStatus.EXECUTING.value,
-            RenameProposal.exec_batch_id == body.batch_id,
-            RenameProposal.exec_started_at.is_(None),
-            dedup_resolved_clause(RenameProposal.file_id),
-        )
-        .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None, updated_at=func.now())
-        .returning(RenameProposal.id)
+    set_aside = (
+        RenameProposal.id == proposal_id,
+        RenameProposal.status == ProposalStatus.EXECUTING.value,
+        RenameProposal.exec_batch_id == body.batch_id,
+        RenameProposal.exec_started_at.is_(None),
+        dedup_resolved_clause(RenameProposal.file_id),
     )
-    if released.first() is not None:
-        await session.commit()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SET_ASIDE_REFUSAL)
+    if (await session.execute(select(RenameProposal.id).where(*set_aside))).first() is not None:
+        # phaze-yflu8.4, the release rule (its unstarted-release form: this row's move never began). The batch's job rows
+        # are locked, and whatever they prove for this row recorded, in this transaction before the release; the lock
+        # wait is bounded (``BATCH_JOB_LOCK_TIMEOUT_MS``), so a job row held elsewhere cannot make this answer hang.
+        await save_proofs_before_unstarted_release(session, body.batch_id, [proposal_id])
+        released = await session.execute(
+            update(RenameProposal)
+            .where(*set_aside)
+            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None, updated_at=func.now())
+            .returning(RenameProposal.id)
+        )
+        if released.first() is not None:
+            await session.commit()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SET_ASIDE_REFUSAL)
     # Refused: name the reason from the row as committed now (the UPDATE above matched nothing, so it wrote nothing).
     proposal = await session.get(RenameProposal, proposal_id, populate_existing=True)
     raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_claim_refusal_reason(proposal, body))
@@ -271,8 +279,13 @@ async def _approved_report_has_evidence(session: AsyncSession, proposal_id: uuid
                 )
             )
         ).scalars()
+        # phaze-yflu8.4 (F3): ``body.current_path`` is NFC (``ProposalStatePatch``), while the audit row's destination is
+        # the proposal's name as stored, which may be NFD; both sides are compared in NFC.
         reported = body.current_path
-        return any(reported is None or reported == destination or reported.endswith(f"/{destination}") for destination in rows)
+        return any(
+            reported is None or reported == destination or reported.endswith(f"/{destination}")
+            for destination in (unicodedata.normalize("NFC", row) for row in rows)
+        )
     found = await session.execute(
         select(ExecutionLog.id)
         .where(

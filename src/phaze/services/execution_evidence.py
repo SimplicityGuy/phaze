@@ -38,6 +38,29 @@ double-write, and a row that cannot be read is logged and skipped without stoppi
 releases after them. Every write is idempotent: ``INSERT ... ON CONFLICT DO NOTHING`` and an ``UPDATE`` guarded
 on the status it changes.
 
+**The release rule** (phaze-yflu8.4): :func:`save_batch_move_proofs`. The cron pass below reads only FINISHED
+jobs, and runs before the release in its own transactions, so it cannot be what stands between a flag and a
+release: a job that died active on its last try (stuck, no tries left: not live, not an orphan) was never read,
+and a job that finished between the pass and the release was read before it finished. Either way its row was
+released and its flag refused for ever, since a flag counts only while its proposal is EXECUTING. So every path
+that takes a row out of EXECUTING in a batch -- the reconciler (orphans included), cancel, the claim check's
+set-aside release, the dispatcher's release of rows it never sent, and later the dead-batch cleanup (phaze-d3m3b)
+-- first calls :func:`save_batch_move_proofs` (or :func:`lock_batch_jobs` then :func:`save_locked_proofs`) in the
+SAME transaction as its release: it locks every execute job row of the batch FOR UPDATE, whatever its status,
+records the flags those rows carry, and the caller commits the flags and the release together. Lock order is job
+rows first, then proposal rows, on every path; nothing takes a job row while holding a proposal row. A lock or
+database failure raises :class:`BatchProofsUnavailableError` and the caller releases nothing (the next tick tries
+again); a blob that can never be read is logged and skipped, so it cannot hold the batch for ever -- the next
+Execute then names the destination in its FAILED reason.
+
+A worker that wakes up late. A stuck job with no tries left is released while its worker may still be running
+(a paused host). Its flag write waits for the release's row lock, then lands on a row whose proposal is no longer
+EXECUTING in that batch, so no later harvest records it. What decides the file is the worker's own report: it
+writes its audit row's COMPLETED end before the proposal report, so the report on the now-APPROVED row is
+accepted as a late report with evidence (``routers/agent_proposals``), and a re-dispatched row's claim names
+that move. If its reports are lost again, the next Execute ends FAILED naming the destination: never EXECUTED
+without proof.
+
 When it runs. A flag can change an outcome only while its proposal is EXECUTING (the reconciler harvests before
 it releases), so the pass reads ``saq_jobs`` only while some proposal is EXECUTING -- one probe of
 ``ix_proposals_status`` otherwise. The candidate scan filters on ``status`` and ``queue`` (the leading columns
@@ -52,12 +75,16 @@ CONTROL-ONLY: reads ``saq_jobs`` and writes ``execution_log`` through the contro
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+import math
+import time
 from typing import TYPE_CHECKING, Any
 import uuid
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 import structlog
 
 from phaze.enums.execution import ExecutionStatus
@@ -71,6 +98,8 @@ from phaze.services.enqueue_router import lane_for_task
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -105,15 +134,27 @@ _LOCK_SQL = text(
     """
 )
 
-# SAQ's ``expire_at`` is epoch SECONDS (``now_seconds() + job.ttl`` in ``PostgresQueue._finish``).
+# SAQ's ``expire_at`` is epoch SECONDS (``now_seconds() + job.ttl`` in ``PostgresQueue._finish``), and SAQ's sweep
+# compares it with ``time.time()``, the HOST clock. phaze-yflu8.4 (F5): this used ``EXTRACT(EPOCH FROM NOW())::bigint``,
+# the DATABASE clock at the transaction's START, cast with rounding: up to half a second late from the rounding, plus
+# however far the database's clock runs ahead of the host's (measured 50 ms in the Docker harness, more under load),
+# so a row unpinned with ttl 1 could still be there at the sweep 1.2 s later. The expiry is now the host clock,
+# floored (:func:`_expiry_from_now`): never later than ``ttl`` after the unpin, on the clock the sweep reads. In
+# production the sweep runs on the AGENT's host and this on the controller's; their clocks may differ by a few
+# seconds, which against the 3600 s ``worker_keep_result`` ttl only moves the row's deletion by those seconds.
 _UNPIN_SQL = text(
     """
     UPDATE saq_jobs
-    SET expire_at = EXTRACT(EPOCH FROM NOW())::bigint + :ttl
+    SET expire_at = :expire_at
     WHERE key = :key
       AND expire_at IS NULL
     """
 )
+
+
+def _expiry_from_now(ttl: int) -> int:
+    """SAQ's ``expire_at`` for a row that may go ``ttl`` seconds from now, on the clock SAQ's sweep reads."""
+    return math.floor(time.time()) + ttl
 
 
 def execute_queue_names(agent_ids: list[str]) -> list[str]:
@@ -134,8 +175,12 @@ def _proposal_items(blob: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(item["proposal_id"]): item for item in proposals if isinstance(item, dict) and "proposal_id" in item}
 
 
-async def record_commit_flags(session: AsyncSession, job_key: str, queue: str, blob: dict[str, Any]) -> int:
+async def record_commit_flags(
+    session: AsyncSession, job_key: str, queue: str, blob: dict[str, Any], *, only: Collection[uuid.UUID] | None = None
+) -> int:
     """Write the audit rows the ``moved:`` flags in one execute job's ``blob`` prove. Does NOT commit. Returns rows written.
+
+    ``only``: record just these proposals' flags (a release that takes only some rows out of EXECUTING); ``None``: all.
 
     ``queue`` is the job row's own ``saq_jobs.queue`` column, never a value from the blob. A flag is trusted only
     for a proposal that is still EXECUTING in the batch the job names, whose file belongs to the agent that owns
@@ -157,6 +202,8 @@ async def record_commit_flags(session: AsyncSession, job_key: str, queue: str, b
             continue
         proposal_key = key.removeprefix(EXEC_MOVED_FLAG_PREFIX)
         proposal_id = uuid.UUID(proposal_key)
+        if only is not None and proposal_id not in only:
+            continue
         item = items.get(proposal_key)
         if item is None:
             msg = f"job {job_key} flags proposal {proposal_key} as moved, but does not carry it"
@@ -241,11 +288,43 @@ async def _record_one(session: AsyncSession, log_id: uuid.UUID, proposal_id: uui
     return 1 if result.first() is not None else 0
 
 
-def _pinned_ttl(blob: dict[str, Any]) -> int | None:
-    """The ttl the agent pinned away, or ``None`` when this job was never pinned (an older agent, or no committed move)."""
+_INT64_MAX = 2**63 - 1
+"""``saq_jobs.expire_at`` is a BIGINT."""
+
+
+async def _unpin_recorded(session: AsyncSession, key: str, blob: dict[str, Any]) -> None:
+    """Give a finished, pinned job its expiry back, in a SAVEPOINT of its own. Call it only once EVERY flag of the job is recorded.
+
+    Only the harvest and the strict release (``only=None``) get here: a release that records some rows' flags must
+    not hand the row back to SAQ's sweep while it carries another row's unrecorded flag (independent check of
+    phaze-yflu8.4, finding 1), and the strict lock query no longer reads a finished row once it has an expiry.
+
+    Never costs the proof (finding 4): the flags are recorded in their own savepoint before this runs. A ttl that
+    cannot be read (not an integer, or an expiry past BIGINT) or that the database refuses is logged, and the row
+    stays pinned; the next harvest tries again. A negative ttl ("delete at once") expires it now.
+    """
     meta = blob.get("meta")
     raw = meta.get(EXEC_TTL_BEFORE_PIN_KEY) if isinstance(meta, dict) else None
-    return None if raw is None else int(raw)
+    if raw is None:
+        return  # never pinned: an older agent, or no committed move
+    try:
+        if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+            raise TypeError(type(raw).__name__)
+        ttl = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("exec evidence: a finished execute job's pinned ttl cannot be read; the row stays pinned", job_key=key, ttl=repr(raw)[:64])
+        return
+    if ttl == 0:
+        return  # kept forever by the operator's worker_keep_result; nothing to give back
+    expire_at = _expiry_from_now(max(ttl, 0))
+    if expire_at > _INT64_MAX:
+        logger.warning("exec evidence: a finished execute job's pinned ttl is past any expiry; the row stays pinned", job_key=key, ttl=repr(raw)[:64])
+        return
+    try:
+        async with session.begin_nested():
+            await session.execute(_UNPIN_SQL, {"key": key, "expire_at": expire_at})
+    except (DataError, IntegrityError):
+        logger.warning("exec evidence: the database refused a finished execute job's expiry; the row stays pinned", job_key=key, exc_info=True)
 
 
 async def harvest_commit_flags(session: AsyncSession) -> int:
@@ -290,12 +369,238 @@ async def _harvest_one(session: AsyncSession, key: str) -> int:
     blob = json.loads(bytes(row.job).decode("utf-8"))
     if not isinstance(blob, dict) or blob.get("function") != EXECUTE_TASK:
         return 0
-    written = await record_commit_flags(session, key, row.queue, blob)
-    pinned = _pinned_ttl(blob)
-    if row.expire_at is None and pinned is not None and pinned != 0:
-        # The flags are in the audit log now: let SAQ expire the row as it would have, from now (a negative ttl,
-        # "delete at once", expires it now).
-        await session.execute(_UNPIN_SQL, {"key": key, "ttl": max(pinned, 0)})
+    async with session.begin_nested():
+        written = await record_commit_flags(session, key, row.queue, blob)
+    if row.expire_at is None:
+        # Every flag is in the audit log now: let SAQ expire the row as it would have, from now.
+        await _unpin_recorded(session, key, blob)
     if written:
         logger.warning("exec evidence: recorded committed moves from a finished execute job's flags", job_key=key, rows=written)
     return written
+
+
+# --- the release rule (phaze-yflu8.4) ------------------------------------------------------------------------------
+
+UNFINISHED_STATUSES = ("new", "queued", "active", "aborting")
+"""SAQ statuses a worker may still run or write."""
+
+BATCH_JOB_LOCK_TIMEOUT_MS = 5_000
+"""How long a release waits for one of its batch's job rows. SAQ's own writes hold a job row for one statement, and
+every other holder (a harvest, a cancel's abort, another release) for one short transaction, so a wait this long
+means a stuck holder: the release gives up, releases nothing, and the next tick (or the next claim) tries again.
+Without it, a claim check answering a set-aside copy could hang on a row an idle-in-transaction connection holds."""
+
+
+class BatchProofsUnavailableError(RuntimeError):
+    """The batch's execute job rows could not be locked or read, or a flag could not be written: release nothing."""
+
+
+@dataclass(frozen=True, slots=True)
+class LockedExecuteJob:
+    """One ``saq_jobs`` row of a batch's execute job, locked FOR UPDATE by the transaction that is about to release."""
+
+    key: str
+    queue: str
+    status: str
+    raw: str | None
+    """The stored blob as text, for the compare-and-swap that retires an orphan; ``None`` when it is not UTF-8."""
+    blob: dict[str, Any] | None
+    """The decoded blob; ``None`` when it can never be read (not UTF-8, not JSON, not an object)."""
+    expire_at: int | None
+    now_ms: int
+    """The database clock (``NOW()``) at the read, in SAQ's epoch milliseconds."""
+
+
+# Which rows. Every UNFINISHED row that names the batch, on any queue: those are the jobs that may still run, and the
+# reconciler judges liveness from exactly this set (it used to read it unlocked, ``find_batch_jobs``). And every
+# FINISHED row on the execute queues of the agents whose files the batch holds that is still pinned (``expire_at IS
+# NULL``): a finished job with no pin, or one a harvest already unpinned, has nothing left to save, and a job of
+# another agent cannot vouch for this batch's rows. Index plan: both arms lead with ``status`` (and the second with
+# ``queue``), the leading columns of SAQ's ``(status, queue, ...)`` indexes, so Postgres reads the broker's backlog and
+# those agents' retained execute-lane rows, never the whole table; the batch id's bytes are matched before anything is
+# decoded.
+#
+# Which bytes. SAQ's loader is ``json.loads`` on the stored bytes, which reads UTF-8 (with or without a BOM), UTF-16
+# and UTF-32 (either byte order, with or without a BOM). An UNFINISHED row is matched on the batch id in any of
+# those five byte forms, so a row SAQ could still run but ours cannot decode is found, and holds the batch
+# (``execution_cancel._judge_and_release``). A FINISHED row is matched on UTF-8 only: one ours cannot decode has no
+# proof to save either way. NOT covered: a blob that spells the batch id with JSON ``\u`` escapes; SAQ writes its
+# blobs with ``json.dumps``, which never escapes the ASCII of a UUID.
+_LOCK_BATCH_JOBS_SQL = text(
+    """
+    SELECT key, queue, status, job, expire_at, (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint AS now_ms
+    FROM saq_jobs
+    WHERE (
+            status = ANY(:unfinished)
+            AND (
+                position(convert_to(:batch_id, 'UTF8') IN job) > 0
+                OR position(CAST(:utf16le AS bytea) IN job) > 0
+                OR position(CAST(:utf16be AS bytea) IN job) > 0
+                OR position(CAST(:utf32le AS bytea) IN job) > 0
+                OR position(CAST(:utf32be AS bytea) IN job) > 0
+            )
+        )
+       OR (
+            status = ANY(:finished)
+            AND queue = ANY(:queues)
+            AND expire_at IS NULL
+            AND position(convert_to(:batch_id, 'UTF8') IN job) > 0
+        )
+    ORDER BY key
+    FOR UPDATE
+    """
+)
+
+
+_WIDE_NEEDLES = (("utf16le", "utf-16-le"), ("utf16be", "utf-16-be"), ("utf32le", "utf-32-le"), ("utf32be", "utf-32-be"))
+
+
+def _decode(job: bytes) -> tuple[str | None, dict[str, Any] | None]:
+    try:
+        raw = bytes(job).decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None
+    try:
+        blob = json.loads(raw)
+    except (ValueError, RecursionError):  # RecursionError: nested too deep for the parser
+        return raw, None
+    return raw, blob if isinstance(blob, dict) else None
+
+
+def _is_batch_job(blob: dict[str, Any] | None, batch_id: uuid.UUID) -> bool:
+    kwargs = blob.get("kwargs") if blob is not None else None
+    return blob is not None and blob.get("function") == EXECUTE_TASK and isinstance(kwargs, dict) and kwargs.get("batch_id") == str(batch_id)
+
+
+async def lock_batch_jobs(session: AsyncSession, batch_id: uuid.UUID, *, lock_timeout_ms: int | None = None) -> list[LockedExecuteJob]:
+    """Lock every execute job row of ``batch_id``, whatever its status, in key order. Does NOT commit.
+
+    Returns the rows this batch's execute jobs own, plus any row whose blob cannot be read (``blob is None``). The
+    locks are held until the caller's transaction ends, so no worker can write a flag between this read and the
+    caller's release (which rows: see ``_LOCK_BATCH_JOBS_SQL``). Raises :class:`BatchProofsUnavailableError` on a lock timeout or any
+    database failure, a missing ``saq_jobs`` table included (unknown is not empty); the savepoint it runs in is rolled
+    back, so the caller's transaction stays usable.
+    """
+    try:
+        async with session.begin_nested():
+            agent_ids = sorted(
+                (
+                    await session.execute(
+                        select(FileRecord.agent_id)
+                        .join(RenameProposal, RenameProposal.file_id == FileRecord.id)
+                        .where(RenameProposal.exec_batch_id == batch_id)
+                        .distinct()
+                    )
+                ).scalars()
+            )
+            previous = (await session.execute(select(func.current_setting("lock_timeout")))).scalar_one()
+            # Transaction-local, and undone with the savepoint if the lock fails; restored below if it does not.
+            await session.execute(
+                select(func.set_config("lock_timeout", f"{int(BATCH_JOB_LOCK_TIMEOUT_MS if lock_timeout_ms is None else lock_timeout_ms)}ms", True))
+            )
+            rows = (
+                await session.execute(
+                    _LOCK_BATCH_JOBS_SQL,
+                    {
+                        "unfinished": list(UNFINISHED_STATUSES),
+                        "finished": list(FINISHED_STATUSES),
+                        "queues": execute_queue_names(agent_ids),
+                        "batch_id": str(batch_id),
+                        **{name: str(batch_id).encode(codec) for name, codec in _WIDE_NEEDLES},
+                    },
+                )
+            ).all()
+            await session.execute(select(func.set_config("lock_timeout", previous, True)))
+    except SQLAlchemyError as exc:
+        raise BatchProofsUnavailableError(f"could not lock the execute jobs of batch {batch_id}: {exc}") from exc
+    locked = []
+    for row in rows:
+        raw, blob = _decode(row.job)
+        if blob is None or _is_batch_job(blob, batch_id):
+            locked.append(LockedExecuteJob(row.key, row.queue, row.status, raw, blob, row.expire_at, int(row.now_ms)))
+    return locked
+
+
+async def save_locked_proofs(session: AsyncSession, jobs: list[LockedExecuteJob], *, only: Collection[uuid.UUID] | None = None) -> int:
+    """Record the ``moved:`` flags of ``jobs`` (from :func:`lock_batch_jobs`) in the caller's transaction. Returns rows written.
+
+    Each job in its own SAVEPOINT. A blob that can never be read -- not JSON, a flag naming a proposal the job does not
+    carry, a forged ``log_id``, a value the database refuses -- is logged and skipped: it cannot hold the batch for
+    ever, and without its proof the next Execute ends that row FAILED naming the destination. Any other database
+    failure raises :class:`BatchProofsUnavailableError`, and the caller releases nothing.
+
+    Only a save of EVERY flag (``only=None``) gives a finished job its expiry back, after the flags, in a savepoint
+    of its own (:func:`_unpin_recorded`). A save with ``only`` leaves the row pinned: it may carry a started row's
+    flag that this release did not record, and the harvest unpins it once it has recorded them all.
+    """
+    written = 0
+    for job in jobs:
+        if job.blob is None:
+            logger.warning("exec evidence: an execute job of the released batch cannot be read; released without its flags", job_key=job.key)
+            continue
+        try:
+            async with session.begin_nested():
+                written += await record_commit_flags(session, job.key, job.queue, job.blob, only=only)
+        except (DataError, IntegrityError):
+            logger.warning("exec evidence: the database refused an execute job's flags; released without them", job_key=job.key, exc_info=True)
+            continue
+        except SQLAlchemyError as exc:
+            raise BatchProofsUnavailableError(f"could not record the flags of execute job {job.key}: {exc}") from exc
+        except Exception:  # a blob that can never be read; see the docstring
+            logger.warning("exec evidence: an execute job's flags cannot be read; released without them", job_key=job.key, exc_info=True)
+            continue
+        if only is None and job.status in FINISHED_STATUSES and job.expire_at is None:
+            try:
+                await _unpin_recorded(session, job.key, job.blob)
+            except SQLAlchemyError as exc:
+                raise BatchProofsUnavailableError(f"could not give execute job {job.key} its expiry back: {exc}") from exc
+    return written
+
+
+async def save_batch_move_proofs(session: AsyncSession, batch_id: uuid.UUID, *, only: Collection[uuid.UUID] | None = None) -> list[LockedExecuteJob]:
+    """THE RELEASE RULE, strict form: call this, in the same transaction, right before an UPDATE that takes rows of ``batch_id`` out of EXECUTING.
+
+    When to use which. THIS function for any release that may take a STARTED row (``exec_started_at`` set) out of
+    EXECUTING -- the reconciler, and the dead-batch cleanup (phaze-d3m3b) -- and stop on its error: such a row's move
+    may have committed, and its flag may be the only proof. :func:`save_proofs_before_unstarted_release` only for a
+    release whose own UPDATE says ``exec_started_at IS NULL``, which no flag can concern.
+
+    Locks every execute job row of the batch (:func:`lock_batch_jobs`), records their flags (:func:`save_locked_proofs`;
+    ``only`` limits that to the rows the caller releases), and returns the locked rows. The caller then releases and
+    COMMITS: the flags and the release land together, and the row locks keep every worker's write out until they have.
+    Raises :class:`BatchProofsUnavailableError`: release nothing, and let the next attempt try again.
+    """
+    jobs = await lock_batch_jobs(session, batch_id)
+    await save_locked_proofs(session, jobs, only=only)
+    return jobs
+
+
+async def save_proofs_before_unstarted_release(session: AsyncSession, batch_id: uuid.UUID, proposal_ids: Collection[uuid.UUID]) -> None:
+    """THE RELEASE RULE, unstarted-release form: for a release whose UPDATE itself says ``exec_started_at IS NULL``. Never blocks it.
+
+    When to use which. THIS function only when the releasing UPDATE carries ``exec_started_at IS NULL`` in its WHERE
+    (decided in the write, never in an earlier read: a claim that lands between the two keeps its row). Any release
+    that may take a STARTED row must use :func:`save_batch_move_proofs` and stop on its error.
+
+    Used by cancel, the claim check's set-aside release, and the dispatcher's release of rows it never sent. Such a
+    row cannot carry a flag: a job writes ``moved:`` only after the claim check said yes, and that yes stamps
+    ``exec_started_at`` in the same UPDATE (``routers/agent_proposals``); nothing clears the stamp but a release that
+    also takes the row out of the batch. No path writes a flag without that stamp: the legacy commit-marker replay
+    writes none (``tasks/execution._compute_proposed`` flags only a commit or a match with this job's own intent hash),
+    an agent older than phaze-7c4gr writes no flags at all, one older than phaze-hbfms is never dispatched to
+    (phaze-xxmru), and a replay that skips the claim does so only for a proposal whose move began in that same job,
+    after its claim. So the proofs are saved, under the same locks and in the same transaction,
+    whenever the broker can be read, and when it cannot the release goes ahead, as these paths always have (a cancel
+    with an unreadable broker still releases its unstarted rows, phaze-o63kv). A release of STARTED rows (the
+    reconciler, the dead-batch cleanup) must use :func:`save_batch_move_proofs` and stop on its error.
+    """
+    if not proposal_ids:
+        return
+    try:
+        await save_batch_move_proofs(session, batch_id, only=proposal_ids)
+    except BatchProofsUnavailableError:
+        logger.warning(
+            "exec evidence: the batch's job rows could not be locked; releasing rows whose move never began anyway",
+            batch_id=str(batch_id),
+            exc_info=True,
+        )

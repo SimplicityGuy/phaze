@@ -55,7 +55,7 @@ async def _job(session: AsyncSession, batch_id: uuid.UUID, status: str, *, agent
     key = f"saq:job:{uuid.uuid4()}"
     await seed_job(
         session,
-        f"phaze-agent-{agent_id}-io",
+        f"phaze-agent-{agent_id}-meta",  # the execute lane's queue, the only one an execute job is ever routed to
         key=key,
         status=status,
         blob={"function": "execute_approved_batch", "kwargs": {"batch_id": str(batch_id), "agent_id": agent_id}, **blob},
@@ -401,14 +401,16 @@ async def test_an_orphan_a_worker_wrote_to_since_the_read_is_left_alone_and_so_a
     first = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
     second = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
     await _set_agent(session, "dead")
-    real_find = execution_cancel.find_batch_jobs
+    # phaze-yflu8.4: the reconciler reads the jobs under a row lock now (``lock_batch_jobs``), so no OTHER connection can
+    # write between the read and the delete; the compare-and-swap still guards the read itself.
+    real_lock = execution_cancel.lock_batch_jobs
 
-    async def _read_then_a_worker_touches_the_second(s: AsyncSession, b: uuid.UUID) -> list[BatchJob]:
-        jobs = await real_find(s, b)
+    async def _read_then_a_worker_touches_the_second(s: AsyncSession, b: uuid.UUID) -> list[Any]:
+        jobs = await real_lock(s, b)
         await s.execute(text("UPDATE saq_jobs SET job = convert_to(convert_from(job, 'UTF8') || ' ', 'UTF8') WHERE key = :key"), {"key": second})
         return jobs
 
-    monkeypatch.setattr(execution_cancel, "find_batch_jobs", _read_then_a_worker_touches_the_second)
+    monkeypatch.setattr(execution_cancel, "lock_batch_jobs", _read_then_a_worker_touches_the_second)
 
     assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 0, "released": 0, "started": 0}
     assert await _statuses(session, ids) == ["executing", "executing"]

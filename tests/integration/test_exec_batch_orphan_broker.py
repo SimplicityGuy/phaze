@@ -242,21 +242,25 @@ async def test_a_worker_that_touches_the_job_after_the_read_wins_over_the_retire
     """Acceptance 3: the reconciler read a stuck job, then its worker came back to life and touched it (SAQ's own write).
 
     The DELETE compares the whole stored job, so it deletes nothing, the rows stay, and the job keeps running.
+
+    phaze-yflu8.4: the reconciler now reads the jobs WITH a row lock (``lock_batch_jobs``), so the worker's own write
+    can no longer land between the read and the delete: it lands before the lock, and is seen, or waits until the
+    reconciler commits (the late worker, ``tests/integration/test_exec_release_rule_concurrency.py``). This is the first
+    case: the worker comes back after the reconciler found the batch over, just before its jobs are read.
     """
     _, maker = committed_db
     queue, _ = stage_env
     batch_id, ids = await _world(maker, last_seen_ago_s=3_600)
     job = await _started_job(queue, batch_id, silent_for_ms=_TWO_HOURS_MS)
-    real_find = execution_cancel.find_batch_jobs
+    real_lock = execution_cancel.lock_batch_jobs
 
-    async def _read_then_the_worker_touches_it(session: AsyncSession, b: uuid.UUID) -> list[execution_cancel.BatchJob]:
-        jobs = await real_find(session, b)
+    async def _the_worker_touches_it_then_read(session: AsyncSession, b: uuid.UUID) -> list[Any]:
         running = await queue.job(job.key)
         assert running is not None
         await running.update()  # the move engine's progress touch (tasks/execution._job_toucher)
-        return jobs
+        return await real_lock(session, b)
 
-    monkeypatch.setattr(execution_cancel, "find_batch_jobs", _read_then_the_worker_touches_it)
+    monkeypatch.setattr(execution_cancel, "lock_batch_jobs", _the_worker_touches_it_then_read)
 
     assert await _reconcile(maker) == {"batches": 0, "released": 0, "started": 0}
     still = await queue.job(job.key)

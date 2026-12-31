@@ -74,6 +74,21 @@ _MoveStep = _filesystem.MoveStep
 
 _MOVED_FLAG_PREFIX = EXEC_MOVED_FLAG_PREFIX
 _MOVE_INTENT_PREFIX = "move_intent_hash:"
+# phaze-yflu8.4 (independent check, finding 2): what was at the destination when the intent hash was taken, written in
+# the SAME ``job.update`` as the hash and never apart from it. The hash proves what the source was; only this says
+# whether a file found at the destination on a replay can be this job's. See ``_destination_state_at_intent``.
+_MOVE_INTENT_DEST_PREFIX = "move_intent_dest:"
+_DEST_ABSENT = "absent"
+_DEST_SAME_FILE = "same_file"
+_DEST_OURS = "ours"
+_DEST_OCCUPIED = "occupied"
+_DEST_UNKNOWN = "unknown"
+_DEST_STATES_THAT_PROVE = frozenset({_DEST_ABSENT, _DEST_SAME_FILE, _DEST_OURS})
+_UNPROVEN_DEST_WHY = {
+    _DEST_OCCUPIED: "already held a file before this job's first write",
+    _DEST_UNKNOWN: "could not be read before this job's first write",
+    None: "was not checked before this job's first write (an intent written by an older agent)",
+}
 _CLAIM_REFUSED_PREFIX = "claim_refused:"
 # phaze-7c4gr: the job's SAQ ``ttl`` before the first ``moved:`` flag pinned it to 0 (keep the row forever). A job
 # that dies with a committed move unreported keeps its row, flags included, until the controller has copied them
@@ -95,6 +110,10 @@ class ExecCommittedReportError(RuntimeError):
 
 class ExecOutcomePersistenceError(RuntimeError):
     """Write-ahead identity or a terminal failure needs persistence before acknowledgement."""
+
+
+class ExecUnprovenReplayError(RuntimeError):
+    """A replay found the source gone and a file at the destination that this job's intent cannot vouch for."""
 
 
 class ExecBatchTerminalReportError(RuntimeError):
@@ -359,6 +378,48 @@ def _move_began_in_this_job(item: ExecuteBatchProposalItem, job_meta: dict[str, 
     return any(f"{prefix}{item.proposal_id}" in job_meta for prefix in (_MOVED_FLAG_PREFIX, _MOVE_INTENT_PREFIX, "failed_step:"))
 
 
+def _destination_state_at_intent(primitives: _filesystem.FilesystemPrimitives, source: Path, destination: Path, proposal_id: uuid.UUID) -> str:
+    """What is at ``destination`` before this job's first write, for the intent (``_MOVE_INTENT_DEST_PREFIX``).
+
+    ``absent``: nothing. ``same_file``: the source's own entry (a hard link, or a case-only rename), which a commit
+    of ours only unlinks the source from. ``ours``: this proposal's commit marker is there, so the copy is the one an
+    earlier job published, which this job reclaims. ``occupied``: anything else; our move refuses to overwrite it, so
+    no commit of ours can follow, and a replay that finds the source gone cannot tell it from this file.
+    ``unknown``: it could not be read (permission, a stale mount); a replay treats it as ``occupied``, never as absent.
+    """
+    try:
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            return _DEST_ABSENT
+        if primitives.is_same_file(source, destination):
+            return _DEST_SAME_FILE
+        if primitives.commit_marker_present(destination, proposal_id):
+            return _DEST_OURS
+    except OSError:
+        return _DEST_UNKNOWN
+    return _DEST_OCCUPIED
+
+
+def _refuse_an_unproven_replay(
+    item: ExecuteBatchProposalItem, scan_roots: list[str], primitives: _filesystem.FilesystemPrimitives, dest_state: object, step: _MoveStep
+) -> None:
+    """Raise when the source is gone and a file is at the destination that this job's intent cannot vouch for.
+
+    A marker of this proposal at the destination is left to the engine, which has always adopted it (an older
+    agent's cross-filesystem move that died before removing its marker); no flag is written for it. The reason
+    carries "the source is missing", the words Review again reads as "a move that may have happened: look there first".
+    """
+    source, root = primitives.resolve_containment(item.source_path, scan_roots)
+    destination = primitives.resolve_destination(item, source, root, scan_roots)
+    if source.exists() or not destination.exists() or primitives.commit_marker_present(destination, item.proposal_id):
+        return
+    step.current = "verify"
+    why = _UNPROVEN_DEST_WHY.get(dest_state if isinstance(dest_state, str) else None, _UNPROVEN_DEST_WHY[_DEST_UNKNOWN])
+    msg = f"the source is missing, and the destination {why}, so phaze cannot prove this file was moved there; nothing was adopted: {destination}"
+    raise ExecUnprovenReplayError(msg)
+
+
 async def _compute_proposed(
     item: ExecuteBatchProposalItem,
     scan_roots: list[str],
@@ -366,13 +427,29 @@ async def _compute_proposed(
     step: _MoveStep,
     primitives: _filesystem.FilesystemPrimitives,
 ) -> Path:
-    """Persist source identity before mutation, then retain committed SAQ corroboration."""
+    """Persist source identity before mutation, then retain committed SAQ corroboration.
+
+    The intent (phaze-yflu8.4, independent check, finding 2). Before its first write, a job stores the source's
+    hash AND what was at the destination (:func:`_destination_state_at_intent`), in one ``job.update``; a retry keeps
+    both as stored. On a replay that finds the source gone and a file at the destination, the stored hash counts as
+    proof that this job moved it there -- for the engine's replay check, the report and the ``moved:`` flag -- only
+    when the destination was absent, the source's own entry, or this proposal's marked copy. Otherwise the proposal
+    ends FAILED naming the destination (:func:`_refuse_an_unproven_replay`). An intent without the destination state
+    (an older agent's) is treated as occupied: it costs only a job killed between its commit and its flag write.
+
+    The case that stays open: the destination is absent at intent time, then somebody else puts identical bytes
+    there and deletes the source before the retry. The hash matches, and that file is counted as this job's move.
+    """
     job_meta = dict(getattr(job, "meta", None) or {}) if job is not None else {}
     intent_key = f"{_MOVE_INTENT_PREFIX}{item.proposal_id}"
+    dest_key = f"{_MOVE_INTENT_DEST_PREFIX}{item.proposal_id}"
     intent_hash = job_meta.get(intent_key)
     had_intent = intent_hash is not None
     hashed_now = False
     moved = job_meta.get(_moved_flag_key(item.proposal_id)) is not None
+    intent_proves = had_intent and job_meta.get(dest_key) in _DEST_STATES_THAT_PROVE
+    if had_intent and not intent_proves and not moved:
+        _refuse_an_unproven_replay(item, scan_roots, primitives, job_meta.get(dest_key), step)
     if job is not None and intent_hash is None and not moved:
         # Write ahead of the destructive operation: a restart between rename and
         # moved:* persistence must still identify THIS proposal's destination.
@@ -388,7 +465,9 @@ async def _compute_proposed(
             if item.sha256_hash is not None and intent_hash != item.sha256_hash:
                 raise ValueError("sha256 mismatch for move source")
             hashed_now = True
+            # The hash and the destination's state are written together, in this one update, and never apart.
             job_meta[intent_key] = intent_hash
+            job_meta[dest_key] = _destination_state_at_intent(primitives, source, destination, item.proposal_id)
             try:
                 await job.update(meta=job_meta)
             except Exception as exc:
@@ -400,12 +479,21 @@ async def _compute_proposed(
     request = _filesystem.FilesystemMoveRequest(
         item=checked_item,
         scan_roots=scan_roots,
-        replay_corroborated=moved or had_intent,
+        replay_corroborated=moved or intent_proves,
         source_verified=hashed_now,
     )
     step.current = "copy"
     result = await _filesystem.LocalExecutionFilesystemEngine(primitives).move(request, step)
-    if result.committed_now and job is not None:
+    # phaze-yflu8.4 (F2): the flag records that THIS proposal's move happened, whichever attempt did it. An attempt
+    # whose rename committed knows it; so does a replay the engine let through with our stored intent hash -- it
+    # found the source gone and the destination's sha256 equal to the hash this job took before its first write
+    # (``checked_item`` carries that hash, and the engine verifies against it). Without the flag, an earlier
+    # attempt whose flag write was lost leaves no proof once the batch is released. Nothing else is flagged: bytes at
+    # the destination that no intent of ours vouches for, and a replay proven only by a legacy commit marker (the
+    # engine adopts that one and this job reports it, but this job's own hash never saw the source). Since the
+    # independent check (finding 2), the stored intent proves the replay only with a destination state that says the
+    # file there can be this job's (``intent_proves``); every other such replay was refused above.
+    if job is not None and not moved and (result.committed_now or intent_proves):
         updated_job_meta = dict(getattr(job, "meta", None) or {})
         updated_job_meta[_moved_flag_key(item.proposal_id)] = "1"
         try:

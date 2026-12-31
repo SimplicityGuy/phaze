@@ -94,10 +94,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
+import math
 from typing import TYPE_CHECKING, Any, cast
 
+from asyncpg import exceptions as pg_exc
 from saq.job import Status
 from sqlalchemy import CursorResult, func, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 import structlog
 
 from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
@@ -106,7 +109,15 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY, BATCH_KEY_PREFIX, CANCELLED_STATUS, _get_cancel_batch_script
 from phaze.services.agent_liveness import AgentStatus, classify
 from phaze.services.enqueue_router import lane_for_task
-from phaze.services.execution_evidence import harvest_commit_flags, record_commit_flags
+from phaze.services.execution_evidence import (
+    UNFINISHED_STATUSES,
+    BatchProofsUnavailableError,
+    LockedExecuteJob,
+    harvest_commit_flags,
+    lock_batch_jobs,
+    save_locked_proofs,
+    save_proofs_before_unstarted_release,
+)
 
 
 if TYPE_CHECKING:
@@ -210,10 +221,21 @@ class BatchJob:
         return _as_int(self.blob.get("attempts"), 0) > 0
 
 
+def _batch_job(locked: LockedExecuteJob) -> BatchJob:
+    return BatchJob(key=locked.key, queue=locked.queue, status=locked.status, blob=locked.blob or {}, now_ms=locked.now_ms, raw=locked.raw)
+
+
+# SAQ stores these fields as 64-bit integers. A value past that range is not one SAQ wrote, and an unbounded int past
+# ~1e308 makes ``(now_ms - started) / 1000`` raise OverflowError, which would stop the whole reconcile pass.
+_INT64_MAX = 2**63 - 1
+
+
 def _as_int(value: object, default: int) -> int:
     if isinstance(value, bool):
         return default
-    if isinstance(value, int | float):
+    if isinstance(value, int):
+        return value if abs(value) <= _INT64_MAX else default
+    if isinstance(value, float) and math.isfinite(value) and abs(value) <= _INT64_MAX:  # SAQ's loader takes NaN and Infinity; int() of either raises
         return int(value)
     return default
 
@@ -311,11 +333,10 @@ async def retire_orphaned_jobs(session: AsyncSession, jobs: list[BatchJob]) -> b
             for job in jobs:
                 if job.raw is None:
                     raise _OrphanChangedError(job.key)
-                # phaze-7c4gr: a queued or stuck job can carry ``moved:`` flags -- the one proof that its move happened
-                # (services/execution_evidence). Copy them into the audit log in this same savepoint BEFORE the DELETE
-                # destroys them; if that fails, nothing is deleted. ANY new code that deletes execute ``saq_jobs`` rows
-                # (phaze-d3m3b: dead job rows) must do the same first.
-                await record_commit_flags(session, job.key, job.queue, job.blob)
+                # phaze-7c4gr / phaze-yflu8.4: a queued or stuck job can carry ``moved:`` flags -- the one proof that its
+                # move happened. The caller has already recorded them, under the lock these rows are still held by, in
+                # this same transaction (``save_locked_proofs``). ANY new code that deletes execute ``saq_jobs`` rows
+                # (phaze-d3m3b: dead job rows) must call ``save_batch_move_proofs`` first, the same way.
                 deleted = (
                     await session.execute(_RETIRE_ORPHANED_JOB_SQL, {"key": job.key, "status": job.status, "raw": job.raw})
                 ).scalar_one_or_none()
@@ -396,6 +417,21 @@ async def release_unstarted_proposals(session: AsyncSession, batch_id: uuid.UUID
     return cast("CursorResult[Any]", result).rowcount
 
 
+async def release_unstarted_proposals_with_proofs(session: AsyncSession, batch_id: uuid.UUID) -> int:
+    """The release rule (its unstarted-release form), then :func:`release_unstarted_proposals`. Does NOT commit.
+
+    Returns how many rows went back. The job rows are locked AFTER :func:`cancel_batch`'s aborts, which write them on
+    their own connections, so this transaction never waits on itself.
+    """
+    unstarted = select(RenameProposal.id).where(
+        RenameProposal.exec_batch_id == batch_id,
+        RenameProposal.status == ProposalStatus.EXECUTING.value,
+        RenameProposal.exec_started_at.is_(None),
+    )
+    await save_proofs_before_unstarted_release(session, batch_id, set((await session.execute(unstarted)).scalars()))
+    return await release_unstarted_proposals(session, batch_id)
+
+
 async def count_started_proposals(session: AsyncSession, batch_id: uuid.UUID) -> int:
     """Rows of ``batch_id`` still EXECUTING whose move has begun: the files a cancel lets finish."""
     stmt = (
@@ -457,7 +493,7 @@ async def cancel_batch(*, session: AsyncSession, redis_client: Redis, task_route
             except Exception:  # an abort that fails leaves a job that will be refused at every claim; never fail the cancel
                 logger.exception("cancel: could not abort a queued execute job", batch_id=str(batch_id), job_key=job.key)
         running += 1
-    released = await release_unstarted_proposals(session, batch_id)
+    released = await release_unstarted_proposals_with_proofs(session, batch_id)
     still_moving = await count_started_proposals(session, batch_id)
     await session.commit()
     outcome = CancelOutcome(
@@ -499,20 +535,99 @@ async def _batch_hash_over(redis_client: Redis, batch_id: uuid.UUID) -> bool:
     return text_status in TERMINAL_BATCH_STATUSES
 
 
+@dataclass(frozen=True, slots=True)
+class _Released:
+    """What one batch's release did."""
+
+    released: int
+    started: int
+    jobs: list[BatchJob]
+    orphans: list[BatchJob]
+    gone: set[str]
+
+
+async def _release_if_over(session: AsyncSession, batch_id: uuid.UUID) -> _Released | None:
+    """Release ``batch_id``'s EXECUTING rows if none of its jobs is live, under the release rule. Does NOT commit.
+
+    phaze-yflu8.4: EVERY execute job row of the batch, whatever its status, is locked before liveness is judged, and
+    the locks are held until the caller commits the release. No worker can then finish, retry or write a flag between
+    this read and the release, and the flags of every job -- one stuck on its last try, one that finished a moment
+    ago -- are recorded in the release's own transaction. All of it runs in a SAVEPOINT: a batch that is left alone
+    (still live, or its state unknown) rolls it back, which drops its locks at once. ``None``: left alone.
+    """
+    held = await session.begin_nested()
+    try:
+        outcome = await _judge_and_release(session, batch_id)
+    except BaseException:
+        await held.rollback()
+        raise
+    if outcome is None:
+        await held.rollback()  # still running, or its state unknown: drop the locks
+    else:
+        await held.commit()
+    return outcome
+
+
+async def _judge_and_release(session: AsyncSession, batch_id: uuid.UUID) -> _Released | None:
+    """The body of :func:`_release_if_over`, inside its SAVEPOINT, which the caller rolls back on ``None`` or an error."""
+    try:
+        locked = await lock_batch_jobs(session, batch_id)
+        unreadable = [job.key for job in locked if job.blob is None and job.status in UNFINISHED_STATUSES]
+        if unreadable:
+            # Fail closed: an unfinished row we cannot read may still be run, since SAQ's own loader takes bytes
+            # ours does not (``json.loads`` on bytes also reads UTF-16 and UTF-32; the lock query finds such a row by
+            # the batch id in all five byte forms, see ``_LOCK_BATCH_JOBS_SQL``). As before phaze-yflu8.4, when
+            # such a row made the job query raise. Only a FINISHED unreadable row, which nothing runs again, is
+            # skipped and released (``save_locked_proofs``). No way out is built here; phaze-d3m3b (dead batches) owns it.
+            logger.warning("exec reconcile: an unfinished job of the batch cannot be read; left alone", batch_id=str(batch_id), keys=unreadable)
+            return None
+        jobs = [_batch_job(job) for job in locked if job.blob is not None and job.status in UNFINISHED_STATUSES]
+        # Only a job that waits for its own worker can be an orphan; a heartbeating one is being run right now.
+        gone = await find_gone_agents(session, {job.agent_id for job in jobs if job.awaits_its_worker and job.agent_id is not None})
+    except (BatchProofsUnavailableError, BatchJobsUnreadableError):
+        logger.warning("exec reconcile: could not lock the batch's jobs or read their agents; left alone", batch_id=str(batch_id), exc_info=True)
+        return None
+    orphans = [job for job in jobs if job.awaits_its_worker and job.agent_id in gone]
+    orphan_keys = {job.key for job in orphans}
+    if any(job.live for job in jobs if job.key not in orphan_keys):
+        return None
+    try:
+        await save_locked_proofs(session, locked)
+    except BatchProofsUnavailableError:
+        logger.warning("exec reconcile: could not save the batch's move proofs; left alone", batch_id=str(batch_id), exc_info=True)
+        return None
+    if orphans and not await retire_orphaned_jobs(session, orphans):
+        return None
+    started = await count_started_proposals(session, batch_id)
+    result = await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.exec_batch_id == batch_id, RenameProposal.status == ProposalStatus.EXECUTING.value)
+        .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None, updated_at=func.now())
+    )
+    return _Released(cast("CursorResult[Any]", result).rowcount, started, jobs, orphans, gone)
+
+
+# Database and connection faults end the pass as before: the session may be unusable, and the next tick retries the
+# whole pass. Cancellation is a BaseException and is never caught. Anything else is one batch's own fault (below).
+_RECONCILE_PROPAGATES: tuple[type[Exception], ...] = (SQLAlchemyError, pg_exc.PostgresError, pg_exc.InterfaceError, OSError)
+
+
 async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis, *, grace_seconds: int = RECONCILE_GRACE_SECONDS) -> dict[str, int]:
     """Release the EXECUTING rows of every batch that is over: hash gone or terminal, and no live job. COMMITS.
 
     Returns ``{"batches": released batches, "released": rows released, "started": of which had begun moving}``.
-    A batch whose state cannot be read (Redis or ``saq_jobs`` unreadable) is left alone.
+    A batch whose state cannot be read (Redis or ``saq_jobs`` unreadable) is left alone. A batch whose release raises
+    anything else is logged with its id and traceback, keeps every row, and the pass goes on to the next batch;
+    database and connection errors, and cancellation, end the pass (``_RECONCILE_PROPAGATES``).
     """
     # phaze-rijfy: ``updated_at`` is written by the DATABASE clock (``now()`` in the claim), so the cutoff is read from that same clock. The host
     # clock can differ by tens of milliseconds, which with a zero grace made a just-claimed row look too new. ``clock_timestamp()``, not ``now()``:
     # ``now()`` is the transaction start, which a row written in this same transaction would equal and fail the strict ``<``.
     cutoff = func.clock_timestamp() - timedelta(seconds=grace_seconds)
     # phaze-7c4gr: first, copy the commit flags of every finished execute job into the audit log, each in its own short
-    # transaction, so a row released below and re-dispatched can prove its move happened. A failure there releases
-    # nothing less: it is logged and the pass goes on. Any deletion of dead execute job rows added here (phaze-d3m3b)
-    # must come AFTER this harvest, or call ``record_commit_flags`` itself as ``retire_orphaned_jobs`` does.
+    # transaction, and give harvested rows their expiry back. This pass is no longer what protects a release: each
+    # release below saves its own batch's proofs under its own locks (phaze-yflu8.4). Any deletion of dead execute
+    # job rows added here (phaze-d3m3b) must call ``save_batch_move_proofs`` in its own transaction first.
     await harvest_commit_flags(session)
     candidates = (
         (
@@ -530,7 +645,7 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
         .all()
     )
     totals = {"batches": 0, "released": 0, "started": 0}
-    for batch_id in (candidate for candidate in candidates if candidate is not None):
+    for batch_id in sorted(candidate for candidate in candidates if candidate is not None):  # a stable order, pass to pass
         try:
             if not await _batch_hash_over(redis_client, batch_id):
                 continue
@@ -538,26 +653,18 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
             logger.warning("exec reconcile: could not read the batch hash; left alone", batch_id=str(batch_id), exc_info=True)
             continue
         try:
-            jobs = await find_batch_jobs(session, batch_id)
-            # Only a job that waits for its own worker can be an orphan; a heartbeating one is being run right now.
-            gone = await find_gone_agents(session, {job.agent_id for job in jobs if job.awaits_its_worker and job.agent_id is not None})
-        except BatchJobsUnreadableError:
-            logger.warning("exec reconcile: could not read the batch's jobs or their agents; left alone", batch_id=str(batch_id), exc_info=True)
+            outcome = await _release_if_over(session, batch_id)
+        except _RECONCILE_PROPAGATES:
+            raise
+        except Exception:
+            # One batch's unexpected fault must not end the pass for every other batch. Fail closed: its savepoint is
+            # already rolled back (``_release_if_over``), so nothing of it is released and its proofs stay where they were.
+            logger.exception("exec reconcile: releasing the batch failed; nothing of it is released, next batch", batch_id=str(batch_id))
             continue
-        orphans = [job for job in jobs if job.awaits_its_worker and job.agent_id in gone]
-        orphan_keys = {job.key for job in orphans}
-        if any(job.live for job in jobs if job.key not in orphan_keys):
+        if outcome is None:
             continue
-        if orphans and not await retire_orphaned_jobs(session, orphans):
-            continue
-        started = await count_started_proposals(session, batch_id)
-        result = await session.execute(
-            update(RenameProposal)
-            .where(RenameProposal.exec_batch_id == batch_id, RenameProposal.status == ProposalStatus.EXECUTING.value)
-            .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None, updated_at=func.now())
-        )
-        released = cast("CursorResult[Any]", result).rowcount
         await session.commit()
+        released, started = outcome.released, outcome.started
         if not released:
             continue
         totals["batches"] += 1
@@ -567,9 +674,9 @@ async def reconcile_stranded_batches(session: AsyncSession, redis_client: Redis,
             "exec reconcile: released the EXECUTING rows of a batch whose hash is gone and whose jobs are not live",
             batch_id=str(batch_id),
             released=released,
-            stale_jobs=len(jobs),
-            orphaned_jobs_retired=len(orphans),
-            gone_agents=sorted(gone),
+            stale_jobs=len(outcome.jobs),
+            orphaned_jobs_retired=len(outcome.orphans),
+            gone_agents=sorted(outcome.gone),
         )
         if started:
             # These files' moves had begun when the batch died. The next Execute retries each one; the engine replays
