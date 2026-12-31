@@ -39,9 +39,27 @@ def test_the_api_port_is_bound_to_api_bind_ip_with_a_loopback_default() -> None:
     assert _service(COMPOSE, "api")["ports"] == ["${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"]
 
 
+DEV_TLS_SANS = "PHAZE_API_TLS_SANS=${PHAZE_API_TLS_SANS:-localhost,127.0.0.1,api}"
+DEV_CONTROL_ENV = "PHAZE_CONTROL_ENV=${PHAZE_CONTROL_ENV:-dev}"
+
+
 def test_the_dev_overlay_keeps_the_host_check_on() -> None:
     """``just up-dev`` skips the entrypoint that normally supplies the names, so the overlay sets them."""
-    assert _service(DEV_COMPOSE, "api")["environment"] == ["PHAZE_API_TLS_SANS=${PHAZE_API_TLS_SANS:-localhost,127.0.0.1,api}"]
+    assert DEV_TLS_SANS in _service(DEV_COMPOSE, "api")["environment"]
+
+
+def test_the_dev_overlay_api_sets_exactly_the_host_names_and_dev_mode_and_the_base_file_stays_production() -> None:
+    """The overlay's api environment is exactly these two entries, so nothing else slips in unnoticed (phaze-64ozp).
+
+    ``PHAZE_CONTROL_ENV`` defaults to ``dev`` only here: ``just up-dev`` may run without an operator password.
+    ``docker-compose.yml`` itself defaults the api to ``production``, which refuses to start without one.
+    """
+    environment = _service(DEV_COMPOSE, "api")["environment"]
+    assert sorted(environment) == sorted([DEV_TLS_SANS, DEV_CONTROL_ENV])
+    assert len(environment) == 2, environment
+    base = _service(COMPOSE, "api")["environment"]
+    control = [entry for entry in base if entry.startswith("PHAZE_CONTROL_ENV=")]
+    assert control == ["PHAZE_CONTROL_ENV=${PHAZE_CONTROL_ENV:-production}"], control
 
 
 def _compose_config(tmp_path: Path, *files: Path, env: dict[str, str]) -> dict[str, Any]:

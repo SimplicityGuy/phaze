@@ -20,6 +20,9 @@ services:
       # the names phaze answers to. Setting them here keeps the Host check on under `just up-dev`
       # (plain HTTP, where DNS rebinding is otherwise open). Same default as the entrypoint.
       - "PHAZE_API_TLS_SANS=${PHAZE_API_TLS_SANS:-localhost,127.0.0.1,api}"
+      # phaze-64ozp: `just up-dev` may run without an operator password (every page then says none is set);
+      # docker-compose.yml makes the shipped api production, which refuses to start without one.
+      - "PHAZE_CONTROL_ENV=${PHAZE_CONTROL_ENV:-dev}"
     volumes:
       - ./src:/app/src
 

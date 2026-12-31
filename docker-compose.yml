@@ -56,6 +56,10 @@ services:
       # tests/agents/deployment/test_api_filesystem_isolation.py::
       # test_compose_authenticated_redis_url_outranks_dotenv_alias.
       - "REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+      # phaze-64ozp: a shipped api is production unless .env says PHAZE_CONTROL_ENV=dev, so it refuses to start
+      # without PHAZE_OPERATOR_PASSWORD (or PHAZE_OPERATOR_PASSWORD_FILE) instead of running with no login. The
+      # setting's only other effect, refusing a passwordless Redis URL, is met by REDIS_PASSWORD above.
+      - "PHAZE_CONTROL_ENV=${PHAZE_CONTROL_ENV:-production}"
       # phaze-bvkah: the api service has NO models volume (DIST-01) but still reads
       # config.py's `models_path` field via `env_file: .env`, and that value is forwarded
       # VERBATIM to the agent as the model-load path in every process_file payload

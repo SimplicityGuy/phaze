@@ -5,7 +5,7 @@ import tomllib
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, SecretStr, TypeAdapter, field_validator, model_validator
+from pydantic import AliasChoices, ConfigDict, Field, SecretStr, TypeAdapter, field_validator, model_validator
 from pydantic_settings import NoDecode
 import structlog
 
@@ -33,8 +33,10 @@ logger = structlog.get_logger("phaze.config")
 # file on a trigger without reconstructing the rest of ControlSettings.
 _DEFAULT_BACKENDS_CONFIG_PATH = "/etc/phaze/backends.toml"
 
-_BACKENDS_ADAPTER: TypeAdapter[list[BackendConfig]] = TypeAdapter(list[BackendConfig])
-_BUCKETS_ADAPTER: TypeAdapter[list[BucketConfig]] = TypeAdapter(list[BucketConfig])
+# phaze-64ozp: list-level errors never print the input either (a bucket entry carries keys, an endpoint may carry user:pw@).
+_HIDE_INPUT = ConfigDict(hide_input_in_errors=True)
+_BACKENDS_ADAPTER: TypeAdapter[list[BackendConfig]] = TypeAdapter(list[BackendConfig], config=_HIDE_INPUT)
+_BUCKETS_ADAPTER: TypeAdapter[list[BucketConfig]] = TypeAdapter(list[BucketConfig], config=_HIDE_INPUT)
 
 
 def backends_config_path(model_config: "SettingsConfigDict") -> Path:
@@ -83,7 +85,9 @@ class ControlSettings(BaseSettings):
         "openai_api_key",
         "anthropic_api_key",
         "deployment_report_token",
+        "operator_password",
     }
+    SECRET_FILE_EMPTY_IS_UNSET: ClassVar[frozenset[str]] = BaseSettings.SECRET_FILE_EMPTY_IS_UNSET | {"operator_password"}
 
     # The registry is TOML-only. An absent file gets the implicit local backend, while an explicit
     # empty registry fails validation; see docs/configuration.md.
@@ -189,11 +193,31 @@ class ControlSettings(BaseSettings):
         description="Deployment mode. Production refuses passwordless Redis URLs.",
     )
 
+    # phaze-64ozp: what the API's login reads when PHAZE_CONTROL_ENV is not set (phaze.web.login.login_env). The api
+    # image sets it to production, so a container nobody configured refuses to run open; control_env itself (and so
+    # the worker's and the CLI's own production rules) is unchanged by it.
+    api_default_env: Literal["dev", "production"] = Field(
+        default="dev",
+        validation_alias=AliasChoices("PHAZE_API_DEFAULT_ENV", "api_default_env"),
+        description="The login's mode when PHAZE_CONTROL_ENV is unset. The api image sets production.",
+    )
+
     # Bearer for POST /api/internal/deployments (host inventory reporter). Unset = every report is refused.
     deployment_report_token: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("PHAZE_DEPLOYMENT_REPORT_TOKEN", "deployment_report_token"),
         description="Dedicated bearer the host reporter sends to POST /api/internal/deployments. Unset refuses every report.",
+    )
+
+    # phaze-64ozp: the one shared operator password (phaze.web.login). Read by the API only: unset in
+    # production, the API refuses to start (phaze.main's lifespan); the controller, the CLI and scripts ignore it.
+    operator_password: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PHAZE_OPERATOR_PASSWORD", "operator_password"),
+        description=(
+            "The shared operator password every page and action needs (at least 12 characters). Unset: the API refuses to start in "
+            "production and runs open, saying so on every page, in dev. Changing it ends every session."
+        ),
     )
 
     # LLM API keys + config

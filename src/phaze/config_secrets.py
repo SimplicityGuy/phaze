@@ -92,6 +92,11 @@ class SecretFileSettingsMixin(PydanticBaseSettings):
     # `_resolve_secret_files` validator consults it to decide strip-vs-verbatim per field.
     SECRET_FILE_PRESERVE_WHITESPACE: ClassVar[frozenset[str]] = frozenset()
 
+    # phaze-64ozp: secret fields whose EMPTY direct env var counts as unset, so a `<VAR>_FILE` beside it is still read.
+    # `.env` templates carry `PHAZE_OPERATOR_PASSWORD=` with no value; without this, that empty line would silently win
+    # over the operator's `PHAZE_OPERATOR_PASSWORD_FILE`. Subclasses extend this set.
+    SECRET_FILE_EMPTY_IS_UNSET: ClassVar[frozenset[str]] = frozenset()
+
     @classmethod
     def _resolve_secret_file_for_field(
         cls,
@@ -112,6 +117,12 @@ class SecretFileSettingsMixin(PydanticBaseSettings):
             return
 
         env_names = _direct_env_names(field_name, field_info)
+        if field_name in cls.SECRET_FILE_EMPTY_IS_UNSET:
+            wanted = {name.upper() for name in env_names}
+            for key in [key for key in data if str(key).upper() in wanted and not str(data[key] or "")]:
+                del data[key]
+                present_upper.discard(str(key).upper())
+            env_upper = {name: value for name, value in env_upper.items() if name not in wanted or value}
         # Precedence: an explicitly-set direct env var (or a value already
         # merged from another source into `data`) always wins over `_FILE`.
         if any(name.upper() in present_upper or name.upper() in env_upper for name in env_names):
