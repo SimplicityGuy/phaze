@@ -17,7 +17,30 @@ permissions:
   packages: write
 
 jobs:
+  # Runs before every job that pushes an image. A release tag must equal the number pyproject.toml and uv.lock
+  # carry, because that number is what the header, the agent heartbeat and report-deployments.py report. On
+  # a branch build (main) it only checks that the two files agree. This workflow is reached only through
+  # ci.yml, so a manual or scheduled run passes through here too.
+  release-version-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "🔀 Checkout repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: "🏷️ Release tag must equal the built version"
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            python3 scripts/release_version.py check-tag "${REF_NAME}"
+          else
+            python3 scripts/release_version.py check
+          fi
+
   build-and-push:
+    needs: release-version-guard
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -131,7 +154,6 @@ jobs:
             DOCKER_BUILDKIT=1
             PYTHON_VERSION=${{ env.PYTHON_VERSION }}
             BUILD_DATE=${{ github.event.head_commit.timestamp || github.event.repository.updated_at }}
-            BUILD_VERSION=${{ steps.meta.outputs.version }}
             VCS_REF=${{ github.sha }}
 
       -  # Temp fix
@@ -183,6 +205,7 @@ jobs:
   # The registry push is GATED on the 47-04 real-audio numeric parity guard, so a
   # parity-divergent image can never reach GHCR ahead of the guard (T-47-08).
   build-arm64:
+    needs: release-version-guard
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
 
