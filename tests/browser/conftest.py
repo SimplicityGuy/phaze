@@ -635,14 +635,14 @@ async def seed(live_server: str, redis_url: str) -> AsyncGenerator[Any]:
     then still there for inspection, and the next test is protected regardless of how the previous
     one exited -- an ``after`` teardown protects nobody from a killed run.
     """
-    from tests.browser.seed import Seeder, reset, sessionmaker_for
+    from tests.browser.seed import Seeder, execute_heartbeat, reset, sessionmaker_for
 
     await _reset_dispatch_keys(redis_url)
     engine, make_session = sessionmaker_for(_browser_dsn())
     try:
-        async with make_session() as session:
+        async with make_session() as session, execute_heartbeat(_browser_dsn()) as beat:
             await reset(session)
-            yield Seeder(session)
+            yield Seeder(session, heartbeat=beat)
     finally:
         await engine.dispose()
 
