@@ -673,6 +673,16 @@ This workflow produces **three** GHCR artifacts across three build stages (`push
 
 **Release version scheme (CalVer).** Releases use CalVer `YYYY.M.REVISION` with a **bare** tag (no `v` prefix — the first CalVer tag is `2026.7.0`) and a **no-leading-zero month** (`2026.7.0`, not `2026.07.0`). REVISION is a **per-month zero-based** counter: the Nth release within a given `YYYY.M`, starting at `0` and **resetting each calendar month**, so same-month patch releases just increment REVISION (`2026.7.0` → `2026.7.1`). Milestones are named; versions are dated — the two are decoupled.
 
+**Cutting a release.** The release number is static: it lives in `pyproject.toml` and in the `phaze` entry of `uv.lock`, and the header, the agent heartbeat and `scripts/report-deployments.py` all read it from the installed package. A tag alone changes none of them, so the number is set first and the tag second:
+
+1. `just set-release-version` writes the next number to both files. It takes the highest `YYYY.M.REVISION` tag of the current month, plus one (zero in a new month), so it depends on the date: **run it again on the day you release** if the release slips into another month (a December number such as `2026.12.4` becomes `2027.1.0`; the number in this repository is `2027.1.0` for the January release). `just set-release-version 2027.1.0` sets an explicit number. It runs `uv lock --check` afterwards.
+2. Merge that change.
+3. Tag the merge commit with exactly that number, bare (no `v`), and push the tag. Tagging is the operator's step; no recipe or workflow creates or pushes one.
+
+`docker-publish.yml` starts with a `release-version-guard` job that every image-pushing job waits for. On a tag it runs `scripts/release_version.py check-tag <tag>` and fails the run, before any image is built or pushed, when the tag differs from the number in `pyproject.toml` or when `pyproject.toml` and `uv.lock` disagree. `just check-release-version [tag]` runs the same check locally. The workflow is reachable only through `ci.yml`, so a manual or scheduled run passes through the guard too.
+
+**What the header shows between releases.** An image built from `main` carries the number of the commit's `pyproject.toml`, which is the last release's number until `just set-release-version` is merged, and the next release's number from then until it is tagged. Two different `main` builds can therefore report the same number; the header names a release line, not a build. The commit is not shown in the header. The published image carries it as the `org.opencontainers.image.revision` label (`docker inspect`), and `scripts/report-deployments.py` reports the immutable image ID, which tells builds apart.
+
 **Publish triggers.** The committed CI workflow publishes on pushes to `main` and matching
 three-part version tags. A tag created only locally publishes nothing. The workflow matches
 the pushed ref; it does not require Git's annotated-tag form. Tagged releases produce

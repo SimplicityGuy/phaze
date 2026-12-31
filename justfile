@@ -2022,3 +2022,16 @@ check-docs:
 [group('maintenance')]
 upgrade-lock:
     uv lock --upgrade
+
+# With no VERSION it is the next number by the CalVer scheme from the existing tags and today's date, so
+# re-run it if the release slips into another month. It creates and pushes no tag.
+[doc('Set the release number (pyproject.toml, uv.lock)')]
+[group('maintenance')]
+set-release-version version="":
+    uv run python scripts/release_version.py set {{version}}
+    uv lock --check
+
+[doc('Fail unless the release number is consistent')]
+[group('maintenance')]
+check-release-version tag="":
+    @if [ -n "{{tag}}" ]; then uv run python scripts/release_version.py check-tag "{{tag}}"; else uv run python scripts/release_version.py check; fi

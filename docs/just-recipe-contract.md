@@ -30,6 +30,7 @@ not consumers; where a recipe exists to reproduce historical evidence, that is s
 | `check-docs` | operator convenience | deterministic maintained-document and source-cited diagram-asset gate | `docs-check` |
 | `check-fast` | external contract | Beadhive check/submit/merge validation | — |
 | `check-parity` | operator convenience | local arm64/x86 analysis parity mirror | `parity-check` |
+| `check-release-version` | external contract | `docker-publish.yml` release-version guard, run locally before tagging | — |
 | `check-worker-health` | operator convenience | application-server SAQ worker probe | `worker-health` |
 | `check-worktree-integrity` | internal helper | first step of `check` and `check-fast` (checkout-integrity probe, phaze-ofrxb); focused diagnosis of a hollowed seat | `worktree-integrity` |
 | `clean-integration-test` | operator convenience | reap stale integration-test runs this checkout owns (replaces `integration-test-down RUN_ID`) | — |
@@ -73,6 +74,7 @@ not consumers; where a recipe exists to reproduce historical evidence, that is s
 | `run-pip-audit` | external contract | `.github/workflows/security.yml` dependency audit | `pip-audit` |
 | `run-pre-commit` | external contract | `check-all` and CI code-quality workflow | `pre-commit` |
 | `seed-benchmark-db` | operator convenience | provision the reusable synthetic scale corpus | `benchmark-seed` |
+| `set-release-version` | operator convenience | write the release number to `pyproject.toml` and `uv.lock` before tagging | — |
 | `setup` | external contract | Beadhive worktree provisioning and dependency refresh | — |
 | `show-db-history` | operator convenience | inspect Alembic history | `db-history` |
 | `show-db-revision` | operator convenience | inspect the active Alembic revision | `db-current` |
