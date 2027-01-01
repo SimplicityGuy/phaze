@@ -1,0 +1,10 @@
+{# phaze-gj5rw (review R1 F2): REVIEW AGAIN, the one way out of a failed rename. It sends the row back to review as
+   pending (never approved, and no job is queued), so it can be edited, approved and executed again. The failed row's
+   version rides along (hx-vals expected_updated_at), and the route refuses a row that changed since it was rendered.
+
+   Context: review_again_url, updated_at, row_id_prefix, pid, _sec (the row's secondary button classes). #}
+<button type="button" data-review-action="review-again" hx-patch="{{ review_again_url }}"
+        hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}'
+        hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this"
+        aria-describedby="{{ row_id_prefix }}-{{ pid }}-review-again-hint" class="{{ _sec }}">REVIEW AGAIN</button>
+<span id="{{ row_id_prefix }}-{{ pid }}-review-again-hint" class="sr-only">Sends this rename back to Needs Review, where it can be edited and approved again. Nothing is approved or moved.</span>

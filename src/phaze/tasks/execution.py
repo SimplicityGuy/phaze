@@ -44,6 +44,7 @@ from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
 from phaze.schemas.agent_proposals import (
     ALREADY_EXECUTED_BY_THIS_BATCH,
+    MISSING_SOURCE_PHRASE,
     PriorMove,
     ProposalExecutionClaim,
     ProposalStatePatch,
@@ -689,18 +690,18 @@ async def _settle_missing_source(
     )
     if not destination.is_file():
         what = "nothing is" if not destination.exists() else "something that is not a regular file is"
-        reason = f"copy: the source is missing and {what} at the destination {destination}; nothing was moved.{recorded}"
+        reason = f"copy: {MISSING_SOURCE_PHRASE} and {what} at the destination {destination}; nothing was moved.{recorded}"
         await _fail(ctx, job, "copy", reason[:500], start_logged=False)
         return "failed"
     if prior is None or prior.destination_path != display or item.sha256_hash is None:
         recorded_here = prior is not None and prior.destination_path == display
         why = "its content hash is unknown" if recorded_here else "phaze has no record that this proposal moved it there"
-        reason = f"copy: the source is missing and {destination} already holds a file, but {why}, so it was not adopted.{recorded}"
+        reason = f"copy: {MISSING_SOURCE_PHRASE} and {destination} already holds a file, but {why}, so it was not adopted.{recorded}"
         await _fail(ctx, job, "copy", reason[:500], start_logged=False)
         return "failed"
     actual = await _filesystem.offload_io(primitives.hash_file_for_offload, destination)
     if actual != item.sha256_hash:
-        reason = f"verify: the source is missing and {destination} holds different content from this file (sha256 {actual}), so it was not adopted."
+        reason = f"verify: {MISSING_SOURCE_PHRASE} and {destination} holds different content from this file (sha256 {actual}), so it was not adopted."
         await _fail(ctx, job, "verify", reason[:500], start_logged=False)
         return "failed"
     primitives.remove_commit_markers(destination, item.proposal_id)

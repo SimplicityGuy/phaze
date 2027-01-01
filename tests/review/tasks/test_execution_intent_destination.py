@@ -22,6 +22,7 @@ import pytest
 from phaze.models.proposal import ProposalStatus
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services import execution_cancel
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution
 from tests._saq_jobs_seed import seed_job
 from tests.review.tasks._execution_contract_scenarios import _make_job_mock
@@ -132,7 +133,8 @@ async def test_identical_bytes_already_at_the_destination_are_never_counted_as_t
     if report == "delivered":
         row = (await _proposals(session))[first]
         assert row.status == ProposalStatus.FAILED.value
-        assert row.reason == job.meta[f"failed_error:{first}"], "the whole reason reaches the row"
+        assert last_failure_text(row) == job.meta[f"failed_error:{first}"], "the whole reason reaches the row"
+        assert row.reason != last_failure_text(row), "kept apart from the model's Why (phaze-gj5rw)"
         return
     await seed_job(session, f"phaze-agent-{agent.id}-meta", key=f"execute_approved_batch:{uuid.uuid4()}", status="failed", blob=_blob(payload, job))
     await session.commit()
@@ -141,7 +143,7 @@ async def test_identical_bytes_already_at_the_destination_are_never_counted_as_t
     await _redispatch(session, valkey, token, agent.id, primitives)
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value, "re-dispatched without a proof: FAILED naming the destination, never EXECUTED"
-    assert str(dst) in (row.reason or "")
+    assert str(dst) in (last_failure_text(row) or "")
 
 
 # --- the states that let the intent prove the move: the real recoveries keep working --------------------------
@@ -263,7 +265,8 @@ async def test_an_intent_that_cannot_vouch_for_the_destination_ends_failed_and_f
     row = (await _proposals(session))[first]
     assert row.status == ProposalStatus.FAILED.value
     assert (
-        row.reason == f"verify: {_UNPROVEN}, and the destination {why}, so phaze cannot prove this file was moved there; nothing was adopted: {dst}"
+        last_failure_text(row)
+        == f"verify: {_UNPROVEN}, and the destination {why}, so phaze cannot prove this file was moved there; nothing was adopted: {dst}"
     )
 
 

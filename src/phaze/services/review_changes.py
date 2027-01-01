@@ -14,10 +14,20 @@ from phaze.models.agent import Agent
 from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
+from phaze.schemas.agent_proposals import destination_display
 from phaze.services.destination_display import display_destination, owning_scan_root
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_persistence import LLM_MODEL_CONTEXT_KEY
 from phaze.services.proposal_queries import Pagination, ProposalStats, changes_search_clause
+from phaze.services.proposal_review_again import (
+    AttemptEvidence,
+    attempt_evidence,
+    last_failure_text,
+    maybe_moved_notice,
+    model_reason,
+    moved_elsewhere_notice,
+    moved_notice,
+)
 from phaze.services.review_diff import extension_change
 from phaze.services.stage_status import set_aside_marker_onclause, set_aside_proposal_clause, set_aside_proposal_flag
 
@@ -306,8 +316,44 @@ def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, i
 
 
 def proposal_reason(proposal: RenameProposal) -> str | None:
-    """Why the proposer suggested this change: evidence for it, shown as "Why", never as a caution (phaze-5xnfk)."""
-    return proposal.reason or None
+    """Why the proposer suggested this change: evidence for it, shown as "Why", never as a caution (phaze-5xnfk).
+
+    phaze-gj5rw: never the error of a failed attempt, which an older FAILED row holds in ``reason``.
+    """
+    return model_reason(proposal)
+
+
+def attempt_context(proposal: RenameProposal, evidence: AttemptEvidence | None) -> dict[str, Any]:
+    """What a row says about earlier Execute attempts (phaze-gj5rw): the last error and where the file may already be.
+
+    ``last_failure``: the error, shown apart from "Why". ``attempt_notice``: the sentence about a move phaze can prove,
+    or one that may have happened with no proof. ``moved_to``: the proven destination of a PENDING row when it is the
+    row's own, whose name and folder are then kept (edit refuses them, and the row offers no Edit). ``move_edit``: when
+    the proven destination is NOT the row's own, the name and folder Edit is prefilled with on a PENDING row -- the one
+    destination edit accepts (``{"filename": ..., "folder": ...}``).
+    """
+    status = ProposalStatus(proposal.status)
+    moved_to = evidence.moved_to if evidence is not None else None
+    elsewhere = evidence is not None and evidence.moved_elsewhere
+    maybe_moved_to = evidence.maybe_moved_to if evidence is not None else None
+    failed = status == ProposalStatus.FAILED
+    own = destination_display(proposal.proposed_path or "", proposal.proposed_filename)
+    notice = None
+    if moved_to is not None:
+        notice = moved_elsewhere_notice(moved_to, own, failed=failed) if elsewhere else moved_notice(moved_to, failed=failed)
+    elif maybe_moved_to is not None:
+        notice = maybe_moved_notice(maybe_moved_to, proposal.file.current_path)
+    pending = status == ProposalStatus.PENDING
+    move_edit = None
+    if pending and moved_to is not None and elsewhere:
+        folder, _, filename = moved_to.rpartition("/")
+        move_edit = {"filename": filename, "folder": folder}
+    return {
+        "last_failure": last_failure_text(proposal),
+        "moved_to": moved_to if pending and not elsewhere else None,
+        "move_edit": move_edit,
+        "attempt_notice": notice,
+    }
 
 
 async def agent_scan_roots(session: AsyncSession, agent_ids: set[str]) -> dict[str, list[str]]:
@@ -359,6 +405,7 @@ def _build_changes_review_row(
     threshold: int = 90,
     set_aside: SetAsideNote | None = None,
     scan_roots: Sequence[str] = (),
+    evidence: AttemptEvidence | None = None,
 ) -> dict[str, Any]:
     raw_status = ProposalStatus(proposal.status)
     review_status = _SET_ASIDE_TAB if set_aside is not None else _REVIEW_STATUS_FOR[raw_status]
@@ -394,6 +441,7 @@ def _build_changes_review_row(
         "updated_at": proposal.updated_at,
         "review_token": f"{proposal.id}|{proposal.updated_at.isoformat()}|{proposal_review_digest(proposal)}",
         "set_profile": proposal.file.set_profile,
+        **attempt_context(proposal, evidence),
     }
 
 
@@ -513,6 +561,7 @@ class SqlChangesReviewReader:
                 following = fetched[lead + page_size] if len(fetched) > lead + page_size else None
                 collision_ids = await self._get_review_collision_ids(session)
                 notes = await _set_aside_notes(session, list(proposals))
+                evidence = await attempt_evidence(session, proposals)
                 roots = await agent_scan_roots(session, {proposal.file.agent_id for proposal in proposals})
                 rows = [
                     _build_changes_review_row(
@@ -522,6 +571,7 @@ class SqlChangesReviewReader:
                         threshold=threshold,
                         set_aside=notes.get(proposal.id),
                         scan_roots=roots.get(proposal.file.agent_id, ()),
+                        evidence=evidence.get(proposal.id),
                     )
                     for proposal in proposals
                 ]
@@ -607,6 +657,7 @@ class SqlChangesReviewReader:
             roots = await agent_scan_roots(session, {shown.file.agent_id})
             # phaze-lolyg: a set-aside copy's proposal says so here too, under the tab the list shows it in (Blocked).
             notes = await _set_aside_notes(session, [shown])
+            evidence = await attempt_evidence(session, [shown])
             row = _build_changes_review_row(
                 shown,
                 collision_ids,
@@ -614,6 +665,7 @@ class SqlChangesReviewReader:
                 threshold=threshold,
                 set_aside=notes.get(shown.id),
                 scan_roots=roots.get(shown.file.agent_id, ()),
+                evidence=evidence.get(shown.id),
             )
             return ChangesFilePage(outcome="found", rows=[row], tab=row["status"], others=len(found) - 1)
 

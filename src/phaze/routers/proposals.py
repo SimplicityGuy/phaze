@@ -28,6 +28,7 @@ from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_HEADERS, DUAL_SH
 # module -- so there is no cycle.
 from phaze.routers.shell import build_changes_counts_context, build_changes_review_context, changes_view
 from phaze.routers.shell.stage_context import changes_bulk_query
+from phaze.schemas.agent_proposals import destination_display
 from phaze.services.analysis_timeline import build_analysis_timeline_context, load_timeline_grids
 from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.destination_display import display_destination
@@ -56,10 +57,20 @@ from phaze.services.proposal_queries import (
     update_proposal_fields,
     update_proposal_status,
 )
+from phaze.services.proposal_review_again import (
+    AttemptEvidence,
+    ReviewAgainRefusedError,
+    attempt_evidence,
+    moved_edit_refusal,
+    moved_elsewhere_edit_refusal,
+    proven_move_of,
+    review_again,
+)
 from phaze.services.review_changes import (
     COLLISION_CONFLICT_MESSAGE,
     _changes_review_warnings,
     agent_scan_roots,
+    attempt_context,
     destination_violation_messages,
     extension_change_for,
     proposal_reason,
@@ -239,7 +250,14 @@ def _diff_facet_fields(
 
 
 def _diff_row_context(
-    proposal: RenameProposal, row_id_prefix: str, facet: str, row_state: str, *, threshold: int = 90, scan_roots: Sequence[str] = ()
+    proposal: RenameProposal,
+    row_id_prefix: str,
+    facet: str,
+    row_state: str,
+    *,
+    threshold: int = 90,
+    scan_roots: Sequence[str] = (),
+    evidence: AttemptEvidence | None = None,
 ) -> dict[str, object]:
     """Build the render context _diff_row.html expects for one proposal (phaze-3a2j).
 
@@ -266,6 +284,8 @@ def _diff_row_context(
         "reject_url": f"/proposals/{pid}/reject{threshold_query}",
         "undo_url": f"/proposals/{pid}/undo{threshold_query}",
         "edit_url": f"/proposals/{pid}/edit{threshold_query}",
+        # phaze-gj5rw: the one way out of FAILED, back to review (never to approved).
+        "review_again_url": f"/proposals/{pid}/review-again{threshold_query}",
         # phaze-ijym2: Edit changes the name and the RELATIVE folder together; the scan root is shown as fixed text.
         "edit_filename": proposal.proposed_filename,
         "edit_folder": proposal.proposed_path or "",
@@ -300,6 +320,7 @@ def _diff_row_context(
         # (proposal_queries.py's re-fetch statements), never a per-row query.
         "profile": file_record.set_profile,
         **extra_context,
+        **attempt_context(proposal, evidence),
     }
 
 
@@ -313,6 +334,7 @@ async def _diff_row_response(
     *,
     threshold: int = 90,
     collides: bool | None = None,
+    focus_row: bool = False,
 ) -> HTMLResponse:
     """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
 
@@ -324,7 +346,16 @@ async def _diff_row_response(
     was gathered, and the row says nothing about conflicts, as before.
     """
     roots = await agent_scan_roots(session, {proposal.file.agent_id})
-    context = _diff_row_context(proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()))
+    evidence = (await attempt_evidence(session, [proposal])).get(proposal.id)
+    context = _diff_row_context(
+        proposal, row_id_prefix, facet, row_state, threshold=threshold, scan_roots=roots.get(proposal.file.agent_id, ()), evidence=evidence
+    )
+    if context["moved_to"]:
+        context["show_edit"] = False  # phaze-gj5rw: a proven move keeps its name and folder (edit_proposal refuses them)
+    elif isinstance(move_edit := context["move_edit"], dict):
+        # phaze-gj5rw: a move proven to ANOTHER destination: Edit is prefilled with it, the one destination edit accepts.
+        context["edit_filename"] = move_edit["filename"]
+        context["edit_folder"] = move_edit["folder"]
     if collides:
         context["conflicts"] = [COLLISION_CONFLICT_MESSAGE]
         context["show_approve"] = False
@@ -346,6 +377,8 @@ async def _diff_row_response(
         template = "pipeline/partials/_changes_row_response.html"
         context["select_token"] = f"{proposal.id}|{proposal.updated_at.isoformat()}|{context['content_digest']}"
         context["select_enabled"] = row_state == "pending" and not context["violations"] and not collides
+    # phaze-gj5rw: the button that was pressed is gone with the old row, so the new row takes focus (as Z's undo does).
+    context["focus_row"] = focus_row
     context["request"] = request
     # phaze-3n885: the decision is announced, and the page re-reads its header, tab and rail counts and its preview once.
     return templates.TemplateResponse(request=request, name=template, context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS)
@@ -529,6 +562,44 @@ async def undo_proposal(
     )
 
 
+@router.patch(
+    "/{proposal_id}/review-again",
+    response_class=HTMLResponse,
+    description="Send a failed rename back to review, as pending (never approved), and return the updated row.",
+)
+async def review_again_proposal(
+    request: Request,
+    proposal_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    expected_updated_at: str | None = Form(default=None),
+    threshold: int = Query(default=90, ge=90, le=99),
+) -> HTMLResponse:
+    """phaze-gj5rw (review R1 F2): REVIEW AGAIN on a failed row. See :mod:`phaze.services.proposal_review_again`.
+
+    ``expected_updated_at`` is the failed row's version, as its row rendered it; it is required. The answer is the
+    row, now pending, so it can be edited and approved in place. Nothing is approved and no job is queued.
+    """
+    parsed_updated_at = _parse_updated_at_token(expected_updated_at)
+    if parsed_updated_at is None:
+        raise HTTPException(status_code=400, detail="A loaded proposal version is required")
+    try:
+        proposal = await review_again(session, proposal_id, parsed_updated_at)
+    except ReviewAgainRefusedError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    row_id_prefix, facet = _row_target(request, proposal_id)
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state="pending",
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id),
+        focus_row=True,
+    )
+
+
 @router.get("/{proposal_id}/detail", response_class=HTMLResponse)
 async def row_detail(
     request: Request,
@@ -703,8 +774,16 @@ async def edit_proposal(
     stored = await _stored_destination(session, proposal_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Proposal not found")
+    # phaze-gj5rw: a row reviewed again after a move phaze can prove keeps the proven destination. The file is no longer
+    # at its recorded path; executing THAT destination lets the agent adopt the move, and any other one would fail. So
+    # a row already pointing there keeps its name and folder, and one pointing elsewhere may be changed to it alone.
+    proven = await proven_move_of(session, proposal_id)
+    if proven is not None and proven.own:
+        raise HTTPException(status_code=409, detail=moved_edit_refusal(proven.destination))
     filename = (proposed_filename or "").strip()
     folder = _normalize_folder(proposed_path or "")
+    if proven is not None and destination_display(folder or "", filename) != proven.destination:
+        raise HTTPException(status_code=409, detail=moved_elsewhere_edit_refusal(proven.destination))
     violations = _edit_violations(filename, folder, source_name_of(stored[2]))
     if violations:
         detail = " ".join(f"{_EDIT_FIELD_LABELS[field]}: {message}" for field, message in violations.items())

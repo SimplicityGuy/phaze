@@ -9,4 +9,4 @@ Batch cancelled. {{ completed | thousands }} completed and {{ failed | thousands
 Execution complete. All {{ total | thousands }} files renamed successfully.
 {%- else -%}
 Execution complete. {{ completed | thousands }} succeeded, {{ failed | thousands }} failed.
-{%- endif %} <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>
+{%- endif %} <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>{% if failed %} {% include "execution/partials/_review_failed_link.html" %}{% endif %}

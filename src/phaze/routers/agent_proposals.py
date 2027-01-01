@@ -59,6 +59,7 @@ from phaze.schemas.agent_proposals import (
 from phaze.services.execution_evidence import save_proofs_before_unstarted_release
 from phaze.services.file_path_locks import lock_file_paths, point_row_at_current_path
 from phaze.services.pg_text import sanitize_pg_text
+from phaze.services.proposal_review_again import CLAIM_REFUSAL_PREFIX, EXECUTION_FAILURE_KEY
 from phaze.services.stage_status import dedup_resolved_clause
 
 
@@ -76,8 +77,9 @@ _PROPOSAL_TRANSITIONS: dict[ProposalStatus, frozenset[ProposalStatus]] = {
 }
 
 # phaze-d55hu: bound the persisted failure detail to the same wire bound the sibling failure
-# writers use (agent_metadata.py / agent_analysis.py `_ERROR_MESSAGE_MAX`). `RenameProposal.reason`
-# is unbounded `Text` (wire_bounds rule 2 forbids a wire `max_length` cap on it --
+# writers use (agent_metadata.py / agent_analysis.py `_ERROR_MESSAGE_MAX`). Its destination (since phaze-gj5rw the
+# `execution_failure` entry of `RenameProposal.context_used`, JSONB; `RenameProposal.reason` before)
+# is unbounded (wire_bounds rule 2 forbids a wire `max_length` cap on it --
 # `tests/shared/schemas/test_wire_bounds_contract.py` registers this exact field as a deliberate
 # exception), so this is the DoS-via-huge-string guard, not a column-width echo.
 _ERROR_MESSAGE_MAX = 2000
@@ -256,7 +258,7 @@ async def _prior_move(session: AsyncSession, proposal_id: uuid.UUID, source_path
 
 # The prefix the agent puts on a refused claim's audit row (``tasks/execution._claim``). Such a row records
 # that nothing moved, so it is no evidence that a move started.
-_CLAIM_REFUSAL_PREFIX = "claim:"
+_CLAIM_REFUSAL_PREFIX = CLAIM_REFUSAL_PREFIX
 
 
 async def _approved_report_has_evidence(session: AsyncSession, proposal_id: uuid.UUID, file_id: uuid.UUID, body: ProposalStatePatch) -> bool:
@@ -387,7 +389,12 @@ async def patch_proposal_state(
         # 6) -- rolling back BOTH the proposal.status transition and the FileRecord.current_path
         # update below, and 500ing every identical retry. Sanitize BEFORE truncating (stripping
         # can only shorten, so the bound still holds).
-        proposal.reason = sanitize_pg_text(body.error_message)[:_ERROR_MESSAGE_MAX]
+        #
+        # phaze-gj5rw (review R1 F2): the error goes under its own ``context_used`` key, never into ``reason``. ``reason`` is
+        # the model's "Why"; overwriting it lost those words for good, and a row reviewed again then showed the error as the
+        # model's reasoning. A new dict, so the JSONB column is written (in-place mutation is not tracked).
+        error = sanitize_pg_text(body.error_message)[:_ERROR_MESSAGE_MAX]
+        proposal.context_used = {**(proposal.context_used or {}), EXECUTION_FAILURE_KEY: {"error": error}}
 
     response_file_state: str | None = None
     response_current_path: str | None = None

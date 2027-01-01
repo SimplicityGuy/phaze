@@ -24,6 +24,7 @@ from phaze.agent_watcher.locate import locate_stale
 from phaze.enums.stage import Stage
 from phaze.models.agent import Agent
 from phaze.models.analysis import AnalysisBeatGrid, AnalysisEmbedding, AnalysisResult, AnalysisSubwindow, AnalysisWindow
+from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
 from phaze.models.file_companion import FileCompanion
 from phaze.models.metadata import FileMetadata
@@ -472,3 +473,60 @@ async def test_a_marked_row_that_changed_since_the_check_is_not_restored(session
 
     assert _verdicts(report) == {back.id: Verdict.CHANGED}
     assert back.missing_at is not None
+
+
+_REVIEWED_AGAIN = "reviewed_again"
+
+
+@pytest.mark.parametrize("state", [*(s.value for s in ProposalStatus), _REVIEWED_AGAIN])
+async def test_a_file_gone_from_its_path_is_handled_as_before_in_every_proposal_state_but_one_sent_back_to_review(
+    session: AsyncSession, tmp_path: Path, state: str
+) -> None:
+    """phaze-gj5rw (review R1 F2): a file really gone from its recorded path, per proposal state.
+
+    Moved within the scan roots: a pending proposal is machine state and the row is re-pointed, as before; every other
+    status is operator-reviewed and the row is kept, as before. A failed rename sent back to review (PENDING, with the
+    failed attempt's audit rows) is kept exactly as it was while it was FAILED, so its audit rows are never rewritten
+    on a guess. Gone everywhere: every state is marked missing and kept, as before.
+    """
+    root = tmp_path / "root"
+    agent_id = await _agent(session, root)
+    old = _write(root / "a" / "moved.mp3", f"moved bytes {state}".encode())
+    moved = await _row(session, agent_id, old)
+    gone = await _row(session, agent_id, root / "rel" / "gone.mp3", sha="e" * 64, size=10)
+    moved_id, gone_id = moved.id, gone.id
+    status = ProposalStatus.PENDING.value if state == _REVIEWED_AGAIN else state
+    for record in (moved, gone):
+        proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+        session.add(proposal)
+        await session.flush()
+        if state == _REVIEWED_AGAIN:
+            session.add(
+                ExecutionLog(
+                    id=uuid.uuid4(),
+                    proposal_id=proposal.id,
+                    operation="move",
+                    source_path=record.current_path,
+                    destination_path="better.mp3",
+                    sha256_verified=False,
+                    status="failed",
+                    error_message="copy: destination already exists, refusing to overwrite",
+                )
+            )
+    await session.flush()
+    old.rename(_write(root / "b" / "placeholder", b"").with_name("moved.mp3"))
+    (root / "b" / "placeholder").unlink()
+
+    report = await _reconcile(session, agent_id, apply=True)
+
+    verdicts = {action.file_id: (action.verdict, action.detail) for action in report.actions}
+    if state == ProposalStatus.PENDING.value:
+        assert verdicts[moved_id][0] == Verdict.REPOINT
+        assert (await session.get(FileRecord, moved_id)).current_path == str(root / "b" / "moved.mp3")
+    else:
+        reason = _REVIEWED_AGAIN if state == _REVIEWED_AGAIN else f"proposal:{state}"
+        assert verdicts[moved_id] == (Verdict.KEPT_REVIEWED, [reason])
+        assert (await session.get(FileRecord, moved_id)).current_path == str(old)
+    assert verdicts[gone_id][0] == Verdict.MISSING
+    gone_row = await session.get(FileRecord, gone_id)
+    assert gone_row is not None and gone_row.missing_at is not None

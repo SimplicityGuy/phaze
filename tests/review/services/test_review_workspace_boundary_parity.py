@@ -58,11 +58,26 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert all(row["violations"] == [] for row in actual.rows)
     # phaze-lolyg: no seeded file is set aside, so the additive set-aside note is None on every row.
     assert all(row["set_aside"] is None for row in actual.rows)
+    # phaze-gj5rw: no seeded row has an attempt on record, so the additive attempt keys are None on every row.
+    assert all((row["last_failure"], row["moved_to"], row["attempt_notice"], row["move_edit"]) == (None,) * 4 for row in actual.rows)
     original_rows = [
         {
             key: value
             for key, value in row.items()
-            if key not in {"other_warnings", "violations", "set_aside", "reason", "extension_change", "destination_display", "scan_root"}
+            if key
+            not in {
+                "other_warnings",
+                "violations",
+                "set_aside",
+                "reason",
+                "extension_change",
+                "destination_display",
+                "scan_root",
+                "last_failure",  # phaze-gj5rw: the attempt keys, asserted None above
+                "moved_to",
+                "attempt_notice",
+                "move_edit",
+            }
         }
         for row in actual.rows
     ]

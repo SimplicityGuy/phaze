@@ -70,7 +70,8 @@ async def test_delete_file_cascade_removes_one_file_and_leaves_its_batch_and_sib
     session.expire_all()
 
     assert counts["files"] == 1
-    assert counts["metadata"] == counts["analysis"] == counts["proposals"] == counts["execution_log"] == 1
+    assert counts["metadata"] == counts["analysis"] == counts["proposals"] == 1
+    assert counts["execution_log"] == 0  # phaze-gj5rw: a pending proposal with audit rows blocks; the default graph has none
     assert counts["tracklists"] == counts["discogs_links"] == counts["file_companions"] == counts["stage_skip"] == 1
     assert "scan_batches" not in counts
     assert await session.get(FileRecord, media_id) is None
