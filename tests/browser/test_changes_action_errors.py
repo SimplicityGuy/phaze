@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from tests.browser.conftest import BROWSER_OPERATOR_PASSWORD
-from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell
+from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -217,7 +217,9 @@ async def test_z_undo_with_no_answer_does_not_say_it_was_not_undone(page: Page, 
     proposal = await seed.proposal(filename="undo-me.mp3")
     await open_shell(page, "/s/rename?status=all")
     row = page.locator(f"#rename-row-{proposal.id}")
-    await row.get_by_role("button", name="APPROVE", exact=True).click()
+    # Z counts the decision as saved only on htmx:afterSettle, not when the UNDO button appears; pressed earlier it answers "Still saving".
+    async with swap_settles(page):
+        await row.get_by_role("button", name="APPROVE", exact=True).click()
     await row.get_by_role("button", name="UNDO", exact=True).wait_for()
     await page.evaluate("document.activeElement && document.activeElement.blur()")
     await page.route(lambda url: urlsplit(url).path == f"/proposals/{proposal.id}/undo", lambda route: route.abort("connectionreset"))
