@@ -8,18 +8,20 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import html
 import json
+import os
 from pathlib import Path
 import re
 import subprocess  # nosec B404 -- fixed local tooling and repository reads only
 import sys
-from typing import TYPE_CHECKING, NamedTuple, cast
+import tempfile
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from urllib.parse import unquote, urldefrag, urlsplit
 
 import httpx
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,15 @@ _HTML_TAG = re.compile(r"<[^>]+>")
 _MARKDOWN_LINK_LABEL = re.compile(r"!?\[([^]]+)]\([^)]*\)")
 _MARKDOWN_DECORATION = re.compile(r"[`*~]")
 _MIGRATION_CLAIM = re.compile(r"\bhead,\s+\*\*`([^`]+)`\*\*", re.IGNORECASE)
+_API_PAGE = "docs/api.md"
+_API_ROW = re.compile(r"^\|\s*(?P<methods>[A-Z]+(?:\s*[,/]\s*[A-Z]+)*)\s*\|\s*`(?P<path>/[^`]*)`")
+_PATH_PARAMETER = re.compile(r"\{[^}]*\}")
+_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_OPENAPI_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+# /saq is mounted by the API lifespan (web/saq_mount.py) only when PHAZE_ENABLE_SAQ_UI is on and it needs Valkey-backed
+# queues, so it is not in create_app()'s routes or OpenAPI. It is a third-party ASGI app with its own changing routes
+# (retry, abort, ...): the page documents the mount as ONE row, and neither direction compares what lives under it.
+_LIFESPAN_MOUNT_PREFIXES = ("/saq",)
 _TEXT_SUFFIXES = frozenset({".adoc", ".md", ".mdx", ".rst", ".txt"})
 
 
@@ -361,6 +372,100 @@ def _check_external_url(target: str) -> str | None:
     return None
 
 
+class ApiRoutes(NamedTuple):
+    """The app's own routes: every operation in its OpenAPI, plus routes it leaves out of the OpenAPI."""
+
+    operations: frozenset[tuple[str, str]]
+    hidden: frozenset[tuple[str, str]]
+
+
+def normalize_route_path(path: str) -> str:
+    """Name every path parameter ``{}``: a renamed parameter is the same route."""
+    return _PATH_PARAMETER.sub("{}", path)
+
+
+def _leaf_routes(routes: Iterable[Any]) -> Iterator[Any]:
+    """Yield every route with a path and methods: FastAPI includes are lazy placeholders holding ``original_router``; a Mount is not a route."""
+    for route in routes:
+        if hasattr(route, "path") and hasattr(route, "methods"):
+            yield route
+        elif (included := getattr(route, "original_router", None)) is not None:
+            yield from _leaf_routes(included.routes)
+
+
+def app_routes() -> ApiRoutes:
+    """Build the app (no lifespan: no database, Valkey or network) and read its routes.
+
+    The import runs in an empty working directory so the settings classes cannot read a ``.env`` there,
+    and a failure reports only the exception's type, never a message that could carry a setting's value.
+    """
+    previous = Path.cwd()
+    try:
+        with tempfile.TemporaryDirectory(prefix="phaze-api-docs-") as empty:
+            os.chdir(empty)
+            try:
+                from phaze import main  # noqa: PLC0415 -- the app is imported on demand, only for this check
+
+                app = main.create_app()
+                schema = app.openapi()
+            except Exception as error:
+                raise SystemExit(f"{_API_PAGE}: cannot build the app to read its routes ({type(error).__name__}); run it with `uv run`") from None
+    finally:
+        os.chdir(previous)
+    operations = frozenset(
+        (method.upper(), normalize_route_path(path))
+        for path, item in schema["paths"].items()
+        for method in item
+        if method.upper() in _OPENAPI_METHODS
+    )
+    # Every route the app itself serves, however it was added (an included router, app.post, add_api_route, a plain Starlette
+    # route), that the OpenAPI does not list: include_in_schema=False, or not a FastAPI route at all.
+    served = frozenset(
+        (method, normalize_route_path(route.path))
+        for route in _leaf_routes(app.routes)
+        for method in (route.methods or ())
+        if method in _OPENAPI_METHODS
+    )
+    return ApiRoutes(operations, served - operations)
+
+
+def _under_lifespan_mount(path: str) -> bool:
+    return any(path == prefix or path.startswith(f"{prefix}/") for prefix in _LIFESPAN_MOUNT_PREFIXES)
+
+
+def documented_routes(text: str) -> dict[tuple[str, str], tuple[int, str]]:
+    """Read every ``| METHOD | `path` |`` table row: (method, normalized path) -> (line, path as written)."""
+    found: dict[tuple[str, str], tuple[int, str]] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if (row := _API_ROW.match(line)) is None:
+            continue
+        for method in re.split(r"\s*[,/]\s*", row["methods"]):
+            found.setdefault((method, normalize_route_path(row["path"])), (lineno, row["path"]))
+    return found
+
+
+def api_reference_errors(text: str, routes: ApiRoutes) -> tuple[str, ...]:
+    """Compare docs/api.md with the app, both ways.
+
+    * Every documented route must exist (OpenAPI or hidden), except under a lifespan mount.
+    * Every CHANGING route (POST, PUT, PATCH, DELETE), hidden ones included, must be documented.
+      A GET changes nothing, so an undocumented GET is not an error; a documented GET must still exist.
+    """
+    documented = documented_routes(text)
+    existing = routes.operations | routes.hidden
+    errors = [
+        f"{_API_PAGE}:{lineno}: documented route {method} {written} does not exist in the app"
+        for (method, path), (lineno, written) in documented.items()
+        if (method, path) not in existing and not _under_lifespan_mount(path)
+    ]
+    errors.extend(
+        f"{_API_PAGE}: changing route {method} {path} is not documented" + (" (left out of the OpenAPI)" if (method, path) in routes.hidden else "")
+        for method, path in existing
+        if method in _CHANGING_METHODS and (method, path) not in documented
+    )
+    return tuple(sorted(errors))
+
+
 def check_external_targets(
     targets: Sequence[str],
     checker: Callable[[str], str | None] = _check_external_url,
@@ -375,6 +480,7 @@ def check_documentation(
     *,
     check_external: bool = False,
     external_checker: Callable[[str], str | None] = _check_external_url,
+    api_routes: ApiRoutes | None = None,
 ) -> dict[str, object]:
     """Run the maintained-document contract and return a stable JSON-ready report."""
     paths = tracked_working_paths(root)
@@ -383,12 +489,15 @@ def check_documentation(
     maintained = _maintained_paths(paths, generated)
     local_count, local_errors, external_targets = _local_link_errors(root, maintained, texts)
     diagram_report = check_diagram_assets(root)
+    routes = api_routes if api_routes is not None else app_routes()
+    api_errors = api_reference_errors((root / _API_PAGE).read_text(encoding="utf-8"), routes)
     errors = tuple(
         sorted(
             (
                 *_index_errors(root, maintained, texts),
                 *_generator_errors(paths, generated, texts),
                 *_migration_errors(root),
+                *api_errors,
                 *_forbidden_errors(maintained, texts),
                 *local_errors,
                 *_mermaid_sources(maintained, texts),
@@ -406,6 +515,8 @@ def check_documentation(
         "external_errors": list(external_errors),
         "generator_markers": len(generated),
         "migration_heads": sorted(migration_heads(root)),
+        "api_operations": len(routes.operations) + len(routes.hidden),
+        "api_hidden_routes": sorted(f"{method} {path}" for method, path in routes.hidden),
         "diagrams": diagram_report["diagrams"],
         "diagram_relationships": diagram_report["relationships"],
         "errors": list(errors),
