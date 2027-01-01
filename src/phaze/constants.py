@@ -130,6 +130,29 @@ analysis stall default (``analysis_stall_timeout_sec``); it is the implementer's
 operator decision.
 """
 
+EXECUTE_JOB_RETRY_DELAY_SEC: int = 120
+"""phaze-d3m3b (review R1 F3): how long SAQ waits before it runs a failed ``execute_approved_batch`` job again.
+
+An execute job fails, so SAQ retries it, mostly when the controller cannot be reached: the claim check or a report
+got no answer. The agent client gives up after about 4 s, so with SAQ's default delay of 0 every retry ran in the same
+few seconds, and a controller restart of under a minute used them all and failed the batch. With this delay the job
+survives a controller outage of about ``(retries - 1) * 120`` seconds: 6 minutes at the default 4 retries
+(``worker_max_retries``). Pinned for every enqueue and every ledger replay in
+``tasks/_shared/queue_defaults._FUNCTION_RETRY_DELAY_POLICY``.
+
+A FIXED delay, never ``retry_backoff``: SAQ 0.26.5 applies full jitter to backoff (``utils.exponential_backoff``
+multiplies the delay by ``random()``), so a backoff retry can run at once, and gives no minimum. SAQ stores the next
+run as whole epoch seconds (``PostgresQueue._retry``), so a retry can run up to 1 s early. Measured on the real
+``PostgresQueue`` and ``Worker`` with a 3 s outage: delay 0 failed the job after 4 attempts in 0.11 s; a 2 s delay
+let it complete on its third attempt, 1.5 s and 1.9 s apart.
+
+What it does NOT cover: an outage of Postgres itself. SAQ's broker is Postgres, so while it is down no worker can
+record the failure, schedule the retry or start the job, and a job that loses its broker mid-run stops touching its
+heartbeat; it is swept as stuck once ``EXECUTE_JOB_HEARTBEAT_SEC`` has passed, and its retry is delayed the same way.
+An outage longer than the window above still fails the job. 120 s is the implementer's choice, not an operator
+decision.
+"""
+
 AGENT_HEARTBEAT_INTERVAL_SECONDS: int = 30
 """Phase 46: cadence (seconds) of the agent liveness heartbeat loop.
 

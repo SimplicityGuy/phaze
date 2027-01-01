@@ -82,6 +82,7 @@ import time
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from saq import Job
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
@@ -405,29 +406,29 @@ class LockedExecuteJob:
     raw: str | None
     """The stored blob as text, for the compare-and-swap that retires an orphan; ``None`` when it is not UTF-8."""
     blob: dict[str, Any] | None
-    """The decoded blob; ``None`` when it can never be read (not UTF-8, not JSON, not an object)."""
+    """The decoded blob, read the way SAQ reads it (:func:`decode_job`); ``None`` when SAQ cannot read it either."""
     expire_at: int | None
     now_ms: int
     """The database clock (``NOW()``) at the read, in SAQ's epoch milliseconds."""
+    data: bytes = b""
+    """The stored bytes exactly as read, for a compare-and-swap that must hold whatever they are (phaze-d3m3b)."""
 
 
 # Which rows. Every UNFINISHED row that names the batch, on any queue: those are the jobs that may still run, and the
-# reconciler judges liveness from exactly this set (it used to read it unlocked, ``find_batch_jobs``). And every
-# FINISHED row on the execute queues of the agents whose files the batch holds that is still pinned (``expire_at IS
-# NULL``): a finished job with no pin, or one a harvest already unpinned, has nothing left to save, and a job of
-# another agent cannot vouch for this batch's rows. Index plan: both arms lead with ``status`` (and the second with
-# ``queue``), the leading columns of SAQ's ``(status, queue, ...)`` indexes, so Postgres reads the broker's backlog and
-# those agents' retained execute-lane rows, never the whole table; the batch id's bytes are matched before anything is
-# decoded.
+# reconciler judges liveness from exactly this set. And every FINISHED row on the execute queues of the agents whose
+# files the batch holds that is still pinned (``expire_at IS NULL``), or, for a release that retires the batch's dead
+# job rows (``all_finished``, phaze-d3m3b), every finished one: a finished job with no pin, or one a harvest already
+# unpinned, has nothing left to save, but a Retry in /saq could still replay it. A job of another agent cannot vouch for
+# this batch's rows. Index plan: both arms lead with ``status`` (and the second with ``queue``), the leading columns of
+# SAQ's ``(status, queue, ...)`` indexes, so Postgres reads the broker's backlog and those agents' retained execute-lane
+# rows, never the whole table; the batch id's bytes are matched before anything is decoded.
 #
 # Which bytes. SAQ's loader is ``json.loads`` on the stored bytes, which reads UTF-8 (with or without a BOM), UTF-16
-# and UTF-32 (either byte order, with or without a BOM). An UNFINISHED row is matched on the batch id in any of
-# those five byte forms, so a row SAQ could still run but ours cannot decode is found, and holds the batch
-# (``execution_cancel._judge_and_release``). A FINISHED row is matched on UTF-8 only: one ours cannot decode has no
-# proof to save either way. NOT covered: a blob that spells the batch id with JSON ``\u`` escapes; SAQ writes its
-# blobs with ``json.dumps``, which never escapes the ASCII of a UUID.
-_LOCK_BATCH_JOBS_SQL = text(
-    """
+# and UTF-32 (either byte order, with or without a BOM). A row is matched on the batch id in any of those five byte
+# forms, and decoded with that same loader (:func:`decode_job`). NOT covered: a blob that spells the batch id with JSON
+# ``\u`` escapes, and a row whose bytes do not hold the batch id at all (a poison row of no batch); SAQ writes its blobs
+# with ``json.dumps``, which never escapes the ASCII of a UUID.
+_BATCH_JOBS_SELECT = """
     SELECT key, queue, status, job, expire_at, (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint AS now_ms
     FROM saq_jobs
     WHERE (
@@ -443,28 +444,52 @@ _LOCK_BATCH_JOBS_SQL = text(
        OR (
             status = ANY(:finished)
             AND queue = ANY(:queues)
-            AND expire_at IS NULL
-            AND position(convert_to(:batch_id, 'UTF8') IN job) > 0
+            AND (expire_at IS NULL OR CAST(:all_finished AS boolean))
+            AND (
+                position(convert_to(:batch_id, 'UTF8') IN job) > 0
+                OR position(CAST(:utf16le AS bytea) IN job) > 0
+                OR position(CAST(:utf16be AS bytea) IN job) > 0
+                OR position(CAST(:utf32le AS bytea) IN job) > 0
+                OR position(CAST(:utf32be AS bytea) IN job) > 0
+            )
         )
     ORDER BY key
-    FOR UPDATE
-    """
-)
+"""
+_LOCK_BATCH_JOBS_SQL = text(_BATCH_JOBS_SELECT + "    FOR UPDATE\n")
+_READ_BATCH_JOBS_SQL = text(_BATCH_JOBS_SELECT)
 
 
 _WIDE_NEEDLES = (("utf16le", "utf-16-le"), ("utf16be", "utf-16-be"), ("utf32le", "utf-32-le"), ("utf32be", "utf-32-be"))
 
 
-def _decode(job: bytes) -> tuple[str | None, dict[str, Any] | None]:
+def decode_job(job: bytes, queue: str, status: str) -> dict[str, Any] | None:
+    """The blob as SAQ reads it, or ``None`` if SAQ cannot read it either. The same steps as ``Queue.deserialize``.
+
+    SAQ 0.26.5: ``json.loads`` on the stored bytes (UTF-8, UTF-16 or UTF-32, with or without a BOM), the ``queue`` key
+    popped and compared with the queue that fetched it, then ``Job(**blob, status=<row status>)``. Any of those failing
+    makes SAQ raise, inside the dequeue's own transaction, which rolls back: no worker can ever start such a row
+    (``tests/integration/test_saq_abort_unreadable_job.py``). phaze-d3m3b: ONE loader, SAQ's own. Before, phaze read
+    UTF-8 first, so a UTF-16 row that SAQ still runs read as unknown and held its batch for ever.
+    """
+    if not job:
+        return None
     try:
-        raw = bytes(job).decode("utf-8")
+        blob = json.loads(bytes(job))
+        if not isinstance(blob, dict) or blob.get("queue") != queue:
+            return None
+        fields: dict[str, Any] = {str(name): value for name, value in blob.items() if name != "queue"}
+        fields["status"] = status
+        Job(**fields)
+    except Exception:  # anything SAQ's own load would raise on: ValueError, RecursionError, TypeError, KeyError
+        return None
+    return blob
+
+
+def _text(job: bytes) -> str | None:
+    try:
+        return bytes(job).decode("utf-8")
     except UnicodeDecodeError:
-        return None, None
-    try:
-        blob = json.loads(raw)
-    except (ValueError, RecursionError):  # RecursionError: nested too deep for the parser
-        return raw, None
-    return raw, blob if isinstance(blob, dict) else None
+        return None
 
 
 def _is_batch_job(blob: dict[str, Any] | None, batch_id: uuid.UUID) -> bool:
@@ -472,15 +497,32 @@ def _is_batch_job(blob: dict[str, Any] | None, batch_id: uuid.UUID) -> bool:
     return blob is not None and blob.get("function") == EXECUTE_TASK and isinstance(kwargs, dict) and kwargs.get("batch_id") == str(batch_id)
 
 
-async def lock_batch_jobs(session: AsyncSession, batch_id: uuid.UUID, *, lock_timeout_ms: int | None = None) -> list[LockedExecuteJob]:
+async def lock_batch_jobs(
+    session: AsyncSession, batch_id: uuid.UUID, *, lock_timeout_ms: int | None = None, all_finished: bool = False
+) -> list[LockedExecuteJob]:
     """Lock every execute job row of ``batch_id``, whatever its status, in key order. Does NOT commit.
 
-    Returns the rows this batch's execute jobs own, plus any row whose blob cannot be read (``blob is None``). The
+    Returns the rows this batch's execute jobs own, plus any row whose blob SAQ cannot read (``blob is None``). The
     locks are held until the caller's transaction ends, so no worker can write a flag between this read and the
-    caller's release (which rows: see ``_LOCK_BATCH_JOBS_SQL``). Raises :class:`BatchProofsUnavailableError` on a lock timeout or any
-    database failure, a missing ``saq_jobs`` table included (unknown is not empty); the savepoint it runs in is rolled
-    back, so the caller's transaction stays usable.
+    caller's release (which rows: see ``_BATCH_JOBS_SELECT``; ``all_finished`` adds the batch's unpinned finished
+    rows). Raises :class:`BatchProofsUnavailableError` on a lock timeout or any database failure, a missing
+    ``saq_jobs`` table included (unknown is not empty); the savepoint it runs in is rolled back, so the caller's
+    transaction stays usable.
     """
+    return await _batch_jobs(session, batch_id, lock=True, lock_timeout_ms=lock_timeout_ms, all_finished=all_finished)
+
+
+async def read_batch_jobs(session: AsyncSession, batch_id: uuid.UUID) -> list[LockedExecuteJob]:
+    """The rows :func:`lock_batch_jobs` would lock, read WITHOUT a lock: for a page that only describes the batch, and for cancel.
+
+    Raises :class:`BatchProofsUnavailableError` as :func:`lock_batch_jobs` does. Nothing may be released on this read.
+    """
+    return await _batch_jobs(session, batch_id, lock=False, lock_timeout_ms=None, all_finished=False)
+
+
+async def _batch_jobs(
+    session: AsyncSession, batch_id: uuid.UUID, *, lock: bool, lock_timeout_ms: int | None, all_finished: bool
+) -> list[LockedExecuteJob]:
     try:
         async with session.begin_nested():
             agent_ids = sorted(
@@ -500,12 +542,13 @@ async def lock_batch_jobs(session: AsyncSession, batch_id: uuid.UUID, *, lock_ti
             )
             rows = (
                 await session.execute(
-                    _LOCK_BATCH_JOBS_SQL,
+                    _LOCK_BATCH_JOBS_SQL if lock else _READ_BATCH_JOBS_SQL,
                     {
                         "unfinished": list(UNFINISHED_STATUSES),
                         "finished": list(FINISHED_STATUSES),
                         "queues": execute_queue_names(agent_ids),
                         "batch_id": str(batch_id),
+                        "all_finished": all_finished,
                         **{name: str(batch_id).encode(codec) for name, codec in _WIDE_NEEDLES},
                     },
                 )
@@ -513,12 +556,13 @@ async def lock_batch_jobs(session: AsyncSession, batch_id: uuid.UUID, *, lock_ti
             await session.execute(select(func.set_config("lock_timeout", previous, True)))
     except SQLAlchemyError as exc:
         raise BatchProofsUnavailableError(f"could not lock the execute jobs of batch {batch_id}: {exc}") from exc
-    locked = []
+    jobs = []
     for row in rows:
-        raw, blob = _decode(row.job)
+        data = bytes(row.job)
+        raw, blob = _text(data), decode_job(data, row.queue, row.status)
         if blob is None or _is_batch_job(blob, batch_id):
-            locked.append(LockedExecuteJob(row.key, row.queue, row.status, raw, blob, row.expire_at, int(row.now_ms)))
-    return locked
+            jobs.append(LockedExecuteJob(row.key, row.queue, row.status, raw, blob, row.expire_at, int(row.now_ms), data))
+    return jobs
 
 
 async def save_locked_proofs(session: AsyncSession, jobs: list[LockedExecuteJob], *, only: Collection[uuid.UUID] | None = None) -> int:

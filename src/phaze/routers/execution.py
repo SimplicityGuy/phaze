@@ -59,7 +59,7 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
 from phaze.services.cue_writer import get_recent_cue_writes
-from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, CancelOutcome, cancel_batch
+from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, CancelOutcome, batch_job_notes, cancel_batch
 from phaze.services.execution_dispatch import (
     claim_listed_selection,
     count_revoked_skipped_proposals,
@@ -481,7 +481,11 @@ def cancel_result(outcome: CancelOutcome) -> str:
     returned to Approved and nothing is still moving -- the batch had already ended, so nothing was
     cancelled. ``released``: nothing was marked (the batch had ended, or its record had expired) but
     proposals it still held were returned to Approved or are still moving, so something did happen.
+    ``waiting`` (phaze-d3m3b): a running job of the batch cannot be read, so the files it holds go back only once it
+    has not changed for 30 minutes; the operator is told so, whatever else the cancel did.
     """
+    if outcome.unreadable_running:
+        return "waiting"
     if outcome.marked:
         return "cancelled"
     if outcome.released or outcome.still_moving:
@@ -646,7 +650,10 @@ async def _batch_card_context(active_batch_id: str, data: dict[str, str], sessio
         "subjobs_expected": int(data.get("subjobs_expected", 0)),
         "agents": _sort_agents_view(_agents_view_from_hash(data, dispatch_summary), sort_state),
         "sort": sort_state,
-        "status": data.get("status", "running"),
+        # phaze-d3m3b: a hash without a status is not running: unknown never reads as running.
+        "status": data.get("status") or "unknown",
+        "stopped_reason": data.get("stopped_reason", ""),
+        "job_notes": [],
         # phaze-kpvij (review R2 F13): when the batch began, so one that never finishes does not look like one begun a second ago.
         "started_at": _started_at(data.get("started_at")),
         # The card is describing a batch that already exists: its heading must not claim a dispatch
@@ -655,13 +662,16 @@ async def _batch_card_context(active_batch_id: str, data: dict[str, str], sessio
         "batch_proposals": [],
         "batch_proposals_total": 0,
     }
-    if session is not None:
-        try:
-            rows, total = await list_batch_proposals(session, uuid.UUID(str(active_batch_id)))
-        except ValueError:
-            rows, total = [], 0
+    try:
+        batch_uuid: uuid.UUID | None = uuid.UUID(str(active_batch_id))
+    except ValueError:
+        batch_uuid = None
+    if session is not None and batch_uuid is not None:
+        rows, total = await list_batch_proposals(session, batch_uuid)
         context["batch_proposals"] = rows
         context["batch_proposals_total"] = total
+        if context["status"] == "running":
+            context["job_notes"] = await batch_job_notes(session, batch_uuid)
     return context
 
 
@@ -779,7 +789,7 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
             total = int(data.get("total", 0))
             completed = int(data.get("completed", 0))
             failed = int(data.get("failed", 0))
-            status = data.get("status", "running")
+            status = data.get("status") or "unknown"  # phaze-d3m3b: unknown never reads as running
             try:
                 dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
             except json.JSONDecodeError:
@@ -837,7 +847,7 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
                 msg = _render_partial(
                     request,
                     "execution/partials/batch_terminal_message.html",
-                    {"status": status, "total": total, "completed": completed, "failed": failed},
+                    {"status": status, "total": total, "completed": completed, "failed": failed, "stopped_reason": data.get("stopped_reason", "")},
                 )
                 yield {"event": status, "data": msg}
                 # phaze-047gd: see the empty-hash terminal path above for why this second yield is

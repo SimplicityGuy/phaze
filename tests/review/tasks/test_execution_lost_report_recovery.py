@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -36,7 +37,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.routers import agent_exec_batches, agent_execution, agent_files, agent_proposals
-from phaze.schemas.agent_proposals import RECOVERED_MOVE_OPERATION
+from phaze.schemas.agent_proposals import MISSING_SOURCE_PHRASE, RECOVERED_MOVE_OPERATION
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
 from phaze.services.execution_cancel import reconcile_stranded_batches
@@ -285,6 +286,42 @@ async def test_a_move_whose_reports_were_lost_ends_executed_at_its_real_destinat
 
     await _rescan(session, valkey, token, moved.current_path, data)
     assert len(await _files(session)) == 3, "the rescan of the moved file updates its row and adds none"
+
+
+@pytest.mark.parametrize("how", ["report", "outage"])
+async def test_a_proven_move_is_still_adopted_after_its_emptied_source_folder_was_removed(
+    session: AsyncSession, seed_test_agent: tuple[Agent, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valkey: redis_async.Redis, how: str
+) -> None:
+    """Independent check of phaze-d3m3b, F1 (its repro, kept): adoption needs the proof, never the source's folder.
+
+    The move happened, its reports were lost, the batch was released, and then the folder the file came from was
+    removed (with the two other sources in it). The next Execute adopts the proven move. The two files that had not
+    moved fail, naming their destination, and do not say "the source is missing": their folder is not there, which is
+    also what a mount that is down looks like.
+    """
+    agent, token = seed_test_agent
+    agent_id = agent.id
+    seeded = await _world(session, agent, tmp_path, monkeypatch)
+    first, payload, job, primitives = await _first_dies_unreported(session, valkey, token, agent_id, monkeypatch, "same_fs", how)
+    letter = seeded[first].letter
+    assert (tmp_path / "Clean" / f"clean_{letter}.mp3").is_file(), "the first file moved on disk"
+    if how == "outage":
+        await _dead_job_row(session, agent_id, payload, job)
+    await _release(session, payload.batch_id)
+    shutil.rmtree(tmp_path / "incoming")
+
+    await _redispatch(session, valkey, token, agent_id, primitives)
+
+    rows = await _proposals(session)
+    assert rows[first].status == ProposalStatus.EXECUTED.value, last_failure_text(rows[first])
+    assert last_failure_text(rows[first]) is None
+    for proposal_id, row in rows.items():
+        if proposal_id == first:
+            continue
+        failure = last_failure_text(row) or ""
+        assert row.status == ProposalStatus.FAILED.value, failure
+        assert f"clean_{seeded[proposal_id].letter}.mp3" in failure, f"the destination is named: {failure}"
+        assert MISSING_SOURCE_PHRASE not in failure, failure
 
 
 @pytest.mark.parametrize("fs", ["same_fs", "cross_fs"])

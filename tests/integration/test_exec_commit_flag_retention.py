@@ -177,11 +177,8 @@ async def test_a_pinned_job_outlives_its_ttl_and_its_flag_proves_the_move_when_t
     async with maker() as session:
         logs = (await session.execute(select(ExecutionLog.status, ExecutionLog.operation).where(ExecutionLog.proposal_id == first))).all()
         assert sorted(tuple(row) for row in logs) == [("completed", RECOVERED_MOVE_OPERATION)]
-        expire_at = (await session.execute(text("SELECT expire_at FROM saq_jobs WHERE key = :k"), {"k": job.key})).scalar_one()
-    assert expire_at is not None, "harvested, so SAQ may expire the row again"
-    await asyncio.sleep(1.2)
-    await queue.sweep(abort=0.1)
-    assert await queue.job(job.key) is None, "and the next sweep does"
+    # phaze-d3m3b: the release deletes the dead job's row once its proof is saved, so a Retry in /saq has nothing to replay.
+    assert await queue.job(job.key) is None, "proved, then deleted with the release"
 
     # The next Execute adopts the proven move and moves the rest.
     async with maker() as session:

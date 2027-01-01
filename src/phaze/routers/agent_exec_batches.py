@@ -51,7 +51,7 @@ import redis.asyncio as redis_async
 
 from phaze.models.agent import Agent
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
+from phaze.schemas.agent_exec_batches import BATCH_NOT_FOUND_DETAIL, ExecBatchProgressPayload
 
 
 if TYPE_CHECKING:
@@ -96,10 +96,12 @@ DISPATCH_CLAIM_TTL_SECONDS = 86400
 # phaze-o63kv: a CANCELLED batch is terminal already. Its running sub-job still reports (the file in
 # flight finishes, later ones are refused), and those counters still apply, but promotion must not
 # overwrite ``cancelled`` with ``complete``, and cancel has already released the sentinel.
+# phaze-d3m3b: the same for ``stopped`` (a batch the reconciler ended because no job of it was left alive).
 _PROMOTE_LUA_FN = """
 local function phaze_promote(key, active_key, batch_id)
   if redis.call('EXISTS', key) == 0 then return 0 end
-  if redis.call('HGET', key, 'status') == 'cancelled' then return 0 end
+  local st = redis.call('HGET', key, 'status')
+  if st == 'cancelled' or st == 'stopped' then return 0 end
   local sc = tonumber(redis.call('HGET', key, 'subjobs_completed') or '0')
   local se = tonumber(redis.call('HGET', key, 'subjobs_expected') or '0')
   if sc < se then return 0 end
@@ -158,7 +160,7 @@ if redis.call('EXISTS', held_key) == 0 then
   return 2
 end
 local st = redis.call('HGET', held_key, 'status')
-if st == 'complete' or st == 'complete_with_errors' or st == 'cancelled' then
+if st == 'complete' or st == 'complete_with_errors' or st == 'cancelled' or st == 'stopped' then
   redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
   return 2
 end
@@ -219,7 +221,7 @@ _CANCEL_BATCH_LUA = """
 local marked = 0
 if redis.call('EXISTS', KEYS[1]) == 1 then
   local st = redis.call('HGET', KEYS[1], 'status')
-  if st ~= 'complete' and st ~= 'complete_with_errors' and st ~= 'cancelled' then
+  if st ~= 'complete' and st ~= 'complete_with_errors' and st ~= 'cancelled' and st ~= 'stopped' then
     redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelled_at', ARGV[2])
     marked = 1
   end
@@ -240,6 +242,45 @@ def _get_cancel_batch_script(redis_client: redis_async.Redis) -> "AsyncScript":
     if _cancel_batch_script is None:
         _cancel_batch_script = redis_client.register_script(_CANCEL_BATCH_LUA)
     return _cancel_batch_script
+
+
+# The ``status`` of a batch the reconciler ended (phaze-d3m3b): its rows were held past the grace and no job of it was
+# left that could still move a file. Terminal, like ``complete`` and ``cancelled``; ``stopped_reason`` says why.
+STOPPED_STATUS = "stopped"
+
+# phaze-d3m3b: stopping a dead batch, Redis half, in one atomic span. Runs AFTER the release committed (the rows went
+# back to Approved under the release rule), so a crash between the two leaves a hash that still says running and a
+# sentinel that still names the batch; the next reconcile pass finds that batch through the sentinel and runs this
+# again. Same guards as ``_CANCEL_BATCH_LUA``: never resurrect a reaped hash, never overwrite a terminal status, and
+# release the sentinel only while it names this batch.
+#
+# KEYS[1] = exec:{batch_id}; KEYS[2] = the sentinel. ARGV[1] = batch_id; ARGV[2] = stopped_at (ISO); ARGV[3] = the
+# reason in plain words. Returns ``{marked, released}``, each 0/1.
+_STOP_BATCH_LUA = """
+local marked = 0
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  local st = redis.call('HGET', KEYS[1], 'status')
+  if st ~= 'complete' and st ~= 'complete_with_errors' and st ~= 'cancelled' and st ~= 'stopped' then
+    redis.call('HSET', KEYS[1], 'status', 'stopped', 'stopped_at', ARGV[2], 'stopped_reason', ARGV[3])
+    marked = 1
+  end
+end
+local released = 0
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+  released = 1
+end
+return {marked, released}
+"""
+_stop_batch_script: "AsyncScript | None" = None
+
+
+def _get_stop_batch_script(redis_client: redis_async.Redis) -> "AsyncScript":
+    """Return the cached mark-stopped + CAS-release script, registering it on first call (phaze-d3m3b)."""
+    global _stop_batch_script
+    if _stop_batch_script is None:
+        _stop_batch_script = redis_client.register_script(_STOP_BATCH_LUA)
+    return _stop_batch_script
 
 
 # phaze-gtau/phaze-a6t8: increments, request-idempotency marker, promotion, and sentinel release
@@ -382,7 +423,7 @@ async def post_exec_batch_progress(
     if not await redis_client.hexists(key, "total"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="batch not found",
+            detail=BATCH_NOT_FOUND_DETAIL,
         )
 
     # D-17: the per-agent rollup field is pre-set at

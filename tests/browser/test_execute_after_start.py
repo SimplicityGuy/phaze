@@ -148,6 +148,57 @@ async def test_execute_comes_back_by_itself_when_the_batch_ends(page: Any, seed:
     assert "execute 1 approved operation?" in (await dialog.inner_text()).casefold()
 
 
+async def test_a_batch_the_reconciler_stopped_says_why_in_the_open_card_and_execute_comes_back(page: Any, seed: Any, redis_url: str) -> None:
+    """phaze-d3m3b acceptance 3, in the browser: the open card ends on the stream's ``stopped`` event, without a reload.
+
+    The reconciler's own two steps, in its order: the rows go back to Approved (committed first), then the real stop
+    script marks the hash stopped with its reason and frees the Execute lock.
+    """
+    import uuid
+
+    from redis.asyncio import Redis
+    from sqlalchemy import update
+
+    from phaze.models.proposal import ProposalStatus, RenameProposal
+    from phaze.services.execution_cancel import _stop_in_redis
+
+    await seed.approved_proposals(2)
+    await open_shell(page, "/s/apply")
+    dialog = await _open_dialog(page)
+    await dialog.locator("button:has-text('Execute')").click()
+    await _wait_for_started_workspace(page)
+    connect = await page.evaluate("document.querySelector('#apply-execute-response [sse-connect]')?.getAttribute('sse-connect')")
+    assert connect, "the running card opened no stream"
+    batch_id = uuid.UUID(str(connect).rsplit("/", 1)[-1])
+    navigations: list[str] = []
+    page.on("framenavigated", lambda frame: navigations.append(frame.url) if frame == page.main_frame else None)
+
+    await seed.session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.exec_batch_id == batch_id)
+        .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, exec_started_at=None)
+    )
+    await seed.session.commit()
+    redis_client = Redis.from_url(redis_url, decode_responses=True)
+    try:
+        await _stop_in_redis(redis_client, batch_id, "Its job failed: the agent lost its database.")
+        assert await redis_client.hget(f"exec:{batch_id}", "status") == "stopped"
+    finally:
+        await redis_client.aclose()
+
+    await page.wait_for_selector("#apply-execute-response [data-batch-stopped]", timeout=15_000)
+    await page.wait_for_function(
+        """() => { const b = document.querySelector('button[aria-label^="Review and execute"]'); return b && !b.disabled; }""", timeout=15_000
+    )
+    await settled(page)
+    state = await _workspace_state(page)
+    assert navigations == [], f"the page reloaded instead of updating itself: {navigations}"
+    assert "Batch stopped. Its job failed: the agent lost its database." in state["card"], state["card"][:400]
+    assert "press Execute to try them again" in state["card"], state["card"][:400]
+    assert state["subcount"].startswith("2 ready to execute"), state["subcount"]
+    assert await page.locator("#apply-execute-response [sse-connect]").count() == 0, "the stopped card reopened a stream"
+
+
 @pytest.mark.parametrize("viewport", ["phone", "tablet", "desktop"])
 async def test_the_files_in_the_dialog_fit_and_scroll(open_page: Any, seed: Any, viewport: str) -> None:
     """Acceptance 6 (review R2 F16), at 390, 768 and 1440 px: no path runs off the side, the list scrolls, both buttons are on screen."""

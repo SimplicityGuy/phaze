@@ -876,7 +876,7 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
 
 
 # The words ``routers/execution.cancel_result`` can send. Anything else in ``cancel`` is ignored, never shown.
-CANCEL_RESULTS = frozenset({"cancelled", "released", "finished"})
+CANCEL_RESULTS = frozenset({"cancelled", "released", "finished", "waiting"})
 _SMALL_COUNT_DIGITS = 6
 
 

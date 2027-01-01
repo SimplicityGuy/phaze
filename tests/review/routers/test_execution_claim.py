@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
 
 _REDIS_URL = os.environ.get("PHAZE_REDIS_URL", "redis://localhost:6380/0")
-_EXEC_KEY_PATTERNS = ("exec:*", "exec_progress_req:*", "execdispatch:*")
+_EXEC_KEY_PATTERNS = ("exec:*", "exec_progress_req:*", "execdispatch:*", "exec_unreadable_wait:*")
 
 
 @pytest_asyncio.fixture

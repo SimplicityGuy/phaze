@@ -7,6 +7,7 @@ body branch, and the SSE generator's "waiting" + malformed-JSON fallbacks.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,7 +27,7 @@ from phaze.services.agent_task_router import AmbiguousEnqueueError
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
 
 # _coerce_int — pure-function unit tests (lines 218-227)
@@ -367,6 +368,12 @@ def test_build_agents_view_empty_groups_returns_empty_list() -> None:
 # abort and that the failure is logged via ``logger.exception``.
 
 
+@contextlib.asynccontextmanager
+async def _savepoint() -> AsyncIterator[None]:
+    """What ``AsyncSession.begin_nested()`` is used as: an async context manager (the savepoint)."""
+    yield
+
+
 @pytest.fixture
 def dispatch_app(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, AsyncMock, MagicMock]:
     """Smoke FastAPI app with a mock task_router + redis pipeline for /execution/start."""
@@ -384,6 +391,9 @@ def dispatch_app(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, AsyncMock, M
     name_result = MagicMock()
     name_result.all.return_value = []
     session.execute.return_value = name_result
+    # A real AsyncSession.begin_nested() returns a savepoint usable as ``async with``; a bare AsyncMock returns a
+    # coroutine. The live card reads the batch's SAQ jobs in a savepoint (phaze-d3m3b), so the double must be one too.
+    session.begin_nested = MagicMock(side_effect=_savepoint)
     app.dependency_overrides[get_session] = lambda: session
 
     mock_router = AsyncMock()
