@@ -125,6 +125,7 @@ async def _attempt_bucket(request: Request, store: LoginStore) -> str:
     """
     device = request.cookies.get(DEVICE_COOKIE, "")
     if device and len(device) <= 128 and await store.device_known(device):
+        # nosemgrep: python.flask.security.audit.directly-returned-format-string.directly-returned-format-string -- rate-limit key, never sent to a browser.
         return f"device:{await store.record_name('device', device)}"
     host = request.client.host if request.client is not None else "unknown"
     return f"addr:{host}"

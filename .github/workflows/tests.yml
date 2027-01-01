@@ -116,6 +116,12 @@ jobs:
   # to shared-registry. Test files stay where they are, so their conftests do not change.
   # A static simulation over that run's per-test JUnit durations PREDICTS 1.37x. That is a
   # prediction, not a measurement: matched CI on this tree decides.
+  # 2026-12-31 (phaze-yflu8.5): integration-shared-services hit its 15-minute limit at 92% on PR 868, with no test
+  # failed. Measured on main (run 52157661012): integration-shared-services 598s, of which tests/shared/ui 256s;
+  # analyze-rest 201s. On PR 868: analyze-rest 252s, and integration-shared-services cancelled at 15 min. So
+  # tests/shared/ui moves from integration-shared-services to analyze-rest (tests/ci_shards.json; both shards are in
+  # lane-b, so LANE_BUCKETS is unchanged). It is a module-ownership move, not a timeout change and no test is skipped.
+  # A prediction from these numbers is not a measurement: matched CI on this tree decides.
   test:
     name: Tests (${{ matrix.bucket.name }})
     needs: [setup]

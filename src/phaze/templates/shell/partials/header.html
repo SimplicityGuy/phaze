@@ -160,6 +160,7 @@
     {# phaze-64ozp: log out of this browser. A plain form POST (no htmx), so it works before htmx has loaded; the browser
        sends its own Origin, which the same-origin check needs. Shown only when the login is on and this request had a session. #}
     {% if request is defined and request.state.phaze_logged_in is defined %}
+    {# nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -- no CSRF token: request_security.py refuses every changing request not from phaze's own origin (test_unsafe_route_origin_inventory.py). #}
     <form method="post" action="/logout" class="shrink-0">
         <button type="submit" id="logout-button" aria-label="Log out" title="Log out"
                 class="p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
