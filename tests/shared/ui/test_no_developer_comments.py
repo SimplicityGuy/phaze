@@ -174,9 +174,12 @@ async def test_a_comment_planted_in_a_row_partial_is_caught(client: AsyncClient,
     real = FileSystemLoader.get_source
     target = "pipeline/partials/_files_current_status.html"
 
+    # uptodate=True: the planted source is fixed for the whole patch, and clear_caches() empties the cache on both sides.
+    # Jinja (environment.py: ``not auto_reload or template.is_up_to_date``) recompiles a cached template whenever this is
+    # False, so answering False compiled every template again at every include and every row (phaze-yflu8.7: 375.8 s in CI).
     def planted(self, environment, template):  # type: ignore[no-untyped-def]
         source, filename, _ = real(self, environment, template)
-        return ("<!-- planted builder note -->" + source if template == target else source), filename, lambda: False
+        return ("<!-- planted builder note -->" + source if template == target else source), filename, lambda: True
 
     def clear_caches() -> None:
         for env in (o for o in gc.get_objects() if isinstance(o, Environment)):
