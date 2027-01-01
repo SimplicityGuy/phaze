@@ -388,7 +388,7 @@
     <form id="changes-search-bar" role="search" aria-label="Search and sort decisions" data-changes-search-bar data-changes-nav
           action="/s/rename" method="get" hx-get="/s/rename" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
           hx-trigger="submit, change from:#changes-sort, change from:#changes-order, change from:#changes-group"
-          class="mb-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
+          class="mb-3 flex flex-col gap-1.5 sm:mb-4 sm:flex-row sm:flex-wrap sm:items-end sm:gap-2">
         <input type="hidden" name="status" value="{{ changes_view.status }}">
         <input type="hidden" name="page_size" value="{{ changes_view.page_size }}">
         <div class="flex min-w-0 flex-1 flex-col gap-1">
@@ -422,7 +422,7 @@
         <a href="{{ changes_clear_search_url }}" data-changes-nav hx-get="{{ changes_clear_search_url }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true" class="ml-1 inline-flex min-h-11 items-center text-link hover:underline sm:min-h-0">Clear search</a></p>
     {% endif %}
     {% if not changes_file %}
-    <div class="mb-4">
+    <div class="mb-2 sm:mb-4">
         <button type="button" id="changes-bulk-toggle" aria-expanded="false" :aria-expanded="bulkOpen.toString()" aria-controls="changes-bulk-panel"
                 @click="bulkOpen ? closeBulk() : openBulk()" class="{{ ui.btn('secondary', 'sm') }}">Bulk approval</button>
     </div>
@@ -463,16 +463,16 @@
     <form id="changes-bulk-form" hx-patch="/proposals/bulk?{{ changes_bulk_query }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML">
         <input type="hidden" name="threshold" value="{{ changes_threshold | default(90) }}" :value="threshold">
         <section aria-labelledby="proposal-changes-heading" class="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">
-            <div class="flex flex-col gap-3 border-b border-gray-200 p-4 sm:flex-row sm:items-start sm:justify-between dark:border-phaze-border">
+            <div class="flex flex-col gap-2 border-b border-gray-200 p-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3 sm:p-4 dark:border-phaze-border">
                 <div>
                     <h2 id="proposal-changes-heading" class="font-jura text-xs font-medium uppercase tracking-[0.18em] text-gray-900 dark:text-gray-100">Filename + Destination</h2>
                     <p class="mt-1 text-xs text-muted "><span x-text="selected.length">0</span> selected on this reviewed page.</p>
                 </div>
                 {# phaze-tckiy: the guard (`disabled` + `data-hx-guard`) sits on the buttons and the business rule on this fieldset, because Alpine owns the buttons' `disabled` and the guard would otherwise re-enable them. #}
                 {% if not changes_file %}
-                <fieldset :disabled="selected.length === 0" class="flex min-w-0 flex-wrap gap-2 border-0 p-0">
-                    <button type="button" data-selected-preview data-bulk-preview-request @click="bulkOpen = true" hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML" hx-sync="#changes-approval-preview:replace" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'md') }}">Preview eligible selection</button>
-                    <button type="submit" name="action" value="reject" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('secondary', 'md') }}">Reject selected pending</button>
+                <fieldset :disabled="selected.length === 0" class="grid min-w-0 grid-cols-2 gap-2 border-0 p-0 sm:flex sm:flex-wrap">
+                    <button type="button" data-selected-preview data-bulk-preview-request @click="bulkOpen = true" hx-post="/proposals/bulk/preview?{{ changes_bulk_query }}" hx-target="#changes-approval-preview" hx-swap="innerHTML" hx-sync="#changes-approval-preview:replace" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'md', 'whitespace-normal! text-center sm:whitespace-nowrap!') }}">Preview eligible selection</button>
+                    <button type="submit" name="action" value="reject" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('secondary', 'md', 'whitespace-normal! text-center sm:whitespace-nowrap!') }}">Reject selected pending</button>
                 </fieldset>
                 {% endif %}
             </div>

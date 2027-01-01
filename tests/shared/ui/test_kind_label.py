@@ -68,9 +68,9 @@ def _macro(call: str) -> str:
         ("{{ ui.kind_label('kueue') }}", "⎈", "KUEUE", "Kind: kueue lane"),
         ("{{ ui.kind_label('mystery', 'x') }}", "▪", "MYSTERY · x", "Kind: mystery lane, x"),
         ("{{ ui.kind_label(none, 'cloud', show_kind=false) }}", "▪", "cloud", "Kind: cloud lane, cloud"),
-        ("{{ ui.kind_label('fileserver', family='agent') }}", "\U0001f5c4", "FILE SERVER", "Kind: file server"),
+        ("{{ ui.kind_label('fileserver', family='agent') }}", "archive", "FILE SERVER", "Kind: file server"),
         ("{{ ui.kind_label('compute', family='agent') }}", "⚙", "COMPUTE", "Kind: compute"),
-        ("{{ ui.kind_label('weird', family='agent') }}", "\U0001f5c4", "FILE SERVER", "Kind: file server"),
+        ("{{ ui.kind_label('weird', family='agent') }}", "archive", "FILE SERVER", "Kind: file server"),
     ],
 )
 def test_macro_renders_every_kind_in_one_form(call: str, glyph: str, text: str, aria: str) -> None:
@@ -180,7 +180,7 @@ def test_file_progress_lane_cell_uses_the_macro(lane_kind: str | None, lane: str
 @pytest.mark.parametrize(
     ("row_kind", "status_kind", "glyph", "text", "aria"),
     [
-        ("fileserver", "agent", "\U0001f5c4", "FILE SERVER", "Kind: file server"),
+        ("fileserver", "agent", "archive", "FILE SERVER", "Kind: file server"),
         ("compute", "agent", "⚙", "COMPUTE", "Kind: compute"),
         ("kueue", "lane", "⎈", "KUEUE", "Kind: kueue lane"),
         ("compute", "lane", "☁️", "COMPUTE", "Kind: compute lane"),

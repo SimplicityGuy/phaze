@@ -23,7 +23,7 @@
    lookup-in-known-set, same _resolve_selected_compute_lane idiom the deleted pane used) — at most one
    expanded row (agent OR lane) exists at a time, immediately below its trigger
    `<tr id="{{ row.trigger_id }}">`. #}
-<tr id="{{ row.detail_row_id }}"
+<tr id="{{ row.detail_row_id }}" role="row"
     hx-preserve
     x-data="{
         open: true,
@@ -53,7 +53,7 @@
     x-cloak
     @keydown.escape.window="if (open && ![...document.querySelectorAll('[role=&quot;dialog&quot;]')].some(d => d.getClientRects().length > 0)) hide()"
     class="bg-gray-50 dark:bg-phaze-panel/60">
-    <td colspan="8" class="px-4 py-4">
+    <td colspan="8" role="cell" class="px-4 py-4">
         <div class="flex items-center justify-between gap-2">
             <h3 id="compute-lane-detail-heading-{{ row.id }}" tabindex="-1"
                 class="text-xs font-semibold uppercase tracking-wide text-muted ">Detail</h3>

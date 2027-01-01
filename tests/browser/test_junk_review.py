@@ -15,6 +15,7 @@ import pytest
 
 from phaze.models.companion_junk_review import CompanionJunkReview
 from tests.browser.helpers import click_swap, open_shell, settled
+from tests.browser.seed import _sha256
 
 
 pytestmark = pytest.mark.browser
@@ -123,17 +124,19 @@ async def test_approve_then_run_swaps_the_card_and_announces_each_outcome(page: 
     focused = await page.evaluate("document.activeElement && document.activeElement.id")
     assert focused == f"junk-group-{sha}-title", f"focus did not follow the swap to the refreshed card (on {focused!r})"
 
-    prompts: list[str] = []
-
-    async def accept(dialog: Any) -> None:
-        prompts.append(dialog.message)
-        await dialog.accept()
-
-    page.on("dialog", accept)
-    await click_swap(page, f"{card} button:text-is('Quarantine approved')")
-    assert len(prompts) == 1, f"Quarantine approved must ask exactly once before it queues anything (asked {len(prompts)} times)"
-    assert "Quarantine 2 approved copies" in prompts[0]
-    assert all(row.original_path in prompts[0] for row in rows), "the confirmation must name the files it will move"
+    native: list[str] = []
+    page.on("dialog", lambda dialog: native.append(dialog.message))
+    dialog = page.locator(f"{card}-quarantine-confirm")
+    await page.click(f"{card} button:text-is('Quarantine approved')")
+    await dialog.wait_for(state="visible")
+    text = await dialog.text_content() or ""
+    assert "Quarantine 2 approved copies" in text
+    assert all(row.original_path in text for row in rows), "the confirmation must name the files it will move"
+    assert await dialog.get_by_role("button", name="Cancel").evaluate("element => element === document.activeElement"), (
+        "focus must go into the dialog, on Cancel"
+    )
+    await click_swap(page, f"{card}-quarantine-confirm button:text-is('Quarantine')")
+    assert native == [], f"the browser's own prompt must not appear: {native!r}"
 
     status = await page.locator("#junk-review-status").inner_text()
     assert "Quarantine queued for 2 files." in status, f"the run's outcome never reached the live region: {status!r}"
@@ -171,64 +174,118 @@ async def test_a_group_that_changed_after_render_is_refused_and_redrawn(page: An
     assert await page.locator(f"{card} button:text-is('Approve')").count() == 1, "the redrawn card lost its Approve control"
 
 
-async def test_a_declined_quarantine_confirmation_queues_nothing(page: Any, seed: Any) -> None:
+async def test_cancel_and_escape_on_the_group_quarantine_dialog_post_nothing_and_return_focus(page: Any, seed: Any) -> None:
     rows = await seed.junk_group(count=2)
     sha = rows[0].sha256_hash
     card = f"#junk-group-{sha}"
     await open_shell(page, "/s/junk")
     await click_swap(page, f"{card} button:text-is('Approve')")
+    posts: list[str] = []
+    page.on("request", lambda request: posts.append(request.url) if request.method == "POST" else None)
+    opener = page.locator(f"{card} button:text-is('Quarantine approved')")
+    dialog = page.locator(f"{card}-quarantine-confirm")
 
-    async def decline(dialog: Any) -> None:
-        await dialog.dismiss()
+    await opener.click()
+    await dialog.get_by_role("button", name="Cancel").click()
+    await dialog.wait_for(state="hidden")
+    assert await opener.evaluate("element => element === document.activeElement"), "focus must return to the button that opened the dialog"
 
-    page.on("dialog", decline)
-    await page.click(f"{card} button:text-is('Quarantine approved')")
+    await opener.click()
+    await dialog.wait_for(state="visible")
+    await page.keyboard.press("Escape")
+    await dialog.wait_for(state="hidden")
+    assert await opener.evaluate("element => element === document.activeElement")
     await settled(page)
+    assert not [url for url in posts if "/quarantine" in url], f"Cancel and Escape must post nothing: {posts!r}"
+    assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "cancelling must leave the approval undoable"
 
-    assert await page.locator(f"{card} button:text-is('Quarantine approved')").count() == 1, "declining must leave the card as it was"
-    assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must leave the approval undoable"
 
-
-async def test_the_bulk_quarantine_button_asks_first_and_names_the_checked_groups_files(page: Any, seed: Any) -> None:
-    """The prompt is built at click time: the page loads with nothing checked, and each click names the CURRENT selection.
-
-    An ``x-bind:hx-confirm`` evaluated once at init would say "0 approved copies in 0 selected groups" here.
-    """
-    first = await seed.junk_group(count=2)
-    second = await seed.junk_group(count=1)
-    cards = {rows[0].sha256_hash: f"#junk-group-{rows[0].sha256_hash}" for rows in (first, second)}
+async def _approved_groups(page: Any, seed: Any, sizes: list[int]) -> list[list[CompanionJunkReview]]:
+    groups = [await seed.junk_group(count=size) for size in sizes]
     await open_shell(page, "/s/junk")
-    for card in cards.values():
-        await click_swap(page, f"{card} button:text-is('Approve')")
+    for rows in groups:
+        await click_swap(page, f"#junk-group-{rows[0].sha256_hash} button:text-is('Approve')")
     assert await page.locator("[data-junk-select]:checked").count() == 0, "the page must load with nothing checked"
+    return groups
 
-    prompts: list[str] = []
 
-    async def decline(dialog: Any) -> None:
-        prompts.append(dialog.message)
-        await dialog.dismiss()
+def _posted_tokens(request: Any) -> tuple[list[str], list[str]]:
+    from urllib.parse import parse_qs
 
-    page.on("dialog", decline)
-    bulk = "button:text-is('Quarantine approved in selected')"
+    body = parse_qs(request.post_data or "")
+    return body.get("review_tokens", []), body.get("action", [])
 
-    for card in cards.values():
+
+async def test_the_bulk_quarantine_dialog_names_the_count_and_posts_exactly_the_ticked_groups(page: Any, seed: Any) -> None:
+    """The question is built at the press, in phaze's own dialog; Confirm posts the boxes ticked at that moment and nothing else."""
+    groups = await _approved_groups(page, seed, [2, 1, 1])
+    cards = [f"#junk-group-{rows[0].sha256_hash}" for rows in groups]
+    native: list[str] = []
+    page.on("dialog", lambda dialog: native.append(dialog.message))
+    bulk_posts: list[Any] = []
+    page.on("request", lambda request: bulk_posts.append(request) if request.method == "POST" and request.url.endswith("/junk-review/bulk") else None)
+    opener = page.locator("button:text-is('Quarantine approved in selected')")
+    dialog = page.locator("#junk-bulk-quarantine-confirm")
+
+    for card in cards[:2]:
         await page.check(f"{card} [data-junk-select]")
-    await page.click(bulk)
-    await settled(page)
-    assert len(prompts) == 1
-    assert "Quarantine 3 approved copies in 2 selected groups" in prompts[0]
-    assert all(row.original_path in prompts[0] for row in (*first, *second))
+    await opener.click()
+    await dialog.wait_for(state="visible")
+    text = await dialog.inner_text()
+    assert "Quarantine 3 approved copies in 2 selected groups?" in text
+    assert all(row.original_path in text for row in (*groups[0], *groups[1]))
+    assert groups[2][0].original_path not in text
+    assert await dialog.get_by_role("button", name="Cancel").evaluate("element => element === document.activeElement")
 
-    await page.uncheck(f"{cards[second[0].sha256_hash]} [data-junk-select]")
-    await page.click(bulk)
+    # Cancel posts nothing, leaves every approval undoable, and gives focus back to the button.
+    await dialog.get_by_role("button", name="Cancel").click()
+    await dialog.wait_for(state="hidden")
     await settled(page)
-    assert len(prompts) == 2
-    assert "Quarantine 2 approved copies in 1 selected group" in prompts[1], "the prompt must follow the selection at click time"
-    assert all(row.original_path in prompts[1] for row in first)
-    assert second[0].original_path not in prompts[1]
+    assert bulk_posts == [], "Cancel must post nothing"
+    assert await opener.evaluate("element => element === document.activeElement")
+    for card in cards:
+        assert await page.locator(f"{card} button:text-is('Undo')").count() == 1
 
-    for card in cards.values():
-        assert await page.locator(f"{card} button:text-is('Undo')").count() == 1, "declining must queue nothing"
+    # The next press names the CURRENT selection, and Confirm posts exactly the boxes that were ticked then.
+    await page.uncheck(f"{cards[1]} [data-junk-select]")
+    ticked = await page.eval_on_selector_all("[data-junk-select]:checked", "boxes => boxes.map(box => box.value)")
+    await opener.click()
+    await dialog.wait_for(state="visible")
+    text = await dialog.inner_text()
+    assert "Quarantine 2 approved copies in 1 selected group?" in text
+    assert groups[1][0].original_path not in text
+    await dialog.get_by_role("button", name="Quarantine", exact=True).click()
+    await dialog.wait_for(state="hidden")
+    await settled(page)
+    assert len(bulk_posts) == 1, f"Confirm must post once (posted {len(bulk_posts)} times)"
+    tokens, action = _posted_tokens(bulk_posts[0])
+    assert action == ["quarantine"]
+    assert sorted(tokens) == sorted(ticked) and len(tokens) == 1, "the posted groups must equal the ticked ones"
+    assert native == [], f"the browser's own prompt must not appear: {native!r}"
+    status = await page.locator("#junk-bulk-result").inner_text()
+    assert "Quarantine queued for 2 files." in status, status
+
+
+async def test_the_bulk_quarantine_dialog_scrolls_its_list_and_keeps_both_buttons_on_a_phone(page: Any, seed: Any) -> None:
+    await page.set_viewport_size({"width": 390, "height": 700})
+    groups = await _approved_groups(page, seed, [1] * 24)
+    await page.locator("[data-junk-select]").first.scroll_into_view_if_needed()
+    for rows in groups:
+        await page.check(f"#junk-group-{rows[0].sha256_hash} [data-junk-select]")
+    await page.locator("button:text-is('Quarantine approved in selected')").click()
+    dialog = page.locator("#junk-bulk-quarantine-confirm")
+    await dialog.wait_for(state="visible")
+    names = dialog.locator("[data-quarantine-list] li:visible")
+    assert await names.count() == 24
+    listing = dialog.locator("[data-quarantine-list]")
+    assert await listing.evaluate("element => element.scrollHeight > element.clientHeight"), "a long list must scroll inside the dialog"
+    for name in ("Cancel", "Quarantine"):
+        box = await dialog.get_by_role("button", name=name, exact=True).bounding_box()
+        assert box is not None and box["y"] >= 0 and box["y"] + box["height"] <= 700, f"{name} left the screen: {box}"
+        assert box["height"] >= 44
+    assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    await page.keyboard.press("Escape")
+    await dialog.wait_for(state="hidden")
 
 
 async def test_the_quarantine_button_is_not_beside_undo_at_390_px(page: Any, seed: Any) -> None:
@@ -286,3 +343,39 @@ async def test_the_rail_names_the_junk_count_with_its_noun(page: Any, seed: Any,
     )
     count = page.locator("span[aria-label*='junk group']").first
     assert await count.get_attribute("title") == label
+
+
+async def test_the_bulk_dialog_agrees_with_the_count_when_two_file_servers_hold_the_same_path(page: Any, seed: Any) -> None:
+    """The list is keyed by position, not path: two groups with an equal path on two agents are two lines, as counted."""
+    groups = []
+    for agent_id in ("browser-fileserver", "second-fileserver"):
+        sha = _sha256()
+        record = await seed.file(
+            filename="<set-01>-info.nfo", agent_id=agent_id, sha256=sha, file_type="nfo", file_size=96, subdirectory="shared-folder"
+        )
+        seed.session.add(
+            CompanionJunkReview(
+                agent_id=agent_id,
+                original_path=record.original_path,
+                sha256_hash=sha,
+                file_id=record.id,
+                file_type="nfo",
+                file_size=96,
+                reason="known_stamp",
+                content_group=sha,
+            )
+        )
+        await seed.session.commit()
+        groups.append(sha)
+    problems: list[str] = []
+    page.on("console", lambda message: problems.append(message.text) if message.type in {"warning", "error"} else None)
+    await open_shell(page, "/s/junk")
+    for sha in groups:
+        await click_swap(page, f"#junk-group-{sha} button:text-is('Approve')")
+        await page.check(f"#junk-group-{sha} [data-junk-select]")
+    await page.locator("button:text-is('Quarantine approved in selected')").click()
+    dialog = page.locator("#junk-bulk-quarantine-confirm")
+    await dialog.wait_for(state="visible")
+    assert "Quarantine 2 approved copies in 2 selected groups?" in await dialog.inner_text()
+    assert await dialog.locator("[data-quarantine-list] li:visible").count() == 2, "both copies must be listed, though their paths are equal"
+    assert not [text for text in problems if "key" in text.lower() or "duplicate" in text.lower()], problems
