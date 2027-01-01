@@ -122,6 +122,11 @@ jobs:
   # tests/shared/ui moves from integration-shared-services to analyze-rest (tests/ci_shards.json; both shards are in
   # lane-b, so LANE_BUCKETS is unchanged). It is a module-ownership move, not a timeout change and no test is skipped.
   # A prediction from these numbers is not a measurement: matched CI on this tree decides.
+  # 2026-12-31 (phaze-yflu8.7): the 375.8 s test in tests/shared/ui/test_no_developer_comments.py was the test's own
+  # patch, not the page work: its planted loader answered uptodate=False, so Jinja recompiled every template at every
+  # include and row. It now answers True inside the patch (clear_caches() still runs before and after). Measured on one
+  # seat with coverage: the planted test 68.92s -> 19.00s, its sibling 21-25s. The shard list and the 15-minute limit
+  # do not change; the CI time of the fixed tree is not measured yet, so matched CI decides.
   test:
     name: Tests (${{ matrix.bucket.name }})
     needs: [setup]
