@@ -314,7 +314,7 @@ async def test_the_counts_refresh_moves_the_rail_cache_so_the_poll_agrees(
     seed_pending_proposal: Callable[..., Awaitable[RenameProposal]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The 5 s rail poll reads a cache; the refresh writes the pending count it read into it."""
+    """The 5 s rail poll reads a cache; the refresh writes the two counts a decision moves (pending, Execute ready) into it."""
     monkeypatch.setattr(review_counts, "_review_cache", {"reviewPending": 99, "reviewDedupe": 3, "reviewJunk": 4, "executeReady": 5})
     await seed_pending_proposal(0.95, original_filename="rail.mp3", proposed_filename="Rail.mp3")
 
@@ -322,7 +322,9 @@ async def test_the_counts_refresh_moves_the_rail_cache_so_the_poll_agrees(
 
     cached = review_counts.get_cached_review_counts()
     assert cached["reviewPending"] == 1
-    assert (cached["reviewDedupe"], cached["reviewJunk"], cached["executeReady"]) == (3, 4, 5), "only the count it read moves"
+    assert (cached["reviewDedupe"], cached["reviewJunk"], cached["executeReady"]) == (3, 4, 0), (
+        "the dedupe and junk counts stay; Execute ready is read live (none approved: 0), not kept at 5 (phaze-z4o10)"
+    )
 
 
 # --- unknown is not zero -----------------------------------------------------------------------------------------
@@ -444,3 +446,82 @@ async def test_old_approved_links_work_and_the_moving_or_moved_tab_holds_the_res
     assert "Moving or moved" in moved_page
     counts = _counts(moved_page)
     assert (counts["approved"], counts["executed"]) == ("1", "2")
+
+
+def _ready_seed(html: str) -> str:
+    seed = BeautifulSoup(html, "html.parser").select_one("#dag-seed-executeReady")
+    assert seed is not None, "the counts refresh must carry the rail's Execute count (phaze-z4o10)"
+    match = re.fullmatch(r"\$store\.pipeline\.executeReady = (\S+)", str(seed["x-init"]))
+    assert match is not None
+    return match.group(1)
+
+
+@pytest.mark.asyncio
+async def test_the_rail_execute_count_moves_with_the_review_count_in_one_refresh(
+    client: AsyncClient,
+    session: AsyncSession,
+    seed_pending_proposal: Callable[..., Awaitable[RenameProposal]],
+) -> None:
+    """phaze-z4o10: approve, undo, bulk approve and reject each leave BOTH rail counts right in the refresh the decision triggers.
+
+    The 4 s cache used to be patched for ``reviewPending`` only, so the Execute count stayed one decision behind.
+    The cache is warmed first, with a stale ready count, so a refresh that merely read it would fail here.
+    """
+    from phaze.models.agent import Agent
+    from tests._execute_capability import execute_capable_status
+
+    await session.merge(
+        Agent(id="test-fileserver", name="test-fileserver", kind="fileserver", scan_roots=["/"], last_status=execute_capable_status())
+    )
+    await session.commit()
+    first = await seed_pending_proposal(0.95, original_filename="r1.mp3", proposed_filename="R1.mp3")
+    second = await seed_pending_proposal(0.95, original_filename="r2.mp3", proposed_filename="R2.mp3")
+    third = await seed_pending_proposal(0.95, original_filename="r3.mp3", proposed_filename="R3.mp3")
+    review_counts.note_execute_ready(99)  # a stale cache the refresh must not echo
+
+    async def both() -> tuple[str, str]:
+        html = (await client.get("/proposals/review-counts", headers=_ROW)).text
+        return _rail_seed(html), _ready_seed(html)
+
+    assert await both() == ("3", "0")
+    assert (await _approve(client, first)).status_code == 200  # type: ignore[attr-defined]
+    assert await both() == ("2", "1")
+    first = await _current(session, first)
+    undone = await client.patch(
+        f"/proposals/{first.id}/undo",
+        data={"expected_updated_at": first.updated_at.isoformat()},
+        headers={**_ROW, "HX-Target": f"rename-row-{first.id}"},
+    )
+    assert undone.status_code == 200
+    assert await both() == ("3", "0")
+    bulk = await client.patch(
+        "/proposals/bulk",
+        data={"action": "approve_eligible", "review_tokens": [_token(await _current(session, p)) for p in (first, second)]},
+        headers=_ROW,
+    )
+    assert bulk.status_code == 200
+    assert await both() == ("1", "2")
+    rejected = await client.patch(
+        f"/proposals/{third.id}/reject",
+        data={"expected_updated_at": third.updated_at.isoformat()},
+        headers={**_ROW, "HX-Target": f"rename-row-{third.id}"},
+    )
+    assert rejected.status_code == 200
+    assert await both() == ("0", "2")
+    # The cache the 5 s poll reads holds the same two numbers, so the poll cannot move the rail back.
+    cached = review_counts.get_cached_review_counts()
+    assert (cached["reviewPending"], cached["executeReady"]) == (0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_execute_ready_read_is_a_dash_not_a_stale_number(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ready read failing must not leave the old number on the rail: the seed writes null, the review count is unaffected."""
+
+    async def boom(_session: object) -> int:
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    monkeypatch.setattr("phaze.routers.shell.stage_context.read_live_execute_ready", boom)
+    review_counts.note_execute_ready(7)
+    html = (await client.get("/proposals/review-counts", headers=_ROW)).text
+    assert _ready_seed(html) == "null"
+    assert review_counts.get_cached_review_counts()["executeReady"] == 7  # unknown is not a measurement: the cache is left alone

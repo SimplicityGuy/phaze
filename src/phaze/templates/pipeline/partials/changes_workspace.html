@@ -33,6 +33,7 @@
                 const line = document.getElementById('stage-workspace-subcount');
                 if (line) line.textContent = this.$el.dataset.unknownLine;
                 if (Alpine.store('pipeline')) Alpine.store('pipeline').reviewPending = null;
+                if (Alpine.store('pipeline')) Alpine.store('pipeline').executeReady = null;
             }
          }"
          data-unknown-line="— awaiting approval · filename + destination · — tag decisions · the counts could not be refreshed"
