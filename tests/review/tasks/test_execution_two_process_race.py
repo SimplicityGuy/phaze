@@ -35,12 +35,15 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import func, select, text, update
 
+from phaze.models.execution import ExecutionLog
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.schemas.agent_proposals import MISSING_SOURCE_PHRASE
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
-from phaze.services.execution_cancel import reconcile_stranded_batches
+from phaze.services.execution_cancel import _stop_in_redis, reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._saq_jobs_seed import create_saq_jobs
@@ -225,17 +228,23 @@ class _World:
         task = asyncio.create_task(execution.execute_approved_batch(ctx, **payload.model_dump(mode="json")), name=name)
         return _Job(name, gates, task, batch_id, key, job, payload)
 
-    async def release_dead(self, job: _Job) -> None:
-        """The reconciler releases the late job's batch: its job row reads as dead, its hash has expired."""
+    async def release_dead(self, job: _Job, *, keep_hash: bool = False) -> None:
+        """The reconciler releases the late job's batch: its job row reads as dead, its hash has expired.
+
+        ``keep_hash``: the hash is instead marked stopped, as the reconciler leaves it since phaze-d3m3b.
+        """
         await _dead_job_row(self.session, self.agent_id, job.payload, job.saq_job)
-        await self.redis.delete(job.counters_key)
+        if keep_hash:
+            await _stop_in_redis(self.redis, job.batch_id, "The job on agent test failed.")
+        else:
+            await self.redis.delete(job.counters_key)
         await _release_one(self.session, job.batch_id)
 
     async def outcome(self) -> tuple[str, str, str | None]:
         self.session.expire_all()
         row = (await self.session.execute(select(RenameProposal).where(RenameProposal.id == self.proposal_id))).scalar_one()
         path = (await self.session.execute(select(FileRecord.current_path).where(FileRecord.id == self.file_id))).scalar_one()
-        return row.status, path, row.reason
+        return row.status, path, last_failure_text(row)
 
     def files(self) -> list[str]:
         return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
@@ -315,6 +324,53 @@ async def test_both_jobs_race_for_the_destination_and_the_row_follows_the_move(w
     await other.run_out()
 
     await _assert_executed(world)
+    await _cleanup(world.redis, p2.counters_key, p2.saq_job)
+
+
+@pytest.mark.parametrize("late_hash", ["stopped", "expired"])
+@pytest.mark.parametrize("log_report", ["sent", "lost"])
+async def test_a_refused_late_failure_is_final_and_still_ends_its_audit_row_failed(world: _World, log_report: str, late_hash: str) -> None:
+    """Rule (1), the dispatcher's conditions of 2026-12-31: the refused report is not silent, and it is final.
+
+    The new job wins and the late job's FAILED arrives first. The late job's audit row ends FAILED with its error: by its
+    own audit-log report (``sent``), or by the controller's refusal when that report was lost (``lost``). Its job ends
+    normally (no retry, no failed SAQ job), and the two batches' counters add up. ``late_hash``: the released batch's hash
+    as the reconciler leaves it (``stopped``, phaze-d3m3b) or after it expired, when its progress gets a 404.
+    """
+    p1 = await world.start("P1", cross_fs=False, park={"hashed", "state"}, lose={"audit_end"} if log_report == "lost" else set())
+    await p1.until("hashed")
+    await world.release_dead(p1, keep_hash=late_hash == "stopped")
+    p2 = await world.start("P2", cross_fs=False, park={"hashed", "state"})
+    await p2.until("hashed")
+    p2.go("hashed")
+    await p2.until("state")
+    p1.go("hashed")
+    await p1.until("state")
+    p1.go("state")
+    late = await p1.run_out()
+    await p2.run_out()
+
+    await _assert_executed(world)
+    assert not isinstance(late, BaseException), f"the late job failed instead of taking the refusal as final: {late!r}"
+    assert late["error_count"] == 1, late
+    world.session.expire_all()
+    rows = (
+        await world.session.execute(select(ExecutionLog.status, ExecutionLog.error_message).where(ExecutionLog.proposal_id == world.proposal_id))
+    ).all()
+    statuses = sorted(row.status for row in rows)
+    assert statuses == ["completed", "failed"], rows
+    (failed,) = [row for row in rows if row.status == "failed"]
+    assert failed.error_message is not None
+    assert MISSING_SOURCE_PHRASE in failed.error_message, failed.error_message
+    if late_hash == "expired":
+        assert await world.redis.exists(p1.counters_key) == 0, "the released batch's progress revived its hash"
+    else:
+        stopped = await world.redis.hgetall(p1.counters_key)
+        assert stopped["status"] == "stopped", stopped
+        assert (int(stopped.get("completed", 0)), int(stopped.get("failed", 0)), int(stopped["total"])) == (0, 1, 1), stopped
+    counters = await world.redis.hgetall(p2.counters_key)
+    assert int(counters.get("completed", 0)) + int(counters.get("failed", 0)) == int(counters["total"]) == 1, counters
+    assert int(counters.get("failed", 0)) == 0, counters
     await _cleanup(world.redis, p2.counters_key, p2.saq_job)
 
 
@@ -414,4 +470,36 @@ async def test_the_late_jobs_report_is_lost_too_and_the_row_fails_closed_naming_
     assert path == str(world.source), "the row is not repointed without proof"
     assert reason is not None
     assert str(world.destination) in reason, reason
+    assert MISSING_SOURCE_PHRASE in reason, "Review again reads these words as: the file may be there, look first"
     await _cleanup(world.redis, p2.counters_key, p2.saq_job)
+
+
+@pytest.mark.parametrize("fs", ["same_fs", "cross_fs"])
+async def test_a_stranger_puts_the_same_bytes_there_and_deletes_the_source_mid_move_and_the_row_fails(world: _World, fs: str) -> None:
+    """Identical bytes at the destination are never proof of our move (dispatcher condition a).
+
+    One job, nobody else of ours: while it is between its hash and its publish, somebody copies the same bytes to the
+    destination and deletes the source. The job must not count that file as its move: the row ends FAILED, names the
+    destination with the words Review again reads, is not repointed, and the stranger's file is left as it is.
+    """
+    cross = fs == "cross_fs"
+    point = "pre_publish" if cross else "hashed"
+    content = world.source.read_bytes()
+    p1 = await world.start("P1", cross_fs=cross, park={point})
+    await p1.until(point)
+    world.destination.parent.mkdir(parents=True, exist_ok=True)
+    world.destination.write_bytes(content)
+    world.source.unlink()
+    await p1.run_out()
+
+    status, path, reason = await world.outcome()
+    assert status == ProposalStatus.FAILED.value
+    assert path == str(world.source), "the row is not repointed without proof"
+    assert reason is not None
+    assert str(world.destination) in reason, reason
+    assert MISSING_SOURCE_PHRASE in reason, reason
+    assert "no record" in reason, reason
+    assert world.destination.read_bytes() == content
+    assert [name for name in world.files() if ".phaze-" in name] == [], "no staging copy or marker of ours is left behind"
+    assert not world.source.exists()
+    await _cleanup(world.redis, p1.counters_key, p1.saq_job)

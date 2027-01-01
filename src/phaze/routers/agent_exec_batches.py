@@ -51,7 +51,7 @@ import redis.asyncio as redis_async
 
 from phaze.models.agent import Agent
 from phaze.routers.agent_auth import get_authenticated_agent
-from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
+from phaze.schemas.agent_exec_batches import BATCH_NOT_FOUND_DETAIL, ExecBatchProgressPayload
 
 
 if TYPE_CHECKING:
@@ -423,7 +423,7 @@ async def post_exec_batch_progress(
     if not await redis_client.hexists(key, "total"):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="batch not found",
+            detail=BATCH_NOT_FOUND_DETAIL,
         )
 
     # D-17: the per-agent rollup field is pre-set at

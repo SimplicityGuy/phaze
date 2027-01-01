@@ -19,6 +19,14 @@ contract is unchanged.
 
 Same-state PATCH (e.g., EXECUTED -> EXECUTED): 200 idempotent no-op (per D-28).
 Other transitions: 409 with detail `"illegal transition {cur} -> {new}"`.
+
+A report that names its batch (``body.batch_id``, phaze-d3m3b): the row's outcome follows the evidence, not the order
+of the reports (:func:`_judge_batch_report`):
+  FAILED from a batch that does not hold the row now (the row is not EXECUTING under that batch) -> 409, logged
+  FAILED -> EXECUTED (a late success after another job's failure) -> only with the same audit-log proof a late report
+                                                   on a released row needs (:func:`_approved_report_has_evidence`), else
+                                                   409; the stored failure text is cleared
+A report without ``batch_id`` comes from an agent older than the field and is handled as it was before.
 proposal_id not found: 404.
 
 Joint update is atomic: ONE session.commit() at the end of the handler.
@@ -30,7 +38,7 @@ can resolve `Annotated[AsyncSession, Depends(get_session)]` at app-build time
 (matches the agent_execution.py / agent_auth.py convention).
 """
 
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any, cast
 import unicodedata
 import uuid
 
@@ -38,6 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+import structlog
 
 from phaze.database import get_session
 from phaze.enums.execution import ExecutionStatus
@@ -64,6 +73,10 @@ from phaze.services.stage_status import dedup_resolved_clause
 
 
 router = APIRouter(prefix="/api/internal/agent/proposals", tags=["agent-internal"])
+logger = structlog.get_logger(__name__)
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import CursorResult
 
 
 # D-28 allowed transitions: the agent may only REPORT an outcome, so the targets are the two terminal
@@ -300,6 +313,75 @@ async def _approved_report_has_evidence(session: AsyncSession, proposal_id: uuid
     return found.first() is not None
 
 
+async def _judge_batch_report(
+    session: AsyncSession, proposal: RenameProposal, cur: ProposalStatus, new: ProposalStatus, body: ProposalStatePatch
+) -> bool:
+    """Judge a report that names its batch (phaze-d3m3b, dispatcher rule of 2026-12-31). True: a proven late success corrects a FAILED row.
+
+    The row's outcome follows the evidence, not the order of the reports. Two jobs can move the same proposal: a job of a
+    batch the reconciler released (its agent lost Postgres, so it read as dead) and the job of a new Execute. The one that
+    loses the race for the destination fails, and its report can arrive first.
+
+    * A ``failed`` report from a batch that does not hold the row now is refused (409). Holding means the row is
+      EXECUTING under that batch. Such a report says only that this job did not move the file; the batch that holds the
+      row reports its own outcome, and a row released to APPROVED stays approved, so the next Execute tries it again.
+      The refusal is not silent: it is logged here, and the attempt's audit row ends FAILED with the report's error --
+      by the agent's own audit-log report, or, when that was lost, here (``body.execution_log_id``). The agent takes the
+      409 as final: it logs it, does not retry, and still counts the proposal as failed in its batch's progress
+      (``tasks/execution._report_failure``).
+    * An ``executed`` report on a FAILED row is accepted only with the audit-log proof a late report on a released row
+      needs (:func:`_approved_report_has_evidence`, phaze-yflu8.4): this proposal's COMPLETED row from the file's current
+      path to the reported destination. Without it: 409, as before.
+
+    A report without ``batch_id`` (an agent older than the field) is not judged here, so it behaves as it did before.
+    """
+    if body.batch_id is None:
+        return False
+    if new is ProposalStatus.FAILED and not (cur is ProposalStatus.EXECUTING and proposal.exec_batch_id == body.batch_id):
+        error = None if body.error_message is None else sanitize_pg_text(body.error_message)[:_ERROR_MESSAGE_MAX]
+        closed = 0
+        if body.execution_log_id is not None:
+            # The attempt's audit row normally already says FAILED (the agent ends it before it reports); when that report
+            # was lost, the refusal ends it here, so the attempt never stays IN_PROGRESS. Only this proposal's row, and
+            # only while it is open: a terminal row is never rewritten.
+            result = await session.execute(
+                update(ExecutionLog)
+                .where(
+                    ExecutionLog.id == body.execution_log_id,
+                    ExecutionLog.proposal_id == proposal.id,
+                    ExecutionLog.status.in_((ExecutionStatus.PENDING.value, ExecutionStatus.IN_PROGRESS.value)),
+                )
+                .values(status=ExecutionStatus.FAILED.value, error_message=error)
+            )
+            closed = cast("CursorResult[Any]", result).rowcount
+        await session.commit()  # the audit row, and nothing else: the proposal row is not touched
+        logger.warning(
+            "agent proposal state: a failure report from a batch that does not hold the row was refused",
+            proposal_id=str(proposal.id),
+            report_batch_id=str(body.batch_id),
+            row_status=cur.value,
+            row_batch_id=None if proposal.exec_batch_id is None else str(proposal.exec_batch_id),
+            execution_log_id=None if body.execution_log_id is None else str(body.execution_log_id),
+            audit_row_closed_here=bool(closed),
+            error=error,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"batch {body.batch_id} does not hold this proposal ({cur.value}); its failure report is refused",
+        )
+    if cur is ProposalStatus.FAILED and new is ProposalStatus.EXECUTED:
+        if not await _approved_report_has_evidence(session, proposal.id, proposal.file_id, body):
+            return False
+        logger.warning(
+            "agent proposal state: a late success with proof corrects a FAILED row",
+            proposal_id=str(proposal.id),
+            report_batch_id=str(body.batch_id),
+            current_path=body.current_path,
+        )
+        return True
+    return False
+
+
 @router.patch(
     "/{proposal_id}/state",
     status_code=status.HTTP_200_OK,
@@ -366,9 +448,11 @@ async def patch_proposal_state(
             current_path=current_path_str,
         )
 
+    corrects_failure = await _judge_batch_report(session, proposal, cur, new, body)
+
     # Disallowed transition: 409 with explicit detail.
     allowed = _PROPOSAL_TRANSITIONS.get(cur, frozenset())
-    if new not in allowed:
+    if new not in allowed and not corrects_failure:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"illegal transition {cur.value} -> {new.value}",
@@ -381,6 +465,9 @@ async def patch_proposal_state(
 
     # Apply joint mutation in one transaction (Pitfall 6: ONE commit only).
     proposal.status = new.value
+    if corrects_failure:
+        # The move happened after all: the failure text no longer describes this row. A new dict, so JSONB is written.
+        proposal.context_used = {key: value for key, value in (proposal.context_used or {}).items() if key != EXECUTION_FAILURE_KEY}
     if body.error_message is not None:
         # phaze-d55hu: unlike the sibling metadata, analysis, and tag-write failure writers, this assignment used to write
         # `body.error_message` straight into `proposal.reason` (Text). A NUL passes Pydantic

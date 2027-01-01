@@ -32,6 +32,8 @@ record it fails visibly, naming the destination, and touches no other file's row
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+import stat
 from typing import TYPE_CHECKING, Any, Literal, cast
 import uuid
 
@@ -40,7 +42,7 @@ import structlog
 from phaze.config import AgentSettings, get_settings
 from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
 from phaze.enums.execution import ExecutionStatus
-from phaze.schemas.agent_exec_batches import ExecBatchProgressPayload
+from phaze.schemas.agent_exec_batches import BATCH_NOT_FOUND_DETAIL, ExecBatchProgressPayload
 from phaze.schemas.agent_execution import ExecutionLogCreate, ExecutionLogPatch
 from phaze.schemas.agent_proposals import (
     ALREADY_EXECUTED_BY_THIS_BATCH,
@@ -168,9 +170,22 @@ async def _ensure_start_log(api: PhazeAgentClient, start_log: ExecutionLogCreate
 
 
 def _report_progress_failure(item: ExecuteBatchProposalItem, is_last: bool, exc: BaseException) -> None:
-    """Swallow telemetry loss but raise when the sub-batch completion event is lost."""
+    """Swallow telemetry loss but raise when the sub-batch completion event is lost.
+
+    Except when the batch is gone (phaze-d3m3b): the progress route's own 404 (``BATCH_NOT_FOUND_DETAIL``) means the
+    controller has no hash for it -- it expired, or the batch was released long ago and a late job of it is only now
+    ending. Nothing counts that batch any more and a replay gets the same 404, so the event is final: logged, not
+    raised, and the job is not failed for it. Any other 404 (a route that is not there, a proxy) raises as before.
+    """
     if not is_last:
         logger.warning("execute_approved_batch: progress POST failed for %s: %s", item.proposal_id, exc)
+        return
+    if isinstance(exc, AgentApiClientError) and exc.status_code == 404 and exc.detail == BATCH_NOT_FOUND_DETAIL:
+        logger.warning(
+            "execute_approved_batch: the batch of %s is gone (no hash on the controller); its completion event is dropped: %s",
+            item.proposal_id,
+            exc,
+        )
         return
     logger.error(
         "execute_approved_batch: sub-batch terminal completion event lost for %s: %s -- failing the job so SAQ replays it",
@@ -265,7 +280,7 @@ async def _report_success(
     try:
         await ctx.api.patch_proposal_state(
             ctx.item.proposal_id,
-            ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=str(proposed)),
+            ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=str(proposed), batch_id=ctx.payload.batch_id),
         )
     except Exception as report_exc:
         logger.error(
@@ -293,8 +308,18 @@ async def _report_failure(
     try:
         await ctx.api.patch_proposal_state(
             ctx.item.proposal_id,
-            ProposalStatePatch(proposal_state="failed", file_state=None, error_message=formatted_error),
+            ProposalStatePatch(
+                proposal_state="failed",
+                file_state=None,
+                error_message=formatted_error,
+                batch_id=ctx.payload.batch_id,
+                execution_log_id=ctx.execution_log_id,
+            ),
         )
+    except AgentApiClientError as refused:
+        # phaze-d3m3b: a 409 is final -- most often this batch was released and another batch holds the row now, which
+        # reports its own outcome. Not retried and not raised; the controller has ended this attempt's audit row.
+        logger.warning("execute_approved_batch: the controller refused the failure report for %s: %s", ctx.item.proposal_id, refused)
     except Exception as report_exc:
         logger.error("execute_approved_batch: failed to report failure for %s: %s", ctx.item.proposal_id, report_exc)
     await _post_exec_batch_progress_terminal(ctx, terminal_step="failed", failed_at_step=failed_step)
@@ -580,10 +605,12 @@ async def _execute_one(
     if verdict.refusal is not None:
         await _report_claim_refused(report_ctx, verdict.refusal)
         return "failed"
-    if not _move_began_in_this_job(item, job_meta):
-        destination = _missing_source_destination(item, scan_roots, primitives)
-        if destination is not None:
-            return await _settle_missing_source(report_ctx, job, destination, verdict.prior_move, primitives)
+    began_earlier = _move_began_in_this_job(item, job_meta)
+    if not began_earlier:
+        missing = _missing_source_destination(item, scan_roots, primitives)
+        if missing is not None:
+            destination, gone = missing
+            return await _settle_missing_source(report_ctx, job, destination, verdict.prior_move, primitives, source_gone=gone)
     start_logged = True
     try:
         await api.post_execution_log(start_log)
@@ -620,6 +647,17 @@ async def _execute_one(
             exc,
             exc_info=True,
         )
+        # phaze-d3m3b: the source went away while this attempt was moving it (another job of this proposal moved it, or
+        # somebody else did). That is the missing-source case, settled by its one rule: adopted only with the recorded
+        # proof, else FAILED naming the destination. Not when an earlier attempt of this job began the move (the replay
+        # rules above judge that), and not once this attempt has published its own entry there, which may be incomplete.
+        if not began_earlier and not step.published and not isinstance(exc, ExecUnprovenReplayError):
+            missing = _missing_source_destination(item, scan_roots, primitives)
+            if missing is not None:
+                destination, gone = missing
+                return await _settle_missing_source(
+                    report_ctx, job, destination, verdict.prior_move, primitives, start_logged=start_logged, source_gone=gone
+                )
         await _fail(report_ctx, job, failed_step, f"{failed_step}: {exc!s}"[:500], start_logged=start_logged)
         return "failed"
 
@@ -649,22 +687,71 @@ async def _report_skipped(ctx: _ReportContext) -> None:
         await _post_exec_batch_progress_terminal(ctx, terminal_step="skipped")
 
 
-def _missing_source_destination(item: ExecuteBatchProposalItem, scan_roots: list[str], primitives: _filesystem.FilesystemPrimitives) -> Path | None:
-    """The destination of a proposal whose source is gone before this job touched it; ``None`` when the source is there.
+_SOURCE_FOLDER_ABSENT = "the source cannot be found because its folder or its scan root is not there (a mount may be down)"
+"""The lead of a missing-source failure when the source is not provably gone (:func:`_source_is_gone`): never the words
+Review again reads as "look at the destination first" (``MISSING_SOURCE_PHRASE``), which this phrase must not contain."""
 
-    ``None`` too when a commit marker of this proposal sits at the destination (the engine's legacy-marker replay
-    reclaims that one), and when the paths cannot be resolved, so the normal path reports the same error it always has.
+
+def _source_entry_missing(source: Path) -> bool:
+    """Whether the source's own entry answers "no such file" (phaze-d3m3b). A permission or I/O error is not an answer.
+
+    This alone opens the missing-source rule (:func:`_settle_missing_source`): a move this proposal is recorded to have
+    made is adopted with its proof whatever became of the source's folder. Whether a failure may say "the source is
+    missing" is :func:`_source_is_gone`'s, a stricter question.
+    """
+    try:
+        source.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _source_is_gone(source: Path, root: Path) -> bool:
+    """Whether ``source`` is really gone, so a failure may say "the source is missing" (phaze-d3m3b, condition c).
+
+    Gone: the source's own entry answers "no such file", its directory is there, and its scan root holds something. An
+    unreadable entry (a permission error, a stale network mount's I/O error) is not gone, and neither is a file whose
+    directory has vanished or whose scan root is empty: that is what a mount that is down looks like from here. Review
+    again reads "the source is missing" as "the file may be at its destination: look there first", so those words are
+    kept for a source that really is gone; the other failures still name the destination. This decides only the words,
+    never an adoption (:func:`_source_entry_missing`).
+
+    Not told apart (accepted, independent check F2): the empty folder of a nested mount that is not mounted. It looks
+    exactly like a folder that our own move emptied, so such a source reads as gone.
+    """
+    if not _source_entry_missing(source):
+        return False
+    try:
+        if not stat.S_ISDIR(source.parent.stat().st_mode):
+            return False
+        with os.scandir(root) as entries:
+            return next(entries, None) is not None
+    except OSError:
+        return False
+
+
+def _missing_source_destination(
+    item: ExecuteBatchProposalItem, scan_roots: list[str], primitives: _filesystem.FilesystemPrimitives
+) -> tuple[Path, bool] | None:
+    """The destination of a proposal whose source entry is missing, and whether the source is really gone; else ``None``.
+
+    ``None`` when the source's entry is there or cannot be read (:func:`_source_entry_missing`), when a commit marker of
+    this proposal sits at the destination (the engine's legacy-marker replay reclaims that one), and when the paths
+    cannot be resolved, so the normal path reports the same error it always has.
     """
     try:
         source, root = primitives.resolve_containment(item.source_path, scan_roots)
-        if source.exists():
+        if not _source_entry_missing(source):
             return None
         destination = primitives.resolve_destination(item, source, root, scan_roots)
         if primitives.commit_marker_present(destination, item.proposal_id):
             return None
+        gone = _source_is_gone(source, root)
     except Exception:  # the move path below reports it, at the step it has always been attributed to
         return None
-    return destination
+    return destination, gone
 
 
 async def _settle_missing_source(
@@ -673,8 +760,14 @@ async def _settle_missing_source(
     destination: Path,
     prior: PriorMove | None,
     primitives: _filesystem.FilesystemPrimitives,
+    *,
+    start_logged: bool = False,
+    source_gone: bool,
 ) -> _Outcome:
     """Decide a proposal whose source is gone (phaze-7c4gr, review R1 F1): adopt a move phaze recorded, or fail visibly.
+
+    Reached before the move (the source was gone when this job came to it) and, since phaze-d3m3b, after a move that
+    failed because the source went away during it (``start_logged``: that attempt's audit row was opened, and is closed).
 
     Equal bytes are never enough on their own: another file can have the same content. The move is adopted only
     when the controller's audit log records an earlier attempt of THIS proposal finishing a move from the file's
@@ -682,29 +775,44 @@ async def _settle_missing_source(
     dead job's ``moved:`` flag), the destination holds a regular file, and its sha256 is the file's. The adopted
     move is reported with no new audit row, so one move keeps exactly one COMPLETED row. Every other case ends
     FAILED with a reason naming the destination, and reports no new path, so no other file's row is touched.
+
+    Reached whenever the source's own entry answers "no such file", whatever became of its folder (independent check
+    F1): a proven move is adopted even after its emptied source folder was removed. ``source_gone`` (:func:`_source_is_gone`)
+    decides only the words of a failure: "the source is missing" when it really is gone, else that its folder or scan
+    root is not there, so a mount that is down is never called a missing file. Both name the destination.
     """
     item = ctx.item
+    lead = MISSING_SOURCE_PHRASE if source_gone else _SOURCE_FOLDER_ABSENT
     display = destination_display(item.proposed_path, item.proposed_filename)
     recorded = (
         f" phaze's record shows this file was moved to {prior.destination_path}." if prior is not None and prior.destination_path != display else ""
     )
     if not destination.is_file():
         what = "nothing is" if not destination.exists() else "something that is not a regular file is"
-        reason = f"copy: {MISSING_SOURCE_PHRASE} and {what} at the destination {destination}; nothing was moved.{recorded}"
-        await _fail(ctx, job, "copy", reason[:500], start_logged=False)
+        reason = f"copy: {lead} and {what} at the destination {destination}; nothing was moved.{recorded}"
+        await _fail(ctx, job, "copy", reason[:500], start_logged=start_logged)
         return "failed"
     if prior is None or prior.destination_path != display or item.sha256_hash is None:
         recorded_here = prior is not None and prior.destination_path == display
         why = "its content hash is unknown" if recorded_here else "phaze has no record that this proposal moved it there"
-        reason = f"copy: {MISSING_SOURCE_PHRASE} and {destination} already holds a file, but {why}, so it was not adopted.{recorded}"
-        await _fail(ctx, job, "copy", reason[:500], start_logged=False)
+        reason = f"copy: {lead} and {destination} already holds a file, but {why}, so it was not adopted.{recorded}"
+        await _fail(ctx, job, "copy", reason[:500], start_logged=start_logged)
         return "failed"
     actual = await _filesystem.offload_io(primitives.hash_file_for_offload, destination)
     if actual != item.sha256_hash:
-        reason = f"verify: {MISSING_SOURCE_PHRASE} and {destination} holds different content from this file (sha256 {actual}), so it was not adopted."
-        await _fail(ctx, job, "verify", reason[:500], start_logged=False)
+        reason = f"verify: {lead} and {destination} holds different content from this file (sha256 {actual}), so it was not adopted."
+        await _fail(ctx, job, "verify", reason[:500], start_logged=start_logged)
         return "failed"
     primitives.remove_commit_markers(destination, item.proposal_id)
+    if start_logged:
+        # This attempt opened its own audit row before the source went away; it moved nothing, so it ends FAILED and the
+        # earlier attempt's COMPLETED row stays the one record of the move.
+        await _finalize_execution_log(
+            ctx,
+            ExecutionLogPatch(status=ExecutionStatus.FAILED, error_message=f"copy: {lead}; the earlier move to {destination} is adopted"),
+            start_logged=True,
+            terminal_label="adopted",
+        )
     logger.warning(
         "execute_approved_batch: proposal %s was already moved by an earlier attempt (audit row %s%s); adopting it",
         item.proposal_id,
@@ -727,7 +835,7 @@ async def _report_adoption(ctx: _ReportContext, destination: str) -> None:
     try:
         await ctx.api.patch_proposal_state(
             ctx.item.proposal_id,
-            ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=destination),
+            ProposalStatePatch(proposal_state="executed", file_state="moved", current_path=destination, batch_id=ctx.payload.batch_id),
         )
     except Exception as report_exc:
         logger.error("execute_approved_batch: reporting the adopted move of %s failed: %s", ctx.item.proposal_id, report_exc)

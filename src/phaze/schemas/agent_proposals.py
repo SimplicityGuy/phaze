@@ -33,6 +33,16 @@ class ProposalStatePatch(BaseModel):
     file_state: Literal["moved", "unchanged"] | None = None
     current_path: str | None = None
     error_message: str | None = None
+    batch_id: uuid.UUID | None = None
+    """The Execute batch whose job sends this report (phaze-d3m3b). The controller refuses a ``failed`` report from a
+    batch that no longer holds the row, and lets a late ``executed`` correct a FAILED row only with proof that the move
+    happened (``routers/agent_proposals.patch_proposal_state``). ``None``: an agent older than this field, whose
+    reports are handled as before it existed. Sent only when set (the client dumps with ``exclude_unset``), so such an
+    agent's body is unchanged; a controller older than the field answers 422 to it, so the controller deploys first."""
+    execution_log_id: uuid.UUID | None = None
+    """The audit row of the attempt this report is about (phaze-d3m3b), sent with a ``failed`` report. When the report is
+    refused (a batch that no longer holds the row), the controller ends that row FAILED with the report's error if it
+    is still open, so a lost audit-log report never leaves the attempt IN_PROGRESS."""
 
     @field_validator("current_path", mode="after")
     @classmethod

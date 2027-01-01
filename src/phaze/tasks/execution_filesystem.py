@@ -177,6 +177,14 @@ class MoveStep:
     """Mutable failure-attribution state shared with the orchestration adapter."""
 
     current: FailedAtStep = "copy"
+    published: bool = False
+    """True once this attempt has put its own entry at the destination (a cross-filesystem copy is published there).
+
+    A later failure (the post-publish re-verify, the marker, the source's unlink) leaves that entry behind, possibly not
+    yet verified. The agent then never reads the failure as "the source is missing, look at the destination"
+    (phaze-d3m3b): the file there is ours and may be incomplete. A same-filesystem move publishes by linking the
+    source's own inode, which is complete by construction, so it does not set this.
+    """
 
 
 @dataclass(frozen=True)
@@ -587,6 +595,7 @@ class LocalExecutionFilesystemEngine:
         step: MoveStep,
     ) -> None:
         await offload_io(self._primitives.cross_fs_copy_for_offload, original, proposed)
+        step.published = True
         if item.sha256_hash is not None:
             step.current = "verify"
             await self._primitives.verify_hash_or_raise(

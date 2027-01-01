@@ -33,6 +33,15 @@ import uuid
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+BATCH_NOT_FOUND_DETAIL = "batch not found"
+"""The progress route's 404 detail for a batch whose ``exec:`` hash does not exist (``routers/agent_exec_batches``).
+
+The agent reads it (``tasks/execution._report_progress_failure``, phaze-d3m3b): only this 404 means "nothing counts this
+batch any more", so only it makes a lost completion event final. Any other 404 (a route that is not there, a proxy)
+still fails the job for replay. One constant, so the two sides cannot drift apart.
+"""
+
+
 class ExecBatchProgressPayload(BaseModel):
     """Per-proposal terminal-state progress event."""
 
