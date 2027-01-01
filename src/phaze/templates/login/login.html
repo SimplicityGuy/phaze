@@ -31,6 +31,7 @@
         {% if error %}
         <p id="login-error" role="alert" class="mb-4 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950 p-3 text-sm text-red-900 dark:text-red-100">{{ error }}</p>
         {% endif %}
+        {# nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -- no CSRF token: request_security.py refuses every changing request not from phaze's own origin (test_unsafe_route_origin_inventory.py). #}
         <form method="post" action="/login" class="flex flex-col gap-4">
             <input type="hidden" name="next" value="{{ next_target }}">
             <input type="text" name="username" value="operator" autocomplete="username" hidden>
