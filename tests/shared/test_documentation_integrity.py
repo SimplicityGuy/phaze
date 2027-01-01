@@ -372,3 +372,138 @@ def test_nonzero_renderer_exit_fails(monkeypatch) -> None:
 
     assert report.errors == ("docs/one.md:4: Mermaid renderer failed: syntax error",)
     assert report.terminated_after_render == ()
+
+
+# --- docs/api.md against the app's own routes (phaze-id0vz) -----------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def app_routes() -> integrity.ApiRoutes:
+    return integrity.app_routes()
+
+
+@pytest.fixture(scope="module")
+def api_text() -> str:
+    return (REPO_ROOT / "docs" / "api.md").read_text(encoding="utf-8")
+
+
+def test_api_reference_matches_the_app(app_routes: integrity.ApiRoutes, api_text: str) -> None:
+    assert integrity.api_reference_errors(api_text, app_routes) == ()
+    assert ("POST", "/login") in app_routes.operations
+    assert ("GET", "/s/operations") in app_routes.hidden  # left out of the OpenAPI, so it is read from the route tree
+
+
+def test_api_reference_fails_when_a_changing_route_is_removed_from_the_page(app_routes: integrity.ApiRoutes, api_text: str) -> None:
+    kept = [line for line in api_text.splitlines() if "/proposals/{proposal_id}/review-again" not in line]
+    assert len(kept) == len(api_text.splitlines()) - 1
+
+    errors = integrity.api_reference_errors("\n".join(kept), app_routes)
+
+    assert errors == ("docs/api.md: changing route PATCH /proposals/{}/review-again is not documented",)
+
+
+def test_api_reference_fails_on_a_documented_route_that_does_not_exist(app_routes: integrity.ApiRoutes, api_text: str) -> None:
+    errors = integrity.api_reference_errors(api_text + "\n| POST | `/no/such/{thing_id}` | Invented |\n", app_routes)
+
+    assert len(errors) == 1
+    assert errors[0].endswith("documented route POST /no/such/{thing_id} does not exist in the app")
+
+
+def test_api_reference_compares_path_parameters_by_position(app_routes: integrity.ApiRoutes, api_text: str) -> None:
+    renamed = api_text.replace("/proposals/{proposal_id}/review-again", "/proposals/{whatever}/review-again")
+
+    assert integrity.api_reference_errors(renamed, app_routes) == ()
+
+
+def test_api_reference_requires_a_hidden_changing_route_but_not_a_hidden_get() -> None:
+    routes = integrity.ApiRoutes(frozenset({("GET", "/a")}), frozenset({("POST", "/hidden/{}"), ("GET", "/hidden-page")}))
+
+    assert integrity.api_reference_errors("| GET | `/a` | x |\n", routes) == (
+        "docs/api.md: changing route POST /hidden/{} is not documented (left out of the OpenAPI)",
+    )
+    assert integrity.api_reference_errors("| GET | `/a` | x |\n| POST | `/hidden/{id}` | x |\n", routes) == ()
+
+
+def test_api_reference_treats_the_saq_mount_as_one_uncompared_row() -> None:
+    routes = integrity.ApiRoutes(frozenset(), frozenset())
+
+    assert integrity.api_reference_errors("| GET | `/saq/` | dashboard |\n", routes) == ()
+
+
+def test_app_routes_do_not_depend_on_a_dotenv_in_the_working_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, app_routes: integrity.ApiRoutes
+) -> None:
+    (tmp_path / ".env").write_text("PHAZE_OPERATOR_PASSWORD=sentinel-not-a-real-value\nPHAZE_ENABLE_SAQ_UI=false\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert integrity.app_routes() == app_routes
+    assert Path.cwd() == tmp_path
+
+
+async def _plain_text(_request: object) -> object:
+    return None
+
+
+def test_a_hidden_changing_route_added_straight_to_the_app_is_reported() -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Route
+
+    app = FastAPI()
+    app.post("/direct-hidden", include_in_schema=False)(lambda: None)
+    app.add_api_route("/added-hidden/{item_id}", lambda: None, methods=["DELETE"], include_in_schema=False)
+    app.router.routes.append(Route("/plain", _plain_text, methods=["PUT"]))
+
+    served = {(method, integrity.normalize_route_path(route.path)) for route in integrity._leaf_routes(app.routes) for method in route.methods or ()}
+
+    assert {("POST", "/direct-hidden"), ("DELETE", "/added-hidden/{}"), ("PUT", "/plain")} <= served
+    assert integrity._under_lifespan_mount("/saq") and integrity._under_lifespan_mount("/saq/")
+    assert not integrity._under_lifespan_mount("/saqx")
+
+
+def test_api_routes_agree_with_the_login_inventory_walk(app_routes: integrity.ApiRoutes) -> None:
+    from fastapi.routing import APIRoute
+    from starlette.routing import Route
+
+    from phaze.main import create_app
+    from tests._route_introspection import iter_effective_routes
+
+    walked = {
+        (method, integrity.normalize_route_path(route.path))
+        for route in iter_effective_routes(create_app())
+        if isinstance(route, (APIRoute, Route))
+        for method in (route.methods or {"GET"})
+        if method in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+    }
+    # FastAPI's own /docs, /redoc and /openapi.json are read-only routes outside the OpenAPI, so they are in the hidden set.
+    assert walked == set(app_routes.operations | app_routes.hidden)
+    # The routes outside the OpenAPI are exactly these, each named: one read-only shell page and FastAPI's own four.
+    assert app_routes.hidden == {
+        ("GET", "/s/operations"),
+        ("GET", "/openapi.json"),
+        ("GET", "/docs"),
+        ("GET", "/docs/oauth2-redirect"),
+        ("GET", "/redoc"),
+    }
+
+
+def test_a_hidden_changing_route_added_to_a_real_app_is_in_the_reported_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    import phaze.main as phaze_main
+
+    real = phaze_main.create_app
+
+    def with_hidden_post() -> object:
+        app = real()
+        app.post("/direct-hidden", include_in_schema=False)(lambda: None)
+        return app
+
+    monkeypatch.setattr(phaze_main, "create_app", with_hidden_post)
+
+    routes = integrity.app_routes()
+
+    assert ("POST", "/direct-hidden") in routes.hidden
+    assert (
+        integrity.api_reference_errors("", routes).count(
+            "docs/api.md: changing route POST /direct-hidden is not documented (left out of the OpenAPI)"
+        )
+        == 1
+    )
