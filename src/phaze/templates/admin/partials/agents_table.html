@@ -97,9 +97,9 @@
     {% endif %}
     {% else %}
     <div class="relative overflow-x-auto">
-        <table class="w-full text-sm text-left">
+        <table class="table-stack w-full text-sm text-left" role="table">
             <caption class="sr-only">Registered agents and clusters</caption>
-            <thead class="table-head">
+            <thead class="table-head" role="rowgroup">
                 {# phaze-a6hm.4 sortable headers, driven by the shared column_sort contract.
 
                    SERVER-SIDE: a click re-requests this table from its own endpoint under a new ORDER
@@ -123,10 +123,10 @@
                    aria-sort comes from sort.aria_sort() (rule 5) — never hand-written. Non-sortable
                    headers omit the attribute entirely rather than claiming aria-sort="none", which
                    would announce a sorting affordance that is not there. #}
-                <tr>
+                <tr role="row">
                     {% for col in ["Agent", "Kind", "Status", "Package version", "Queue", "Last seen", "Scan roots", "Actions"] %}
                     {% if sort.is_sortable(col) %}
-                    <th scope="col" class="table-th px-4 py-3" aria-sort="{{ sort.aria_sort(col) }}">
+                    <th scope="col" role="columnheader" class="table-th px-4 py-3" aria-sort="{{ sort.aria_sort(col) }}">
                         <button type="button"
                                 hx-get="{{ sort.url_for(col) }}"
                                 hx-target="#agents-table-section"
@@ -136,12 +136,12 @@
                         </button>
                     </th>
                     {% else %}
-                    <th scope="col" class="table-th px-4 py-3">{{ col }}</th>
+                    <th scope="col" role="columnheader" class="table-th px-4 py-3">{{ col }}</th>
                     {% endif %}
                     {% endfor %}
                 </tr>
             </thead>
-            <tbody class="divide-y divide-gray-100 dark:divide-phaze-border">
+            <tbody class="divide-y divide-gray-100 dark:divide-phaze-border" role="rowgroup">
                 {% for row in rows %}
                 {# Phase 88 (88-01, DRILL-03 / D-09) + phaze-rdxfu: each native table row has an
                    explicit Details button, whether it names an agent or a derived compute lane —
@@ -161,28 +161,28 @@
                    live-but-stale one (see admin_agents.py:AGENTS_SORT docstring on why the two channels
                    must stay disjoint). `sort.poll_url()` re-states the CURRENT sort/order (a click is a
                    re-read of the active view plus one new selection, not a re-sort). #}
-                 <tr id="{{ row.trigger_id }}"{% if row.selected %} class="bg-blue-50/60 dark:bg-blue-950/20"{% endif %}>
-                    <td class="px-4 py-3">
+                 <tr id="{{ row.trigger_id }}" role="row"{% if row.selected %} class="bg-blue-50/60 dark:bg-blue-950/20"{% endif %}>
+                    <td data-label="Agent" role="cell" class="px-4 py-3">
                         <span class="text-sm font-semibold text-gray-900 dark:text-gray-100 block" title="{{ row.id }}">{{ row.name }}</span>
                         {# A lane's AGENT cell is just backend_id — no secondary id line (acceptance rule 2). #}
                         {% if row.secondary_id %}
                         <span class="font-mono text-xs text-muted block">{{ row.secondary_id }}</span>
                         {% endif %}
                     </td>
-                    <td class="px-4 py-3">{% include "admin/partials/_kind_badge.html" %}</td>
-                    <td class="px-4 py-3">{% include "admin/partials/_status_pill.html" %}</td>
+                    <td data-label="Kind" role="cell" class="px-4 py-3">{% include "admin/partials/_kind_badge.html" %}</td>
+                    <td data-label="Status" role="cell" class="px-4 py-3">{% include "admin/partials/_status_pill.html" %}</td>
                     {# phaze-xxmru: the phaze PACKAGE version each agent's lanes last reported (importlib.metadata), labelled
                        so it is not read as the image tag -- released images do not yet report their tag. Two values mean a rollout is
                        half done; an agent whose execute lane lacks the pre-move claim check gets no Execute work
                        (services/agent_capabilities.py), and the Execute page names it. #}
-                    <td class="px-4 py-3 font-mono text-xs">
+                    <td data-label="Package version" role="cell" class="px-4 py-3 font-mono text-xs">
                         {% if row.versions %}
                             {% for version in row.versions %}<span class="block">{{ version }}</span>{% endfor %}
                         {% else %}
                             <span class="text-muted ">—</span>
                         {% endif %}
                     </td>
-                    <td class="px-4 py-3">
+                    <td data-label="Queue" role="cell" class="px-4 py-3">
                         {% if row.queue is not none %}
                             {{ row.queue }}
                         {% else %}
@@ -193,21 +193,21 @@
                        LAST SEEN / SCAN ROOTS render the SAME em-dash the table already uses for absent
                        data, never `humanize_relative_time(None)`'s "never" (which reads as a dead
                        agent, exactly the perpetually-DEAD misreading this bead exists to prevent). #}
-                    <td class="px-4 py-3">
+                    <td data-label="Last seen" role="cell" class="px-4 py-3">
                         {% if row.status_kind == 'lane' %}
                             <span class="text-muted ">—</span>
                         {% else %}
                             {{ humanize_relative_time(row.last_seen, now=now) }}
                         {% endif %}
                     </td>
-                    <td class="px-4 py-3">
+                    <td data-label="Scan roots" role="cell" class="px-4 py-3">
                         {% if row.status_kind == 'lane' %}
                             <span class="text-muted ">—</span>
                         {% else %}
                             {{ row.scan_roots }}
                         {% endif %}
                     </td>
-                    <td class="px-4 py-3">
+                    <td data-label="Actions" role="cell" class="px-4 py-3">
                         <button type="button"
                                 id="{{ row.trigger_id }}-details"
                                 aria-expanded="{{ 'true' if row.selected else 'false' }}"

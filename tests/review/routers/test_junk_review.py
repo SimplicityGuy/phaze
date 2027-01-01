@@ -704,22 +704,33 @@ async def test_both_quarantine_buttons_ask_first_and_the_per_group_one_names_the
     body = (await client.get("/s/junk", headers={"HX-Request": "true"})).text
     soup = BeautifulSoup(body, "html.parser")
 
+    # phaze-j5tcp: neither button uses the browser's own prompt any more; each opens phaze's dialog.
     button = next(b for b in soup.select("button") if b.get_text(strip=True) == "Quarantine approved")
-    question = button["hx-confirm"]
-    assert "Quarantine 2 approved copies" in question
-    assert "cannot be undone" in question
-    assert "/incoming/stamp-one.nfo" in question
-    assert "/incoming/stamp-two.nfo" in question
+    assert "hx-confirm" not in button.attrs
+    dialog = soup.select_one(f"dialog#junk-group-{HASH_STAMP}-quarantine-confirm")
+    assert dialog is not None
+    assert button["onclick"] == f"document.getElementById('junk-group-{HASH_STAMP}-quarantine-confirm').showModal()"
+    text = dialog.get_text(" ", strip=True)
+    assert "Quarantine 2 approved copies?" in text
+    assert "cannot be undone" in text
+    assert "/incoming/stamp-one.nfo" in text
+    assert "/incoming/stamp-two.nfo" in text
+    confirm_form = dialog.select_one("form[hx-post]")
+    assert confirm_form is not None
+    assert confirm_form["hx-post"] == f"/junk-review/{HASH_STAMP}/quarantine"
+    assert confirm_form.select_one("input[name=review_token]") is not None
 
-    # The bulk button builds its question from the checked cards, which carry the files it will name.
+    # The bulk button opens its own dialog from the checked cards at click time; nothing is bound at page load.
     bulk = next(b for b in soup.select("button") if b.get_text(strip=True) == "Quarantine approved in selected")
-    # Asked at CLICK time from an htmx:confirm handler: a bound hx-confirm is evaluated once at init and names the page-load selection.
-    assert "x-bind:hx-confirm" not in bulk.attrs
     assert "hx-confirm" not in bulk.attrs
-    handler = bulk["x-on:htmx:confirm"]
-    assert "quarantineQuestion()" in handler
-    assert "preventDefault()" in handler
-    assert "issueRequest(true)" in handler
+    assert "x-bind:hx-confirm" not in bulk.attrs
+    assert "x-on:htmx:confirm" not in bulk.attrs
+    assert bulk["x-on:click"] == "openQuarantine()"
+    bulk_form = soup.select_one("dialog#junk-bulk-quarantine-confirm form[hx-post]")
+    assert bulk_form is not None
+    assert bulk_form["hx-post"] == "/junk-review/bulk"
+    assert bulk_form["hx-include"] == "[data-junk-select]"
+    assert bulk_form.select_one("input[name=action]")["value"] == "quarantine"
     card = soup.select_one("[data-junk-group]")
     assert card is not None
     assert card["data-quarantine-count"] == "2"

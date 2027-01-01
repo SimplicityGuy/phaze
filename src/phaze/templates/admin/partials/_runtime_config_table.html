@@ -31,32 +31,32 @@
         </button>
     </div>
     <div class="relative overflow-x-auto rounded-lg border border-gray-200 dark:border-phaze-border">
-        <table class="min-w-full text-sm">
+        <table class="table-stack min-w-full text-sm" role="table">
             <caption class="sr-only">Reloadable runtime configuration keys: effective value, source layer, and set/clear controls</caption>
-            <thead class="table-head">
-                <tr>
-                    <th scope="col" class="table-th px-4 py-2">Key</th>
-                    <th scope="col" class="table-th px-4 py-2">Effective value</th>
-                    <th scope="col" class="table-th px-4 py-2">Source</th>
-                    <th scope="col" class="table-th px-4 py-2">Set</th>
-                    <th scope="col" class="table-th px-4 py-2"><span class="sr-only">Clear</span></th>
+            <thead class="table-head" role="rowgroup">
+                <tr role="row">
+                    <th scope="col" role="columnheader" class="table-th px-4 py-2">Key</th>
+                    <th scope="col" role="columnheader" class="table-th px-4 py-2">Effective value</th>
+                    <th scope="col" role="columnheader" class="table-th px-4 py-2">Source</th>
+                    <th scope="col" role="columnheader" class="table-th px-4 py-2">Set</th>
+                    <th scope="col" role="columnheader" class="table-th px-4 py-2"><span class="sr-only">Clear</span></th>
                 </tr>
             </thead>
-            <tbody class="divide-y divide-gray-100 dark:divide-phaze-border">
+            <tbody class="divide-y divide-gray-100 dark:divide-phaze-border" role="rowgroup">
                 {% for row in reloadable_keys %}
-                <tr>
-                    <th scope="row" class="px-4 py-2 text-left text-xs font-normal text-gray-700 dark:text-gray-300">
+                <tr role="row">
+                    <th scope="row" role="rowheader" data-label="Key" class="px-4 py-2 text-left text-xs font-normal text-gray-700 dark:text-gray-300">
                         <span class="font-mono">{{ row.key }}</span>
                         <details class="mt-1 font-sans text-muted">
                             <summary class="cursor-pointer text-info focus-visible:ring-2 focus-visible:ring-blue-500">What this changes</summary>
                             <p class="mt-1 max-w-xl leading-relaxed">{{ row.description }}</p>
                         </details>
                     </th>
-                    <td class="px-4 py-2 font-mono">{{ row.value }}</td>
-                    <td class="px-4 py-2">
+                    <td data-label="Effective value" role="cell" class="px-4 py-2 font-mono">{{ row.value }}</td>
+                    <td data-label="Source" role="cell" class="px-4 py-2">
                         {{ ui.status_pill(row.source, 'accent' if row.source == 'override' else ('success' if row.source == 'file' else 'neutral'), 'Source: ' ~ row.source) }}
                     </td>
-                    <td class="px-4 py-2">
+                    <td data-label="Set" role="cell" class="px-4 py-2">
                         <form hx-post="/admin/runtime-config/{{ row.key }}" hx-target="#runtime-config-table" hx-swap="outerHTML"
                               class="flex items-center gap-2" aria-label="Set an override for {{ row.key }}">
                             <label class="sr-only" for="rtc-value-{{ row.key }}">New value for {{ row.key }}</label>
@@ -82,7 +82,7 @@
                             </button>
                         </form>
                     </td>
-                    <td class="px-4 py-2">
+                    <td{% if row.source == 'override' %} data-label="Clear"{% endif %} role="cell" class="px-4 py-2">
                         {% if row.source == 'override' %}
                         <button type="button"
                                 hx-delete="/admin/runtime-config/{{ row.key }}" hx-target="#runtime-config-table" hx-swap="outerHTML"
