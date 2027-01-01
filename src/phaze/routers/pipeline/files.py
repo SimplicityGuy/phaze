@@ -40,7 +40,9 @@ from phaze.services.pipeline import (
     get_files_page,
     get_pending_files_page,
     get_tracklist_sets_page,
+    normalize_name_filter,
 )
+from phaze.services.pipeline.files import MAX_NAME_FILTER_LENGTH
 from phaze.services.stage_status import MISSING_BUCKET, stage_status_sort_case
 
 
@@ -137,6 +139,7 @@ async def pipeline_files(
     stage: str | None = Query(None),
     bucket: str | None = Query(None),
     scope: Literal["media"] | None = Query(None),
+    name: str | None = Query(None, max_length=MAX_NAME_FILTER_LENGTH),  # DoS bound on a LIKE pattern (wire_bounds rule 7), not a column width
     sort: str | None = Query(None),
     order: str | None = Query(None),
     session: AsyncSession = Depends(get_session),
@@ -193,19 +196,29 @@ async def pipeline_files(
         except ValueError:
             stage_enum = None
     bucket_val = bucket if bucket in _VALID_BUCKETS else None
+    # phaze-1yx8q: the name filter is plain text, trimmed and bounded; it rides the sort's view_state like the lens does.
+    name_val = normalize_name_filter(name)
     sort_state = FILES_SORT.resolve(
         sort=sort,
         order=order,
-        view_state={"page_size": page_size, "stage": stage_enum.value if stage_enum is not None else None, "bucket": bucket_val, "scope": scope},
+        view_state={
+            "page_size": page_size,
+            "stage": stage_enum.value if stage_enum is not None else None,
+            "bucket": bucket_val,
+            "scope": scope,
+            "name": name_val,
+        },
     )
     files_page = await get_files_page(
-        session, page=page, page_size=page_size, stage=stage_enum, bucket=bucket_val, sort=sort_state, media_only=scope == "media"
+        session, page=page, page_size=page_size, stage=stage_enum, bucket=bucket_val, sort=sort_state, media_only=scope == "media", name=name_val
     )
     context = {
         "files_page": files_page,
         "active_stage": stage_enum.value if stage_enum is not None else None,
         "active_bucket": bucket_val,
         "active_scope": scope,
+        "active_name": name_val,
+        "name_text": name,
         "sort": sort_state,
     }
     return templates.TemplateResponse(

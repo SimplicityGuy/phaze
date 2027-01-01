@@ -363,6 +363,95 @@
     <p id="incident-announcement" role="status" aria-live="polite" aria-atomic="true" class="sr-only"></p>
     {% include "shell/partials/action_feedback.html" %}
 
+    {# phaze-1yx8q (R2 F19) -- the screen loading cue. Its own block: markup, then its script. #}
+    <div id="screen-loading" data-screen-loading hidden aria-hidden="true" class="pointer-events-none fixed inset-x-0 top-0 z-50 h-1 overflow-hidden bg-blue-500/20">
+        <div class="screen-loading-bar h-full bg-action-brand"></div>
+    </div>
+    <p id="screen-loading-status" role="status" aria-live="polite" aria-atomic="true" class="sr-only"></p>
+    <script id="screen-loading-script">
+        (function () {
+            {# A screen-level load is a request the operator started (click, change, submit, typing) whose answer lands in
+               the workspace: a rail move, a sort, a pager, a filter. The 5 s polls, `load` triggers and the record panel are
+               not screen loads, so they never show the cue. A fast load shows nothing and announces nothing: the cue and the
+               announcement both wait SHOW_AFTER_MS. Every end of a request -- success, error, abort, timeout -- fires
+               htmx:afterRequest with the same xhr, so one listener clears it however the load ends. #}
+            const SHOW_AFTER_MS = 250;
+            const USER_EVENTS = ['click', 'change', 'submit', 'input', 'search', 'keyup', 'keydown'];
+            const pending = new Set();
+            let timer = null;
+            let shown = false;
+            const bar = () => document.getElementById('screen-loading');
+            const status = () => document.getElementById('screen-loading-status');
+            function isScreenLoad(detail) {
+                const cfg = detail && detail.requestConfig;
+                const ev = cfg && cfg.triggeringEvent;
+                const target = detail && detail.target;
+                const ws = document.getElementById('stage-workspace');
+                if (!ev || USER_EVENTS.indexOf(ev.type) === -1 || !target || !ws) return false;
+                return target === ws || ws.contains(target);
+            }
+            function screenName(detail) {
+                const elt = detail.elt || (detail.requestConfig && detail.requestConfig.elt);
+                const rail = elt && elt.matches && elt.matches('[data-rail-stage]') ? elt.querySelector('[data-rail-label]') : null;
+                if (rail && rail.textContent.trim()) return rail.textContent.trim();
+                const h1 = document.querySelector('#stage-workspace h1');
+                return h1 && h1.textContent.trim() ? h1.textContent.trim() : 'the page';
+            }
+            let name = '';
+            function show() {
+                timer = null;
+                if (!pending.size) return;
+                shown = true;
+                const b = bar();
+                if (b) b.hidden = false;
+                const s = status();
+                if (s) s.textContent = 'Loading ' + name + '\u2026';
+            }
+            function hide() {
+                if (timer) { clearTimeout(timer); timer = null; }
+                shown = false;
+                const b = bar();
+                if (b) b.hidden = true;
+                const s = status();
+                if (s) s.textContent = '';
+            }
+            document.body.addEventListener('htmx:beforeRequest', function (event) {
+                const d = event.detail;
+                if (!d || !d.xhr || !isScreenLoad(d)) return;
+                pending.add(d.xhr);
+                name = screenName(d);
+                if (!shown && !timer) timer = setTimeout(show, SHOW_AFTER_MS);
+            });
+            function finished(event) {
+                const d = event.detail;
+                if (!d || !d.xhr || !pending.delete(d.xhr)) return;
+                if (!pending.size) hide();
+            }
+            ['htmx:afterRequest', 'htmx:sendAbort', 'htmx:timeout', 'htmx:sendError', 'htmx:responseError'].forEach(function (type) {
+                document.body.addEventListener(type, finished);
+            });
+            document.body.addEventListener('input', function (event) {
+                const el = event.target;
+                if (!el || !el.matches || !el.matches('[data-files-name-filter]')) return;
+                const searching = new URLSearchParams(location.search).get('name');
+                const fresh = !searching || !searching.trim();
+                el.setAttribute('hx-push-url', fresh ? 'true' : 'false');
+                if (fresh) el.removeAttribute('hx-replace-url'); else el.setAttribute('hx-replace-url', 'true');
+            });
+            {# phaze-1yx8q: the file-name search swaps the table while the operator may still be typing. An answer for text
+               that is no longer in the box is dropped (a newer request follows the debounce), so a slow older answer can
+               never replace a newer one or eat the characters typed since. #}
+            document.body.addEventListener('htmx:beforeSwap', function (event) {
+                const cfg = event.detail && event.detail.requestConfig;
+                const elt = cfg && cfg.elt;
+                if (!elt || !elt.matches || !elt.matches('[data-files-name-filter]')) return;
+                const p = cfg.parameters;
+                const sent = p && (typeof p.get === 'function' ? p.get('name') : p.name);
+                if (typeof sent === 'string' && elt.value !== sent) event.detail.shouldSwap = false;
+            });
+        })();
+    </script>
+
     {# ⌘K skeleton command palette (D-04). Its x-init also reads the `palette` query param
          (the /search → /?palette=1 rename target, Plan 04) to auto-open on load (A3). #}
     {% include "shell/partials/cmdk_modal.html" %}
