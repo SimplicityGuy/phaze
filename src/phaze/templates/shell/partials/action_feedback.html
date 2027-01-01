@@ -29,7 +29,7 @@
         text.textContent = 'Action could not be confirmed. Check the current state before trying again; no successful outcome has been confirmed.';
         {# phaze-kh2e6: a Changes Review bulk action (approve, reject, undo a batch) that got no answer or a 5xx may have been saved in part or in
            full, so it says that and offers the list as it is now, and never that nothing happened. Its 4xx refusals keep the server's sentence. #}
-        const bulk = element.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form');
+        const bulk = element.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form, [data-folder-approve-form]');
         let reloadList = false;
         if (bulk) {
             const status = detail.xhr ? detail.xhr.status : 0;
@@ -96,7 +96,7 @@
        A large batch is slow to write, so the limit is long: 120 s. The timeout then reads as "not known how many were saved" (failed(), above). #}
     document.body.addEventListener('htmx:beforeRequest', function (event) {
         const d = event.detail || {};
-        if (d.xhr && !d.xhr.timeout && d.elt && d.elt.closest && d.elt.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form')) d.xhr.timeout = 120000;
+        if (d.xhr && !d.xhr.timeout && d.elt && d.elt.closest && d.elt.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form, [data-folder-approve-form]')) d.xhr.timeout = 120000;
     });
     document.body.addEventListener('htmx:beforeSwap', function (event) {
         const d = event.detail || {};

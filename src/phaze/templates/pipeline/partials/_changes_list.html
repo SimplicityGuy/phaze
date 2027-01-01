@@ -67,6 +67,7 @@
         previewReady: false,
         previewLoading: false,
         bulkOpen: false,
+        toolsOpen: {{ 'true' if changes_search else 'false' }},
         openBulk() {
             this.bulkOpen = true;
             {# Nothing is fetched while the panel is closed. A list that is not current (never loaded, or a decision since) is read fresh now, and Approve stays disabled until it lands. #}
@@ -403,6 +404,11 @@
        therefore restore the view. A search or sort change starts at page 1.
        The text applies on Enter or the Search button, not while typing (the swap replaces this form); the selects apply
        on change. `data-changes-nav` lets sync() keep the selection and threshold in the form's request. #}
+    {# phaze-5wxqa (review R2 F8): on a phone the search, sort, grouping and Bulk approval sit behind one button, so the first row's name and
+       new path are on the first screen. Open by default while a search is active. From 640 px up they are always shown and the button is gone. #}
+    <button type="button" id="changes-tools-toggle" aria-controls="changes-tools" aria-expanded="{{ 'true' if changes_search else 'false' }}" :aria-expanded="toolsOpen.toString()"
+            @click="toolsOpen = !toolsOpen" class="{{ ui.btn('secondary', 'sm', 'mb-2 w-full sm:hidden') }}">Search, sort and bulk</button>
+    <div id="changes-tools" class="{% if not changes_search %}max-sm:hidden{% endif %}" :class="{ 'max-sm:hidden': !toolsOpen }">
     <form id="changes-search-bar" role="search" aria-label="Search and sort decisions" data-changes-search-bar data-changes-nav
           action="/s/rename" method="get" hx-get="/s/rename" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML" hx-push-url="true"
           hx-trigger="submit, change from:#changes-sort, change from:#changes-order, change from:#changes-group"
@@ -445,9 +451,19 @@
                 @click="bulkOpen ? closeBulk() : openBulk()" class="{{ ui.btn('secondary', 'sm') }}">Bulk approval</button>
     </div>
     {% endif %}
+    </div>
     {# A finished bulk action reports here, directly under the button, with its batch undo. #}
     {% if changes_toast is defined and changes_toast %}
+    {% if changes_toast_stays | default(false) %}
+    {# phaze-5wxqa: a folder approval that left any file unapproved names those files; that sentence stays until it is dismissed or
+       the list is swapped, never gone after 5 seconds. #}
+    <div role="status" data-action-status data-action-stays class="flex items-start gap-3 text-sm text-info">
+        <p class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ changes_toast }}</p>
+        <button type="button" onclick="this.closest('[data-action-stays]').remove()" class="{{ ui.btn('secondary', 'sm', 'shrink-0') }}">Dismiss</button>
+    </div>
+    {% else %}
     {{ ui.action_status(changes_toast) }}
+    {% endif %}
     {% if bulk_undo_tokens | default([]) %}
     <form data-bulk-undo-form hx-patch="/proposals/bulk/undo?{{ changes_bulk_query }}" hx-target="#{{ changes_list_id }}" hx-swap="outerHTML"
           hx-confirm="Return only unchanged approvals from this batch to pending? Executed or edited proposals will be skipped.">
@@ -542,6 +558,9 @@
         </section>
     </form>
     <div id="changes-bulk-result" aria-live="polite"></div>
+    {# phaze-5wxqa: the Approve this folder dialog lands here (a folder heading's button), outside the rows and the bulk form, and opens at once.
+       It lives inside this list, so any swap of the list removes it with the list it described. #}
+    <div id="changes-folder-approval" hx-on::after-swap="const dialog = this.querySelector('dialog'); if (dialog && !dialog.open) dialog.showModal()"></div>
 
     {% if changes_view.status in ("all", "needs_review", "blocked") and not changes_file %}
     <section aria-labelledby="tag-changes-heading" class="mt-4 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-phaze-border dark:bg-phaze-panel">

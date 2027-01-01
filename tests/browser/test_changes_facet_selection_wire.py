@@ -63,7 +63,7 @@ from typing import Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell, settled, swap_settles
+from tests.browser.helpers import confirm_bulk_approval, open_shell, settled, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -263,12 +263,12 @@ async def test_the_bulk_patch_carries_the_live_selection_and_still_names_its_act
     assert not wire, "read-only preview issued a bulk write"
     tokens = await preview.locator('input[name="review_tokens"]').evaluate_all("els => els.map(el => el.value)")
     assert len(tokens) == 1 and tokens[0].startswith(str(target.id) + "|")
-    page.once("dialog", lambda dialog: dialog.accept())
     async with (
         page.expect_request(lambda request: request.method == "PATCH" and "/proposals/bulk?" in request.url) as request_info,
         swap_settles(page),
     ):
         await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+        await confirm_bulk_approval(page)
     from urllib.parse import parse_qs
 
     request = await request_info.value

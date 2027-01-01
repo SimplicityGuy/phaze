@@ -46,10 +46,30 @@ async def open_shell(page: Any, path: str = "/s/summary") -> None:
 async def open_bulk_panel(page: Any) -> None:
     """Open the Changes Review bulk-approval panel (phaze-0jm27): its preview is read only once it is open."""
     toggle = page.locator("#changes-bulk-toggle")
+    await toggle.wait_for(state="attached")
+    tools = page.locator("#changes-tools-toggle")
+    # phaze-5wxqa: on a phone the Bulk approval button sits behind "Search, sort and bulk".
+    if await tools.is_visible() and await tools.get_attribute("aria-expanded") != "true":
+        await tools.click()
     await toggle.wait_for()
     if await toggle.get_attribute("aria-expanded") != "true":
         await toggle.click()
     await page.locator("#changes-bulk-panel").wait_for(state="visible")
+
+
+async def confirm_bulk_approval(page: Any) -> None:
+    """Press Approve in the previewed bulk approval's own dialog (phaze-5wxqa: no longer the browser's prompt)."""
+    dialog = page.locator("#changes-bulk-confirm")
+    await dialog.wait_for(state="visible")
+    await dialog.locator("[data-bulk-confirm]").click()
+
+
+async def cancel_bulk_approval(page: Any) -> None:
+    """Close the previewed bulk approval's dialog with Cancel: nothing is sent."""
+    dialog = page.locator("#changes-bulk-confirm")
+    await dialog.wait_for(state="visible")
+    await dialog.get_by_role("button", name="Cancel", exact=True).click()
+    await dialog.wait_for(state="hidden")
 
 
 async def wait_for_stage(page: Any, document_title: str) -> None:

@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import click_swap, open_shell, settled
+from tests.browser.helpers import click_swap, confirm_bulk_approval, open_shell, settled
 
 
 pytestmark = pytest.mark.browser
@@ -369,8 +369,8 @@ async def test_bulk_approving_changes_the_instant_the_list_swaps_in_still_patche
 
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 90% · 0 excluded from selection", exact=True).wait_for()
-    page.once("dialog", lambda dialog: dialog.accept())
     await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+    await confirm_bulk_approval(page)
     await page.wait_for_function("() => document.body.innerText.includes('1 approved')")
     assert await page.evaluate("window.__documentAlive === true"), "the bulk approve click fell through to a native form submission"
     assert "review_tokens=" not in page.url, f"the hx-patch click fell through to the native GET fallback: {page.url}"

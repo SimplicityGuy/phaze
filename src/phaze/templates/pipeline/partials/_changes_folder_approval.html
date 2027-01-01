@@ -1,0 +1,70 @@
+{% import "ui/primitives.html" as ui %}
+{# phaze-5wxqa: the "Approve this folder" dialog, phaze's own (not the browser's prompt). GET /proposals/folder/preview answers
+   with it into #changes-folder-approval, which opens it. It lists every file it approves (name, full new path, confidence,
+   the ones below 90% marked and counted in the heading), then every file of the folder it leaves out, each with why.
+   The top (what, how many) and the buttons stay in view; only the list between them scrolls, by wheel, touch or keyboard
+   (it takes focus: arrows, Page Up/Down). Approve sends the signed list (services/folder_approval.py) and nothing else,
+   so it approves these rows at these versions and paths or, for a row that changed, nothing. A list swap removes the
+   dialog with the list, so it never outlives what it shows. Every row, left out or not, shows its full new path (a colliding one is
+   otherwise not checkable), and confidence is rounded DOWN (FolderRow.percent), so 89.6% never reads "90% · below 90%". Closing it (Cancel, Escape, a click outside) gives focus back to the folder's
+   button by id: its own request disabled that button while the dialog was read, so the browser has no element to return focus to. #}
+{% set n = preview.listed | length %}
+{% set low = preview.low_count %}
+<dialog id="changes-folder-dialog" data-folder-dialog aria-labelledby="changes-folder-dialog-title" aria-describedby="changes-folder-dialog-summary"
+        onpointerdown="if (event.target === this) this.close()" onclose="const opener = document.getElementById('changes-folder-open-{{ folder_digest }}'); if (opener) opener.focus()"
+        class="m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-4xl flex-col rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-xl backdrop:bg-black/60 open:flex dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-100">
+    <div class="shrink-0 p-5 pb-3">
+        <h2 id="changes-folder-dialog-title" class="font-jura text-sm font-medium uppercase tracking-[0.15em]" data-folder-heading>
+            {%- if n -%}Approve {{ n | count_noun("file") }} in this folder?{% if low %} {{ low | thousands }} below 90%{% endif %}
+            {%- else -%}No file in this folder can be approved together{%- endif -%}
+        </h2>
+        <p class="mt-1 break-all font-mono text-sm" data-folder-name><bdi>{{ preview.folder }}</bdi></p>
+        <div id="changes-folder-dialog-summary" class="mt-2 space-y-1 text-sm text-gray-600 dark:text-gray-300">
+            {% if n %}<p>Each file's new name and full new path are below.{% if low %} {{ low | count_noun("file") }} below 90% confidence {{ "is" if low == 1 else "are" }} marked.{% endif %} Nothing moves until you press Execute.</p>{% endif %}
+            {% set left_out = (preview.excluded | length) + preview.excluded_more %}{% if preview.excluded %}<p data-folder-excluded-count>{{ left_out | count_noun("file") }} of this folder {{ "is" if left_out == 1 else "are" }} not included; the reason is beside each one, at the end of the list.</p>{% endif %}
+            {% if preview.hidden_by_search %}<p data-folder-hidden>{{ preview.hidden_by_search | count_noun("file") }} of this folder {{ "does" if preview.hidden_by_search == 1 else "do" }} not match the search <strong class="break-all">“{{ preview.search }}”</strong>, so {{ "it is" if preview.hidden_by_search == 1 else "they are" }} not listed and not approved.</p>{% endif %}
+            {% if preview.more %}<p data-folder-more class="font-medium">Only the first {{ n | thousands }} are listed, and only they are approved. {{ preview.more | count_noun("more file") }} of this folder {{ "waits" if preview.more == 1 else "wait" }}: open the folder again after this.</p>{% endif %}
+        </div>
+    </div>
+    <div tabindex="0" role="region" aria-label="Files in this folder" data-folder-list
+         class="relative min-h-0 flex-1 overflow-y-auto overscroll-contain border-y border-gray-200 px-5 py-2 focus-visible:outline-2 focus-visible:outline-blue-500 dark:border-phaze-border">
+        {% if n %}
+        <ol aria-label="Files this approves" class="space-y-2">
+            {% for row in preview.listed %}
+            <li data-folder-row="{{ row.proposal.id }}" data-folder-low="{{ 'true' if row.low else 'false' }}" class="border-b border-gray-200 pb-2 text-sm last:border-0 dark:border-phaze-border">
+                <p class="[overflow-wrap:anywhere]"><bdi>{{ row.proposal.file.original_filename }}</bdi> → <strong><bdi>{{ row.proposal.proposed_filename }}</bdi></strong></p>
+                <p class="font-mono text-xs [overflow-wrap:anywhere]"><span class="text-muted">New path:</span> <bdi data-folder-destination>{{ row.destination }}</bdi></p>
+                <p class="text-xs {{ 'font-semibold text-warn' if row.low else 'text-muted' }}">Confidence {{ row.percent }}%{% if row.low %} · below 90%{% endif %}</p>
+            </li>
+            {% endfor %}
+        </ol>
+        {% endif %}
+        {% if preview.excluded %}
+        <h3 class="mt-3 text-xs font-semibold uppercase tracking-wider text-muted">Not included</h3>
+        <ul aria-label="Files this leaves out" class="mt-1 space-y-2">
+            {% for row in preview.excluded %}
+            <li data-folder-excluded="{{ row.proposal.id }}" class="border-b border-gray-200 pb-2 text-sm last:border-0 dark:border-phaze-border">
+                <p class="[overflow-wrap:anywhere]"><bdi>{{ row.proposal.file.original_filename }}</bdi> → <bdi>{{ row.proposal.proposed_filename }}</bdi></p>
+                <p class="font-mono text-xs [overflow-wrap:anywhere]"><span class="text-muted">New path:</span> <bdi data-folder-destination>{{ row.destination }}</bdi></p>
+                <p class="text-xs font-medium" data-folder-reason>{{ row.reason }}</p>
+            </li>
+            {% endfor %}
+        </ul>
+        {% if preview.excluded_more %}<p class="mt-2 text-xs font-medium" data-folder-excluded-more>{{ preview.excluded_more | count_noun("more file") }} of this folder {{ "is" if preview.excluded_more == 1 else "are" }} left out too and not shown here.</p>{% endif %}
+        {% endif %}
+        {% if not n and not preview.excluded %}<p class="py-2 text-sm text-muted">No file of this folder waits for review{% if preview.search %} and matches the search{% endif %}.</p>{% endif %}
+    </div>
+    <div class="flex shrink-0 flex-col gap-4 p-5 sm:flex-row sm:justify-end">
+        <form method="dialog"><button autofocus class="{{ ui.btn('secondary', 'touch', 'w-full') }}">{{ "Cancel" if n else "Close" }}</button></form>
+        {% if n %}
+        {# The form sends ONE request however often it is pressed: hx-disabled-elt turns the button off until the answer lands and hx-sync drops a
+           second submit. A refusal or an unknown result is shown here, in the dialog (shell/partials/action_feedback.html). #}
+        <form data-folder-approve-form hx-patch="/proposals/folder/approve?{{ view_query }}" hx-target="#changes-workspace-list" hx-swap="outerHTML"
+              hx-disabled-elt="find button" hx-sync="this:drop">
+            <input type="hidden" name="folder" value="{{ folder_digest }}">
+            <input type="hidden" name="manifest" value="{{ manifest }}">
+            <button type="submit" disabled data-hx-guard class="{{ ui.btn('primary', 'touch', 'w-full') }}">{{ ("Approve these " ~ (n | thousands) ~ " files") if n != 1 else "Approve this 1 file" }}</button>
+        </form>
+        {% endif %}
+    </div>
+</dialog>
