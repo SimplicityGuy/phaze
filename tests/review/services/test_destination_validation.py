@@ -237,6 +237,97 @@ def test_a_folder_segment_with_a_trailing_dot_or_a_device_name_is_refused() -> N
     assert _codes(validate_proposed_path("music/aux")) == ["path.device_name"]
 
 
+# --- hidden direction characters and stray spaces (phaze-0l2m7, review R1 F9) ------------------------------
+
+BIDI_CONTROLS = [
+    "\u061c",  # ARABIC LETTER MARK
+    "\u200e",  # LEFT-TO-RIGHT MARK
+    "\u200f",  # RIGHT-TO-LEFT MARK
+    "\u202a",  # LEFT-TO-RIGHT EMBEDDING
+    "\u202b",  # RIGHT-TO-LEFT EMBEDDING
+    "\u202c",  # POP DIRECTIONAL FORMATTING
+    "\u202d",  # LEFT-TO-RIGHT OVERRIDE
+    "\u202e",  # RIGHT-TO-LEFT OVERRIDE
+    "\u2066",  # LEFT-TO-RIGHT ISOLATE
+    "\u2067",  # RIGHT-TO-LEFT ISOLATE
+    "\u2068",  # FIRST STRONG ISOLATE
+    "\u2069",  # POP DIRECTIONAL ISOLATE
+]
+C1_CONTROLS = [chr(code) for code in range(0x80, 0xA0)]
+# Names real archives carry: joiners, Arabic and Hebrew, Indic conjuncts, an emoji sequence, a soft hyphen's neighbours.
+LEGITIMATE_NAMES = [
+    "Zarina\u200dKhan - Set.mp3",  # ZERO WIDTH JOINER
+    "\u0645\u0647\u0631\u0627\u0646\u0627\u0646 \u0627\u0644\u062c\u0632\u064a\u0631\u0629.mp3",  # Arabic
+    "\u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd.mp3",  # Hebrew
+    "\u0627\u0644\u0639\u0631\u0628\u064a\u0629\u200c\u0627\u0644\u0645\u0648\u0633\u064a\u0642\u0649.mp3",  # ZWNJ between Arabic words
+    "\u0915\u094d\u200d\u0937 Raga.mp3",  # Devanagari with ZWJ
+    "Mix \U0001f469\u200d\U0001f3a4 Live.mp3",  # emoji ZWJ sequence
+]
+
+
+@pytest.mark.parametrize("char", BIDI_CONTROLS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_bidi_control_in_the_name_is_refused(char: str) -> None:
+    """U+202E made "Artist - Set\u202e3pm.mp3" display as "...mp3" while being something else."""
+    violations = validate_proposed_filename(f"Artist - Set{char}3pm.mp3", "set.mp3")
+    assert _codes(violations) == ["filename.bidi_control"]
+    assert f"U+{ord(char):04X}" in violations[0].message
+
+
+@pytest.mark.parametrize("char", BIDI_CONTROLS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_bidi_control_in_a_folder_part_is_refused(char: str) -> None:
+    assert _codes(validate_proposed_path(f"music/Art{char}ist/Live")) == ["path.bidi_control"]
+
+
+@pytest.mark.parametrize("char", C1_CONTROLS, ids=lambda c: f"U+{ord(c):04X}")
+def test_a_c1_control_is_refused_in_the_name_and_in_a_folder(char: str) -> None:
+    assert _codes(validate_proposed_filename(f"Artist{char}Set.mp3", "set.mp3")) == ["filename.control_char"]
+    assert _codes(validate_proposed_path(f"music/Art{char}ist")) == ["path.control_char"]
+
+
+@pytest.mark.parametrize("name", LEGITIMATE_NAMES)
+def test_joiners_arabic_and_hebrew_names_still_pass(name: str) -> None:
+    """Only the bidi controls and C1 go: the rest of Unicode Cf (ZWJ, ZWNJ) is in real names."""
+    assert validate_proposed_filename(name, "set.mp3") == []
+    assert validate_proposed_path(f"{name.removesuffix('.mp3')}/Live") == []
+
+
+def test_a_name_with_two_bad_characters_reports_the_bidi_rule_once() -> None:
+    assert _codes(validate_proposed_filename("A\u202eB\u2066C.mp3", "set.mp3")) == ["filename.bidi_control"]
+
+
+def test_a_leading_space_in_the_name_is_refused() -> None:
+    assert _codes(validate_proposed_filename(" Artist - Set.mp3", "set.mp3")) == ["filename.leading_space"]
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [
+        (" music/Artist", "path.leading_space"),
+        ("music/ Artist", "path.leading_space"),
+        ("music/Artist/ Live", "path.leading_space"),
+        ("music /Artist", "path.trailing_dot_or_space"),
+        ("music/Artist /Live", "path.trailing_dot_or_space"),
+        ("music/Artist/Live ", "path.trailing_dot_or_space"),
+    ],
+)
+def test_trimmed_edges_are_enforced_in_every_folder_part(path: str, code: str) -> None:
+    assert code in _codes(validate_proposed_path(path))
+
+
+def test_an_inner_space_is_fine() -> None:
+    assert validate_proposed_path("music/The Artist/Live Sets") == []
+    assert validate_proposed_filename("The Artist - Live Set.mp3", "set.mp3") == []
+
+
+def test_a_row_approved_before_the_rules_is_refused_with_a_reason_the_operator_can_act_on() -> None:
+    """Stored rows are never rewritten: the same stored values now fail, in words that name the fix."""
+    violations = validate_proposed_destination("Set\u202e3pm.mp3", " music/Artist", "set.mp3")
+    assert _codes(violations) == ["filename.bidi_control", "path.leading_space"]
+    sentence = describe_violations(violations)
+    assert "U+202E" in sentence
+    assert "starts with a space" in sentence
+
+
 # --- the combined entry points -----------------------------------------------------------------
 
 

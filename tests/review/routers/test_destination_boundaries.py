@@ -13,6 +13,7 @@ dispatched. Every test here runs against real PostgreSQL; the agent test runs on
 from __future__ import annotations
 
 import html
+from pathlib import Path
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -40,8 +41,6 @@ from tests._execute_capability import execute_capable_status
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from httpx import AsyncClient
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -460,6 +459,141 @@ def test_resolve_destination_on_the_agent_accepts_a_valid_destination(tmp_path: 
     resolved = LocalFilesystemPrimitives().resolve_destination(_item("performances/Artist"), original, tmp_path, [str(tmp_path)])
 
     assert resolved == (tmp_path / "performances" / "Artist" / "Artist - Set.flac").resolve()
+
+
+# --- hidden direction characters and stray spaces (phaze-0l2m7, review R1 F9) ---------------------
+
+RLO = "\u202e"
+
+
+async def test_an_ai_proposal_with_a_bidi_control_is_stored_blocked_and_the_operator_corrects_it_in_the_edit(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    """What the operator sees: the row says "Blocked" and names U+202E; it cannot be approved; a clean edit unblocks it."""
+    file_id = await _file(session, "live_set.flac")
+    await session.commit()
+    name = f"Artist - Live Set{RLO}cala.flac"
+    batch = BatchProposalResponse(proposals=[FileProposalResponse(file_index=0, proposed_filename=name, confidence=0.99, reasoning="r")])
+
+    await store_proposals(session, [str(file_id)], batch, [{}])
+    await session.commit()
+
+    row = (await session.execute(select(RenameProposal).where(RenameProposal.file_id == file_id))).scalar_one()
+    assert row.proposed_filename == name  # stored as the model wrote it, never silently fixed
+    assert row.context_used[DESTINATION_VIOLATIONS_KEY] == ["filename.bidi_control"]
+    body = html.unescape((await client.get("/s/rename")).text)
+    assert f'id="rename-row-{row.id}"' in body
+    assert "Blocked: The file name contains a hidden text-direction character (U+202E)" in body
+    approve = await client.patch(f"/proposals/{row.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    assert approve.status_code == 409
+    assert "U+202E" in approve.json()["detail"]
+    same_name = await client.patch(f"/proposals/{row.id}/edit", data=await _edit_form(session, row.id))
+    assert same_name.status_code == 400
+    assert "U+202E" in same_name.json()["fields"]["filename"]
+
+    fixed = await client.patch(f"/proposals/{row.id}/edit", data=await _edit_form(session, row.id, filename="Artist - Live Set.flac"))
+
+    assert fixed.status_code == 200
+    assert "Blocked:" not in fixed.text
+    approved = await client.patch(f"/proposals/{row.id}/approve", data={"expected_updated_at": (await _row(session, row.id)).updated_at.isoformat()})
+    assert approved.status_code == 200
+
+
+async def test_an_ai_proposal_is_trimmed_around_the_name_and_every_folder_part_before_it_is_stored(session: AsyncSession) -> None:
+    file_id = await _file(session, "live_set.flac")
+    await session.commit()
+    batch = BatchProposalResponse(
+        proposals=[
+            FileProposalResponse(
+                file_index=0, proposed_filename=" Artist - Live Set.flac ", confidence=0.99, reasoning="r", proposed_path=" music / The Artist /Live "
+            )
+        ]
+    )
+
+    await store_proposals(session, [str(file_id)], batch, [{}])
+    await session.commit()
+
+    row = (await session.execute(select(RenameProposal).where(RenameProposal.file_id == file_id))).scalar_one()
+    assert (row.proposed_filename, row.proposed_path) == ("Artist - Live Set.flac", "music/The Artist/Live")
+    assert DESTINATION_VIOLATIONS_KEY not in row.context_used
+
+
+async def test_an_edit_is_trimmed_in_every_folder_part_and_the_name_before_it_is_stored(client: AsyncClient, session: AsyncSession) -> None:
+    proposal = await _proposal(session)
+    form = await _edit_form(session, proposal.id, filename="  Artist - Set.flac ", folder=" music/ The Artist /Live Sets/ ")
+
+    response = await client.patch(f"/proposals/{proposal.id}/edit", data=form)
+
+    assert response.status_code == 200
+    row = await _row(session, proposal.id)
+    assert (row.proposed_filename, row.proposed_path) == ("Artist - Set.flac", "music/The Artist/Live Sets")
+
+
+async def test_approval_refuses_a_stored_leading_space_and_never_trims_it(client: AsyncClient, session: AsyncSession) -> None:
+    """The operator approves the exact path shown: approve refuses, it does not rewrite the stored value."""
+    proposal = await _proposal(session, proposed_path="music/ Artist")
+    row = await _row(session, proposal.id)
+
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+
+    assert response.status_code == 409
+    assert "starts with a space" in response.json()["detail"]
+    after = await _row(session, proposal.id)
+    assert (after.status, after.proposed_path) == (ProposalStatus.PENDING, "music/ Artist")
+
+
+async def test_a_row_approved_before_the_rule_is_blocked_in_the_approved_tab_and_not_dispatched(client: AsyncClient, session: AsyncSession) -> None:
+    """A row approved with U+202E in its name stays approved and untouched; the Approved tab and Execute say why."""
+    old = await _proposal(session, proposed_filename=f"Artist{RLO}cala.flac", status=ProposalStatus.APPROVED)
+    before = await _row(session, old.id)
+
+    body = html.unescape((await client.get("/s/rename?status=approved")).text)
+    groups = await claim_approved_proposals(session, uuid.uuid4())
+    await session.commit()
+
+    assert "Blocked: The file name contains a hidden text-direction character (U+202E)" in body
+    assert groups == {}
+    after = await _row(session, old.id)
+    assert (after.status, after.exec_batch_id, after.updated_at) == (before.status, before.exec_batch_id, before.updated_at)
+
+
+async def test_a_row_the_agent_refused_fails_with_the_reason_and_review_again_makes_it_fixable(client: AsyncClient, session: AsyncSession) -> None:
+    """Older controller, newer agent: the agent refuses with the rule's sentence, the row is FAILED, and Review again -> edit -> approve works."""
+    failed = await _proposal(session, proposed_filename=f"Artist{RLO}cala.flac", status=ProposalStatus.FAILED)
+    with pytest.raises(InvalidDestinationError) as caught:
+        LocalFilesystemPrimitives().resolve_destination(
+            _item("music", f"Artist{RLO}cala.flac"), Path("/nonexistent/in/live_set.flac"), Path("/nonexistent"), ["/nonexistent"]
+        )
+    assert "U+202E" in str(caught.value)
+    row = await _row(session, failed.id)
+
+    again = await client.patch(f"/proposals/{failed.id}/review-again", data={"expected_updated_at": row.updated_at.isoformat()})
+
+    assert again.status_code == 200
+    assert (await _row(session, failed.id)).status == ProposalStatus.PENDING
+    fixed = await client.patch(f"/proposals/{failed.id}/edit", data=await _edit_form(session, failed.id, filename="Artist - Live Set.flac"))
+    assert fixed.status_code == 200
+    assert (await _row(session, failed.id)).proposed_filename == "Artist - Live Set.flac"
+
+
+async def test_a_file_whose_current_name_has_a_bidi_control_is_still_movable_to_a_clean_name(tmp_path: Path, session: AsyncSession) -> None:
+    """The check is for the NEW path only: the source name is read for its extension and never refused."""
+    name = f"Live{RLO}cala.flac"
+    original = tmp_path / "in" / name
+    original.parent.mkdir()
+    original.write_bytes(b"set")
+    resolved = LocalFilesystemPrimitives().resolve_destination(_item("music", "Artist - Live Set.flac"), original, tmp_path, [str(tmp_path)])
+    assert resolved == (tmp_path / "music" / "Artist - Live Set.flac").resolve()
+    # A source keeping the hidden character in the NEW name is still refused.
+    with pytest.raises(InvalidDestinationError):
+        LocalFilesystemPrimitives().resolve_destination(_item("music", name), original, tmp_path, [str(tmp_path)])
+
+    proposal = await _proposal(session, source=name, status=ProposalStatus.APPROVED)
+    groups = await claim_approved_proposals(session, uuid.uuid4())
+    await session.commit()
+
+    assert {item.proposal_id for items in groups.values() for item in items} == {proposal.id}
+    assert (await _row(session, proposal.id)).status == ProposalStatus.EXECUTING
 
 
 # --- audit --------------------------------------------------------------------------------------
