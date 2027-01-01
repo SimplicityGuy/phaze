@@ -293,5 +293,5 @@ default branch and `<version>-arm64` (e.g. `2026.8.4-arm64`) on a release tag (v
 `flavor: suffix=-arm64,onlatest=true`). The **cloud-agent Compose file** pulls
 `${PHAZE_IMAGE_TAG:?…}-arm64` and has **no default**
 ([`docker-compose.cloud-agent.yml`](../docker-compose.cloud-agent.yml)): it refuses to start until the A1's `.env`
-sets `PHAZE_IMAGE_TAG` to a published release (for example `PHAZE_IMAGE_TAG=2026.12.3`, which pulls
-`2026.12.3-arm64`), so the agent never tracks the moving `latest-arm64`.
+sets `PHAZE_IMAGE_TAG` to a published release (for example `PHAZE_IMAGE_TAG=2027.1.0`, which pulls
+`2027.1.0-arm64` once that release is published), so the agent never tracks the moving `latest-arm64`.

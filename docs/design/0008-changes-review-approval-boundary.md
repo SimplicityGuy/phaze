@@ -64,11 +64,19 @@ tab also counts files being moved and files already moved, so it disagrees with 
 given (selected option label): "Split into two tabs (Recommended)". Durable record: the epic phaze-id72r
 description.
 
-So Approved now counts persisted `approved` only, equal to Execute's approved count, and a second tab,
+So Approved now counts persisted `approved` only, and a second tab,
 "Moving or moved" (`status=executed` in the address), holds `executing` and `executed` rows, which gives a
 running batch's rows a visible home. The phaze-te2g3 amendment above still stands: `ChangesReviewStats`
 now carries `executed` as its own term, so the tab counts sum to All. A link with `status=approved` still
 works; it now shows only the files waiting to be moved. No status is migrated or rewritten.
+
+Correction (phaze-dwkiq, 2026-12-31). This amendment said Approved is "equal to Execute's approved count". That stopped
+being true when Summary and Execute began counting only what can be sent (phaze-yic78): their number is now "Ready to
+execute", the approved rows an agent can take now (Execute's own count, the rule the rail and the preflight
+share). Approved rows held by a file server that is stopped or too old to run Execute stay Approved and are
+left out of it, and Summary says how many (its words: "of <N> approved; the rest cannot be sent now"). So Changes
+Review's Approved tab equals Ready to execute only when every approved row can be sent. Both are counts of
+persisted `approved` rows; nothing here changes a status.
 
 ## Consequences
 

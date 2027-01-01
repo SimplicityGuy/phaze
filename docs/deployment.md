@@ -112,8 +112,10 @@ state (`exec:*`, `execdispatch:active`). Replacing the container mid-batch drops
 sentinel and the batch's progress hash, so cut over only with **no execution batch running**:
 
 ```bash
-# Before: `(nil)` (or empty output without a TTY) means no dispatch holds the sentinel.
-docker compose exec redis redis-cli --no-auth-warning -a "$REDIS_PASSWORD" GET execdispatch:active
+# Before: `None` means no dispatch holds the sentinel. (A `redis-cli -a "$REDIS_PASSWORD"` typed in your
+# own shell runs with an empty password, because .env is not loaded there, and only prints NOAUTH.)
+# Runs inside the api container, which has the Valkey password; your own shell does not need it.
+docker compose exec api uv run python -c 'import redis; from phaze.config import get_settings; print(redis.Redis.from_url(get_settings().redis_url).get("execdispatch:active"))'
 docker compose pull redis && docker compose up -d redis
 # After: the healthcheck only proves the server is up -- valkey-cli, like redis-cli, exits 0 on a
 # NOAUTH reply -- so check authentication from the app's side too.
@@ -568,7 +570,10 @@ Edit `.env` to set the required variables. The agent stack uses `${VAR:?msg}` in
   backs `/models`.
 - `CA_PATH=./certs`
 - `PHAZE_AGENT_SCAN_ROOTS=/data/music,/data/concerts`
-- `PHAZE_IMAGE_TAG=2026.12.3` (required: the compose file has no default and refuses to start without it)
+- `PHAZE_IMAGE_TAG=2027.1.0` (required: the compose file has no default and refuses to start without it). Use the release
+  the server runs. 2027.1.0 is the first release that can run Execute, and it must be published before `up` can pull it:
+  `docker manifest inspect ghcr.io/simplicityguy/phaze:2027.1.0` prints `manifest unknown` until it is. See
+  [Pinning the agent image for production](#pinning-the-agent-image-for-production).
 
 See [docs/configuration.md](configuration.md) for the complete env-var reference and defaults.
 
@@ -1033,10 +1038,18 @@ published release. Pin the release the server runs:
 
 ```bash
 # On the file-server host's .env:
-PHAZE_IMAGE_TAG=2026.12.3
+PHAZE_IMAGE_TAG=2027.1.0
 ```
 
-Then `just up-agent` pulls exactly that version. The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2026.12.3`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
+Then `just up-agent` pulls exactly that version. **The release must exist first.** Check it before you set it:
+
+```bash
+docker manifest inspect ghcr.io/simplicityguy/phaze:2027.1.0
+```
+
+It prints a JSON manifest when the release is published, and `manifest unknown` (exit 1) when it is not; then `up`
+fails the same way. 2027.1.0 is the first release whose agents can run Execute: an agent on 2026.12.3 or older gets no
+Execute work (see [Execute sends file moves only to agents that re-check each claim](#execute-sends-file-moves-only-to-agents-that-re-check-each-claim)). The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2027.1.0`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
 
 ## Provisioning models
 
