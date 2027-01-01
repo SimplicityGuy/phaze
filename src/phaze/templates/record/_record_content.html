@@ -56,7 +56,7 @@
             <p class="font-jura text-[11px] font-medium uppercase tracking-wider {% if pending_rows %}text-warn{% else %}text-muted{% endif %} ">Changes needing review for this file</p>
             {% set _q = file.original_filename | urlencode %}
             {% if pending_rows %}
-            <p class="mt-2 text-sm text-gray-700 dark:text-gray-300">{{ (pending_rows | length) | thousands }} decision{{ "s" if pending_rows | length != 1 else "" }} needing review. Review filename and destination together in the canonical queue.</p>
+            <p class="mt-2 text-sm text-gray-700 dark:text-gray-300">{{ pending_rows | length | count_noun("decision") }} needing review. Review the new name and folder together in Changes Review.</p>
             {% else %}
             <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">No proposed changes awaiting review.</p>
             {% endif %}

@@ -85,9 +85,9 @@ async def test_the_flow_card_counts_advance_with_the_poll_and_agree_with_the_sid
     await _wait_text(page, '[data-flow-node="Analyze"]', "2 / 5")
     await _wait_name(page, "Analyze", "2 / 5")
     await _wait_text(page, '[data-flow-text-edge="analyze-join"]', "2 files analyzed")
-    await _wait_text(page, card.format("Tracklists"), "1 files with tracklists")
-    await _wait_text(page, '[data-flow-node="Tracklists"]', "1 files")
-    await _wait_name(page, "Tracklists", "1 files")
+    await _wait_text(page, card.format("Tracklists"), "1 file with tracklists")
+    await _wait_text(page, '[data-flow-node="Tracklists"]', "1 file")
+    await _wait_name(page, "Tracklists", "1 file")
     # The same null that a degraded read publishes must update availability everywhere, then recover.
     for count, label in [(None, "unavailable"), (1, "optional")]:
         await page.evaluate("count => { Alpine.store('pipeline').summaryFlow.tracklists = count; }", count)

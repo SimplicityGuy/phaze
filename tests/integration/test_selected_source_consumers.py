@@ -433,7 +433,7 @@ async def test_workspace_sql_failure_preserves_outer_transaction_and_refuses_ren
         response = await client.get("/pipeline/local-source-sets?kind=cue&page=-5&page_size=100000" + ("&inventory=1" if inventory_view else ""))
         assert response.status_code == 200
         assert "Selected authority" not in response.text and "Preview generated CUE artifact" not in response.text
-        empty = "No linked CUE companions" if inventory_view else "No stored local-source observations"
+        empty = "No linked CUE companions" if inventory_view else "No linked companion files were found"
         assert empty in response.text
     assert len(failures) == 2
     assert warning.call_count == 2

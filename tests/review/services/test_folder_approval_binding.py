@@ -347,6 +347,32 @@ async def test_a_row_set_aside_between_the_lock_and_the_write_is_named_and_every
     assert status == ProposalStatus.PENDING.value
 
 
+@pytest.mark.parametrize("status", [ProposalStatus.EXECUTING, ProposalStatus.EXECUTED])
+async def test_a_listed_row_already_moving_or_moved_counts_as_already_approved_not_changed(
+    committed: async_sessionmaker[AsyncSession], status: ProposalStatus
+) -> None:
+    """phaze-hkbaq: approved as listed, then picked up by Execute, is not "changed after you saw the list"."""
+    ids = await _seed(committed, 2)
+    manifest = await _manifest(committed)
+    async with committed() as writer:
+        await writer.execute(update(RenameProposal).where(RenameProposal.id == ids[0]).values(status=status.value))
+        await writer.commit()
+    async with committed() as session:
+        result = await approve_folder(session, manifest)
+    assert result.already == 1 and len(result.approved) == 1
+    assert result.changed == [] and result.collides == [] and result.set_aside == []
+    assert result.accounted == result.listed == 2
+    sentence = folder_approval.folder_result_sentence(result, FOLDER)
+    assert "changed after you saw the list" not in sentence
+    assert "1 listed file was already approved." in sentence
+
+
+async def test_the_left_out_count_names_a_row_with_no_confidence_score_among_its_reasons() -> None:
+    result = folder_approval.FolderApprovalResult(approved=[], changed=[], gone=0, added=[], listed=1, added_left_out=2)
+    sentence = folder_approval.folder_result_sentence(result, FOLDER)
+    assert "no confidence score" in sentence
+
+
 async def test_two_approvals_of_the_same_list_at_the_same_time_approve_each_row_once(
     committed: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -445,7 +471,7 @@ async def test_rows_added_to_the_folder_that_are_themselves_left_out_are_counted
     assert [token.proposal_id for token in result.approved] == [ok.id]
     assert (result.added, result.added_left_out) == ([], 2), "the two added twins collide: counted; the row the dialog showed is not"
     assert folder_approval.folder_result_sentence(result, FOLDER) == (
-        f"Approved 1 file in {FOLDER}. 2 files of this folder not on the list are left out (a colliding path, set aside, or a rule)"
+        f"Approved 1 file in {FOLDER}. 2 files of this folder not on the list are left out (a colliding path, set aside, no confidence score, or a rule)"
         " and were not approved. Open the folder again to see them."
     )
 

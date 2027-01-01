@@ -6,6 +6,13 @@
 {% macro fig(key, value) -%}
 <span x-text="formatCount($store.pipeline.summaryFlow?.{{ key }})">{{ value | thousands }}</span>
 {%- endmacro %}
+{# A live count WITH its noun in the right number ("1 file", "2 files"): the same wording on first paint and after every poll. #}
+{% macro fig_noun(key, value, singular, plural=none) -%}
+<span x-text="countNoun($store.pipeline.summaryFlow?.{{ key }}, '{{ singular }}'{% if plural %}, '{{ plural }}'{% endif %})">{{ value | count_noun(singular, plural) }}</span>
+{%- endmacro %}
+{% macro fig_noun_svg(key, value, singular, plural=none) -%}
+<tspan x-text="countNoun($store.pipeline.summaryFlow?.{{ key }}, '{{ singular }}'{% if plural %}, '{{ plural }}'{% endif %})">{{ value | count_noun(singular, plural) }}</tspan>
+{%- endmacro %}
 {# The board's <svg> variant: an HTML span there is an unknown SVG element and paints nothing, so it is a tspan. #}
 {% macro fig_svg(key, value) -%}
 <tspan x-text="formatCount($store.pipeline.summaryFlow?.{{ key }})">{{ value | thousands }}</tspan>

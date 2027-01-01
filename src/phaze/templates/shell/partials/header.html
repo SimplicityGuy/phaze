@@ -91,14 +91,14 @@
             }
         }" @keydown.escape.window="closeAttention()" @htmx:after-request="if ($event.detail.successful && $event.detail.elt.closest('#attention-tray-content')) closeAttention()"
            @htmx:after-settle="if (attentionOpen && $event.detail.target.id === 'attention-tray-content') focusAttention()">
-            {% set attention_label = ((pipeline_seed.attentionCount | thousands) ~ ' attention items; open attention tray') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Attention status unavailable; open attention tray' %}
+            {% set attention_label = ((pipeline_seed.attentionCount | count_noun('attention item')) ~ '; open attention tray') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Attention status unavailable; open attention tray' %}
             <button type="button" id="attention-pill" x-ref="pill"
                     @attention:state.window="expanded = $event.detail.open" @click="toggleAttention()"
                     aria-expanded="false" :aria-expanded="expanded" aria-controls="attention-tray"
                     title="{{ attention_label }}" aria-label="{{ attention_label }}"
                     hx-get="/shell/attention" hx-trigger="attention:load" hx-target="#attention-tray-content" hx-swap="innerHTML"
-                    :title="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? formatCount($store.pipeline.attentionCount) + ' attention items; open attention tray' : 'Attention status unavailable; open attention tray'"
-                    :aria-label="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? formatCount($store.pipeline.attentionCount) + ' attention items; open attention tray' : 'Attention status unavailable; open attention tray'"
+                    :title="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? countNoun($store.pipeline.attentionCount, 'attention item') + '; open attention tray' : 'Attention status unavailable; open attention tray'"
+                    :aria-label="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? countNoun($store.pipeline.attentionCount, 'attention item') + '; open attention tray' : 'Attention status unavailable; open attention tray'"
                     class="phaze-tap h-8 inline-flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     :class="$store.pipeline.seedKnown && $store.pipeline.attentionKnown && $store.pipeline.attentionCount > 0 ? 'text-warn' : ''">
                 <span x-text="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? (formatCount($store.pipeline.attentionCount) === '0' ? 'Healthy' : 'Attention') : 'Health'">{{ ('Attention' if pipeline_seed.attentionCount > 0 else 'Healthy') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Health' }}</span>

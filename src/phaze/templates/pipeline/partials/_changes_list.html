@@ -575,7 +575,7 @@
                 <button type="submit" disabled data-hx-guard {% if not (changes_tag_rows | selectattr('bulk_eligible') | list) %}data-hx-guard-keep{% endif %} class="{{ ui.btn('primary', 'md') }}">Approve visible eligible tag writes</button>
             </form>
         </div>
-        <p class="px-4 pt-3 text-xs text-muted ">Bulk eligibility: at least one server-computed change, no existing tag blanked, no terminal prior write, and no queued write. Every condition is rechecked under the server lock. Exclusions remain listed for individual review.</p>
+        <p class="px-4 pt-3 text-xs text-muted ">A tag change can be approved in bulk when it changes at least one tag, blanks no existing tag, and has not been written before or queued to write. phaze checks each one again when you confirm. Changes left out stay listed so you can review them one at a time.</p>
         {% if changes_tag_rows %}
             {% for f in changes_tag_rows %}
                 {% set tag_warnings = [] %}

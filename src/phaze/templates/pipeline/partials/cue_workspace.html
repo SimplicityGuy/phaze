@@ -2,7 +2,7 @@
 {% import "ui/primitives.html" as ui %}
 {# phaze-c38fj: cue_cards is None when the read failed -- the count is a dash, never "0". #}
 {% set cards_unknown = cue_cards is none %}
-{% set subcount = "'" ~ ((none if cards_unknown else (cue_cards | length)) | thousands) ~ " legacy tracklists, display only'" %}
+{% set subcount = "'" ~ ((none if cards_unknown else (cue_cards | length)) | count_noun('legacy tracklist')) ~ ", display only'" %}
 {% call ws.workspace(title=page_name('cue'), subcount=subcount) %}
     <div class="border-b border-gray-200 px-4 py-4 sm:px-6 dark:border-phaze-border">
         <p class="max-w-3xl text-sm text-gray-600 dark:text-gray-300">Cue sheets are generated outputs written beside their source audio, from a recording's reviewed selected CUE source. Preview the exact content from that source, then explicitly queue generation.</p>

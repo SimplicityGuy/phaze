@@ -722,10 +722,10 @@ def test_tracklists_are_authoritative_optional_file_counts(count: int) -> None:
     assert card is not None
     assert card["href"] == card["hx-get"] == "/s/tracklist"
     assert card["hx-target"] == "#stage-workspace"
-    assert f"{count} files with tracklists" in card.get_text(" ", strip=True)
+    assert f"{count} {'file' if count == 1 else 'files'} with tracklists" in card.get_text(" ", strip=True)
     assert "proposals do not require a tracklist" in card.get_text()
     assert "summaryFlow?.tracklists" in str(card)
-    assert f"{count} files" in soup.select_one('[data-flow-node="Tracklists"]').get_text(" ", strip=True)
+    assert f"{count} {'file' if count == 1 else 'files'}" in soup.select_one('[data-flow-node="Tracklists"]').get_text(" ", strip=True)
 
 
 def test_unmeasured_tracklist_count_never_becomes_zero_or_complete() -> None:

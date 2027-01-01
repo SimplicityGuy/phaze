@@ -35,7 +35,10 @@ _NOT_COUNTS = re.compile(r"\$store\.pipeline\.\w*(?:Known|Paused|Priority)\b")
 _STORE_READ = re.compile(r"\$store\.pipeline\.\w+")
 # phaze-2dv18: a figure inside a store OBJECT (``summaryFlow?.analyzeDone``, or the macro's ``summaryFlow?.{{ key }}``) is still
 # a formatCount() argument; the optional ``?.<key>`` tail keeps that form from reading as an unformatted store read.
-_FORMATTED = re.compile(r"formatCount\(\s*\$store\.pipeline\.\w+(?:\?\.(?:\w+|\{\{\s*\w+\s*\}\}))?\s*\)")
+# ``countNoun(value, 'file')`` is formatCount plus the noun in the right number (static/js/format_count.js), so it formats the count too.
+_FORMATTED = re.compile(
+    r"(?:formatCount\(\s*\$store\.pipeline\.\w+(?:\?\.(?:\w+|\{\{\s*\w+\s*\}\}))?\s*\)|countNoun\(\s*\$store\.pipeline\.\w+(?:\?\.(?:\w+|\{\{\s*\w+\s*\}\}))?\s*,[^)]*\))"
+)
 
 # A strict singular test selects a word; it does not render the count. Require
 # the immediate ternary condition so other raw reads remain subject to the guard.

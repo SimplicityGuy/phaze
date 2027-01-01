@@ -162,3 +162,37 @@ async def test_a_result_that_left_a_file_unapproved_stays_until_dismissed(page: 
     await notice.get_by_role("button", name="Dismiss", exact=True).click()
     assert await page.locator("[data-action-stays]").count() == 0
     assert await page.locator(f"#rename-row-{steady.id}").count() == 0
+
+
+async def test_a_second_failure_of_the_same_form_replaces_the_first_box_and_speaks_again(page: Page, seed: Seeder) -> None:
+    """phaze-hkbaq: after a 409 ("Press Approve again") a second press that gets no answer must NOT keep the old sentence."""
+    await seed.proposal(filename="<set-01>.mp3", confidence=0.97, proposed_path=FOLDER)
+    answers: list[str] = []
+
+    async def answer(route: Any) -> None:
+        if not answers:
+            answers.append("409")
+            await route.fulfill(status=409, content_type="application/json", body='{"detail": "Nothing was approved. Press Approve again."}')
+        else:
+            answers.append("none")
+            await route.abort("failed")
+
+    await page.route("**/proposals/folder/approve?*", answer)
+    await open_shell(page, "/s/rename?status=needs_review&group=folder")
+    await page.locator(f'[data-changes-group-bar]:has(h3:has-text("{FOLDER}")) [data-folder-approve]').click()
+    dialog = page.locator(_DIALOG)
+    await dialog.wait_for(state="visible")
+    confirm = dialog.get_by_role("button", name="Approve this 1 file", exact=True)
+    await confirm.click()
+    box = page.locator("[data-action-failure]")
+    await box.get_by_text("Nothing was approved. Press Approve again.").wait_for()
+    assert await box.count() == 1
+    first = await box.element_handle()
+
+    await confirm.click()
+    await page.get_by_text("it is not known how many of these were saved", exact=False).wait_for()
+    assert answers == ["409", "none"]
+    assert await box.count() == 1, "one failure box, not two"
+    assert "nothing was approved" not in (await box.inner_text()).lower(), "the old, possibly false sentence is gone"
+    assert not await first.evaluate("el => el.isConnected"), "a NEW alert element replaced the old one, so it is read out again"
+    assert await box.get_attribute("role") == "alert"

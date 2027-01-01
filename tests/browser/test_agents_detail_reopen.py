@@ -101,7 +101,8 @@ async def test_header_health_pill_survives_stats_poll_and_fits_phone(page: Any) 
             count = str(state["attentionCount"])
             status = "Healthy" if state["attentionCount"] == 0 else "Attention"
             assert " ".join((await pill.inner_text()).split()) == f"{status} {count}"
-            assert label == f"{count} attention items; open attention tray"
+            noun = "attention item" if count == "1" else "attention items"
+            assert label == f"{count} {noun}; open attention tray"
         else:
             assert " ".join((await pill.inner_text()).split()) == "Health —"
             assert label == "Attention status unavailable; open attention tray"

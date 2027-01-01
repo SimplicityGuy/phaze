@@ -57,7 +57,7 @@
             <div data-flow-cards class="mt-4 grid min-w-0 gap-3 xl:hidden">
                 {% for item in [discover] %}
                 <a data-flow-card="{{ item.name }}" href="{{ item.href }}" hx-get="{{ item.href }}" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" class="flex min-w-0 flex-col gap-2 rounded-lg border border-gray-200 p-3 hover:bg-gray-50 sm:flex-row sm:items-center sm:justify-between dark:border-phaze-border dark:hover:bg-white/5 {{ _link_focus }}">
-                    <span class="min-w-0"><span class="font-jura text-xs uppercase tracking-[0.15em] text-gray-900 dark:text-gray-100">{{ item.name }}</span><span class="ml-2 font-mono text-xs tabular-nums text-muted ">{{ flow.fig(item.store_keys.done, item.done) }} files</span></span>
+                    <span class="min-w-0"><span class="font-jura text-xs uppercase tracking-[0.15em] text-gray-900 dark:text-gray-100">{{ item.name }}</span><span class="ml-2 font-mono text-xs tabular-nums text-muted ">{{ flow.fig_noun(item.store_keys.done, item.done, 'file') }}</span></span>
                     <span class="inline-flex flex-wrap items-center gap-1.5">{{ ui.status_badge(item.name, item.status.label, item.status.tone, item.status.icon, item.status.pulse) }}{% if item.status.failed %}{{ ui.status_badge(item.name, item.status.failed ~ ' failed', 'danger', '✕') }}{% endif %}{% if item.status.missing %}{{ ui.status_badge(item.name, item.status.missing ~ ' missing', 'danger', '✕', aria_label=item.name ~ ': ' ~ (item.status.missing | count_noun('file')) ~ ' missing on disk') }}{% endif %}</span>
                 </a>
                 {% endfor %}
@@ -70,7 +70,7 @@
                             <span class="font-jura text-xs uppercase tracking-[0.15em] text-gray-900 dark:text-gray-100">{{ item.name }}</span>
                             <span class="inline-flex flex-wrap items-center gap-1.5">{{ ui.status_badge(item.name, item.status.label, item.status.tone, item.status.icon, item.status.pulse) }}{% if item.status.failed %}{{ ui.status_badge(item.name, item.status.failed ~ ' failed', 'danger', '✕') }}{% endif %}{% if item.status.missing %}{{ ui.status_badge(item.name, item.status.missing ~ ' missing', 'danger', '✕', aria_label=item.name ~ ': ' ~ (item.status.missing | count_noun('file')) ~ ' missing on disk') }}{% endif %}</span>
                         </div>
-                        <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig(item.store_keys.done, item.done) }} <span class="text-xs font-normal text-muted ">/ {{ flow.fig(item.store_keys.total, item.total) }} files</span></p>
+                        <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig(item.store_keys.done, item.done) }} <span class="text-xs font-normal text-muted ">/ {{ flow.fig_noun(item.store_keys.total, item.total, 'file') }}</span></p>
                     </a>
                     {% endfor %}
                 </div>
@@ -80,7 +80,7 @@
                         <span class="font-jura text-xs uppercase tracking-[0.15em] text-gray-900 dark:text-gray-100">{{ tracklists.name }}</span>
                         {{ ui.status_pill(flow.tracklist_status(tracklists.status.label), tracklists.status.tone, icon=tracklists.status.icon) }}
                     </div>
-                    <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig(tracklists.store_keys.done, tracklists.done) }} <span class="text-xs font-normal text-muted">files with tracklists</span></p>
+                    <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig_noun(tracklists.store_keys.done, tracklists.done, 'file') }} <span class="text-xs font-normal text-muted">with tracklists</span></p>
                     <p class="mt-1 text-xs text-muted">Optional enrichment; proposals do not require a tracklist.</p>
                 </a>
 
@@ -94,7 +94,7 @@
                         {% if item.detail is defined %}
                         <p class="mt-3 text-xs text-muted ">{{ flow.fig(item.store_keys.total, item.total) }} {{ item.detail_suffix }}</p>
                         {% else %}
-                        <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig(item.store_keys.done, item.done) }} <span class="text-xs font-normal text-muted ">/ {{ flow.fig(item.store_keys.total, item.total) }} ready files</span></p>
+                        <p class="mt-3 font-mono text-lg font-semibold tabular-nums text-gray-900 dark:text-gray-100">{{ flow.fig(item.store_keys.done, item.done) }} <span class="text-xs font-normal text-muted ">/ {{ flow.fig_noun(item.store_keys.total, item.total, 'ready file') }}</span></p>
                         {% endif %}
                     </a>
                     {% endfor %}

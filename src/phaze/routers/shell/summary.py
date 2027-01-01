@@ -463,7 +463,19 @@ def _build_flow_edges(values: _FlowValues) -> list[dict[str, Any]]:
             width, state = _EDGE_ZERO_WIDTH, "empty"
         else:
             width, state = round(_EDGE_MIN_WIDTH + (_EDGE_MAX_WIDTH - _EDGE_MIN_WIDTH) * value / widest, 1), "flow"
-        edges.append({"id": edge_id, "source": source, "target": target, "value": value, "key": key, "unit": unit, "width": width, "state": state})
+        edges.append(
+            {
+                "id": edge_id,
+                "source": source,
+                "target": target,
+                "value": value,
+                "key": key,
+                "unit": unit,
+                "unit_rest": unit.removeprefix("files "),
+                "width": width,
+                "state": state,
+            }
+        )
     return edges
 
 
