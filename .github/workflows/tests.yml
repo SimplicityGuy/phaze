@@ -516,10 +516,71 @@ jobs:
   # A red run here is a real defect until proven otherwise -- the one failure this suite caught on
   # main (a `scrollbar-gutter` arithmetic bug) reproduced 10/10 in CI and 0/10 on macOS. Check the
   # rendering axis before the timing axis; the trace artifact below is what makes that possible.
+  #
+  # phaze-68agn.4 (2027-01-01): ONE job running all of tests/browser reached its own 20-minute
+  # limit: main e6dfc1bd took 19 min 32 s (pytest 1108 s), PR 870 run 53163574194 took 17 min 16 s
+  # (pytest 978 s) and PR 870 run 53172187785 was cancelled at 20 min with more than 90 percent
+  # done and no failed test. The suite now runs as parallel legs, each with its OWN Postgres and
+  # Valkey services (this job's `services:` block is instantiated per leg). The split, its
+  # measured durations and the reasoning are in docs/gates-and-isolation.md ("The browser
+  # contract job is a matrix").
+  #   * `timeout-minutes` stays 20 on purpose: a leg is EXPECTED to end below 13 minutes, and a
+  #     limit just above the duration would bring the same chance-red back.
+  #   * `fail-fast: false`: one red leg must not cancel the other, or its failure is never seen.
+  #   * Every leg but the last names its files; the LAST leg runs everything else (`--ignore` of
+  #     the named files), so a browser test file added later lands in exactly one leg without
+  #     anybody touching this list. tests/shared/test_browser_ci_matrix.py pins that each file
+  #     (and tests/shared/test_tailwind_source_parity.py) runs exactly once, and that a named
+  #     file which no longer exists fails the build.
+  #   * `just test-browser` with no argument still runs the complete suite locally.
   browser:
-    name: Browser contract
+    name: Browser contract (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: named-files
+            paths: >-
+              tests/browser/test_accessibility.py tests/browser/test_agents_detail_reopen.py
+              tests/browser/test_analysis_timeline_lookups.py tests/browser/test_changes_facet_selection_wire.py
+              tests/browser/test_changes_first_row.py tests/browser/test_changes_folder_approval.py
+              tests/browser/test_changes_group_file.py tests/browser/test_changes_undo_last.py
+              tests/browser/test_command_palette_search.py tests/browser/test_execute_after_start.py
+              tests/browser/test_execute_batch_states.py tests/browser/test_execute_dialog_phone.py
+              tests/browser/test_execute_list_changed.py tests/browser/test_file_activation.py
+              tests/browser/test_files_details_width.py tests/browser/test_files_record_dock.py
+              tests/browser/test_format_count_parity.py tests/browser/test_junk_review.py tests/browser/test_keyboard_screen_reader.py
+              tests/browser/test_login.py tests/browser/test_metadata_actions.py tests/browser/test_metadata_failure_navigation.py
+              tests/browser/test_offline_assets.py tests/browser/test_phone_tables_and_tap_targets.py
+              tests/browser/test_propose_disclosure.py tests/browser/test_provider_queue_cue_screens.py
+              tests/browser/test_record_page_skip_stage.py tests/browser/test_scans_and_duplicates.py
+              tests/browser/test_screen_loading_cue.py tests/browser/test_seed_execute_heartbeat.py
+              tests/browser/test_summary_flow_live.py tests/browser/test_summary_next_step.py
+              tests/browser/test_summary_phone_and_width.py tests/browser/test_table_header_style.py
+              tests/browser/test_tag_approval_feedback.py tests/browser/test_tracklist_propose_handoff.py
+          - name: everything-else
+            paths: >-
+              tests/browser tests/shared/test_tailwind_source_parity.py --ignore=tests/browser/test_accessibility.py
+              --ignore=tests/browser/test_agents_detail_reopen.py --ignore=tests/browser/test_analysis_timeline_lookups.py
+              --ignore=tests/browser/test_changes_facet_selection_wire.py --ignore=tests/browser/test_changes_first_row.py
+              --ignore=tests/browser/test_changes_folder_approval.py --ignore=tests/browser/test_changes_group_file.py
+              --ignore=tests/browser/test_changes_undo_last.py --ignore=tests/browser/test_command_palette_search.py
+              --ignore=tests/browser/test_execute_after_start.py --ignore=tests/browser/test_execute_batch_states.py
+              --ignore=tests/browser/test_execute_dialog_phone.py --ignore=tests/browser/test_execute_list_changed.py
+              --ignore=tests/browser/test_file_activation.py --ignore=tests/browser/test_files_details_width.py
+              --ignore=tests/browser/test_files_record_dock.py --ignore=tests/browser/test_format_count_parity.py
+              --ignore=tests/browser/test_junk_review.py --ignore=tests/browser/test_keyboard_screen_reader.py
+              --ignore=tests/browser/test_login.py --ignore=tests/browser/test_metadata_actions.py
+              --ignore=tests/browser/test_metadata_failure_navigation.py --ignore=tests/browser/test_offline_assets.py
+              --ignore=tests/browser/test_phone_tables_and_tap_targets.py --ignore=tests/browser/test_propose_disclosure.py
+              --ignore=tests/browser/test_provider_queue_cue_screens.py --ignore=tests/browser/test_record_page_skip_stage.py
+              --ignore=tests/browser/test_scans_and_duplicates.py --ignore=tests/browser/test_screen_loading_cue.py
+              --ignore=tests/browser/test_seed_execute_heartbeat.py --ignore=tests/browser/test_summary_flow_live.py
+              --ignore=tests/browser/test_summary_next_step.py --ignore=tests/browser/test_summary_phone_and_width.py
+              --ignore=tests/browser/test_table_header_style.py --ignore=tests/browser/test_tag_approval_feedback.py
+              --ignore=tests/browser/test_tracklist_propose_handoff.py
     services:
       postgres:
         image: postgres:19-alpine
@@ -646,7 +707,7 @@ jobs:
         # `just test-browser` depends on `tailwind`: without the compiled app.css the app serves an
         # unstyled page, and every layout assertion (drawer visibility, horizontal overflow) passes
         # vacuously. A browser suite with no CSS is worse than no browser suite.
-        run: just test-browser
+        run: just test-browser ${{ matrix.shard.paths }}
 
       # phaze-17ni3: before this step, a failing test here left nothing behind but the pytest
       # assertion text in the log -- the trace, screenshot-equivalent DOM snapshots and network log
@@ -671,7 +732,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: browser-test-results
+          name: browser-test-results-${{ matrix.shard.name }}
           path: test-results/
           retention-days: 14
           if-no-files-found: ignore
