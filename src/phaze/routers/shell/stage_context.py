@@ -59,7 +59,7 @@ from phaze.services.pipeline import (
     get_stage_activity_snapshot,
     get_stage_progress,
 )
-from phaze.services.pipeline.review_counts import note_review_pending
+from phaze.services.pipeline.review_counts import note_execute_ready, note_review_pending, read_live_execute_ready
 from phaze.services.proposal_context import SENT_FIELD_GROUPS, llm_provider_name
 from phaze.services.proposal_queries import (
     CHANGES_SEARCH_MAX_LENGTH,
@@ -460,9 +460,25 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
     proposal_stats, corpus_stats = await _changes_stats_pair(session, view.q)
     tag_page = await get_tagwrite_review_page(session)
     counts = combine_changes_counts(proposal_stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
+    # phaze-z4o10: the same decision moves a proposal in or out of Execute's ready set, so the rail's other count is read live too.
+    # Both are read BEFORE either is written to the cache, with no await between the two writes, so the 5 s poll can never
+    # hand the page one count from after the decision and the other from before it.
+    execute_ready: int | None
+    try:
+        execute_ready = await read_live_execute_ready(session)
+    except Exception:
+        logger.warning("changes counts: the Execute ready count could not be read", exc_info=True)
+        execute_ready = None
     if counts.review_pending is not None:
         note_review_pending(counts.review_pending)
-    context: dict[str, Any] = {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
+    if execute_ready is not None:
+        note_execute_ready(execute_ready)
+    context: dict[str, Any] = {
+        "execute_ready": execute_ready,
+        "changes_counts": counts,
+        "changes_subcount": changes_subcount_text(counts),
+        "changes_tabs": CHANGES_TABS,
+    }
     # phaze-0dt94: a heading's count and the file view's notice are live too, out of band, never the rows. The folder
     # digests (not names) come from the page; the file id is the one in the URL.
     file_raw = changes_file_param(request)
