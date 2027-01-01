@@ -5,7 +5,7 @@
   },
   {
     "name": "analyze-rest",
-    "paths": "tests/analyze tests/shared/routers --ignore=tests/analyze/services/pipeline"
+    "paths": "tests/analyze tests/shared/routers tests/shared/ui --ignore=tests/analyze/services/pipeline"
   },
   {
     "name": "review-agents",
@@ -13,7 +13,7 @@
   },
   {
     "name": "integration-shared-services",
-    "paths": "tests/integration tests/shared/cli tests/shared/config tests/shared/models tests/shared/schemas tests/shared/scripts tests/shared/services tests/shared/static tests/shared/tasks tests/shared/template_helpers tests/shared/ui tests/shared/utils tests/shared/web --ignore=tests/integration/test_migrations"
+    "paths": "tests/integration tests/shared/cli tests/shared/config tests/shared/models tests/shared/schemas tests/shared/scripts tests/shared/services tests/shared/static tests/shared/tasks tests/shared/template_helpers tests/shared/utils tests/shared/web --ignore=tests/integration/test_migrations"
   },
   {
     "name": "shared-registry",
