@@ -287,8 +287,9 @@
             delete xhr.phazeDecision;
             this.saving -= 1;
             const row = made && this.$root.querySelector(`[id="${made.rowId}"]`);
-            const undo = row && row.querySelector("[data-review-action=undo][hx-vals]");
-            const token = undo ? (JSON.parse(undo.getAttribute("hx-vals")).expected_updated_at || "") : "";
+            {# phaze-jep00: the row carries its version once (hx-vals on the row, which its buttons inherit). #}
+            const undo = row && row.querySelector("[data-review-action=undo]");
+            const token = undo && row.hasAttribute("hx-vals") ? (JSON.parse(row.getAttribute("hx-vals")).expected_updated_at || "") : "";
             this.lastDecision = row && token ? { rowId: made.rowId, kind: made.action, name: row.dataset.reviewFile || "this row", url: undo.getAttribute("hx-patch"), token } : null;
         },
         triageStarted(event) {
@@ -314,6 +315,21 @@
             this.triageRequest = null;
         },
         visible: [{% for p in changes_proposals %}{{ p.id | string | tojson }}{% if not loop.last %},{% endif %}{% endfor %}],
+        rowOf(checkbox) {
+            return checkbox.id.slice("changes-select-".length);
+        },
+        isSelected(checkbox) {
+            return this.selected.includes(this.rowOf(checkbox));
+        },
+        toggleRow(checkbox) {
+            const id = this.rowOf(checkbox);
+            if (checkbox.checked) this.selected.push(id); else this.selected = this.selected.filter(item => item !== id);
+            this.sync();
+        },
+        dropRow(checkbox) {
+            const id = this.rowOf(checkbox);
+            this.selected = this.selected.filter(item => item !== id);
+        },
         reprocess(element) {
             if (window.htmx) window.htmx.process(element);
         },
@@ -483,20 +499,18 @@
                 <div class="flex items-start gap-3 border-b border-gray-200 px-4 pt-3 dark:border-phaze-border">
                     {% if not changes_file %}{% with oob=false, pid=p.id, review_token=p.review_token, selectable=(p.status == "needs_review" and not p.conflicts and not p.violations), filename=p.filename %}{% include "pipeline/partials/_changes_select.html" %}{% endwith %}{% endif %}
                     <div class="min-w-0 flex-1 -mx-4 -mt-3">
-                    {% with row_id_prefix="rename-row", pid=p.id, file=p.filename,
-                            profile=p.set_profile,
-                            diff_label="Filename", before=p.filename, after=p.proposed_filename,
-                            secondary_label="Destination", secondary_before=p.current_path,
-                            secondary_after=p.destination_display, reason=p.reason, extension_change=p.extension_change,
-                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), reject_url="/proposals/" ~ p.id ~ "/reject" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
-                            undo_url="/proposals/" ~ p.id ~ "/undo" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""), edit_url="/proposals/" ~ p.id ~ "/edit" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
-                             set_aside=p.set_aside, review_again_url="/proposals/" ~ p.id ~ "/review-again" ~ (("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else ""),
-                             last_failure=p.last_failure, attempt_notice=p.attempt_notice, show_edit=not p.moved_to,
-                             edit_filename=(p.move_edit.filename if p.move_edit else p.proposed_filename), edit_folder=(p.move_edit.folder if p.move_edit else (p.proposed_path or "")), edit_root=p.scan_root, row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status)))))),
-                             updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, warnings=p.other_warnings, conflicts=p.conflicts, violations=p.violations, bulk_invalid=(p.violations | length > 0),
-                             live_bulk_eligibility=true, bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
-                             show_approve=not (p.conflicts or p.violations),
-                            eligibility_reason=("Eligible for selected bulk approval." if p.bulk_eligible else ("Individual approval only: confidence is below " ~ (changes_threshold | default(90)) ~ "% or unavailable." if p.status == "needs_review" else "Disabled: this decision is already resolved.")) %}
+                    {% set _tq = ("?threshold=" ~ changes_threshold) if (changes_threshold | default(90)) != 90 else "" %}
+                    {% with row_id_prefix="rename-row", pid=p.id, file=p.filename, file_id=p.file_id, profile=p.set_profile,
+                            before=p.filename, after=p.proposed_filename, current_folder=p.current_folder, destination=p.destination_display,
+                            evidence=p.evidence, reason=p.reason, extension_change=p.extension_change, review_token=p.review_token,
+                            approve_url="/proposals/" ~ p.id ~ "/approve" ~ _tq, reject_url="/proposals/" ~ p.id ~ "/reject" ~ _tq,
+                            undo_url="/proposals/" ~ p.id ~ "/undo" ~ _tq, edit_url="/proposals/" ~ p.id ~ "/edit" ~ _tq,
+                            set_aside=p.set_aside, review_again_url="/proposals/" ~ p.id ~ "/review-again" ~ _tq,
+                            last_failure=p.last_failure, attempt_notice=p.attempt_notice, show_edit=not p.moved_to,
+                            edit_filename=(p.move_edit.filename if p.move_edit else p.proposed_filename), edit_folder=(p.move_edit.folder if p.move_edit else (p.proposed_path or "")), edit_root=p.scan_root, row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status)))))),
+                            updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, conflicts=p.conflicts, violations=p.violations,
+                            bulk_invalid=(p.violations | length > 0), bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),
+                            show_approve=not (p.conflicts or p.violations) %}
                         {% include "pipeline/partials/_diff_row.html" %}
                     {% endwith %}
                     </div>
@@ -569,4 +583,35 @@
     </section>
     {% endif %}
     {% include "record/_tagwrite_history_links.html" %}
+    {# phaze-jep00 (review R1 F11): ONE copy of a proposal row's edit controls. A row's EDIT clones it into that row
+       (static/js/review_row.js, edit()), where it binds to the row's own values; a row no longer carries it unused.
+       form= points away from the bulk form, so neither htmx nor a bulk submit picks the inputs up; SAVE EDIT's
+       hx-include sends them, with the version the row was loaded at (the row's hx-vals, phaze-ijym2), to its own row only (R-6). #}
+    <template id="review-row-edit">
+        <div data-row-edit class="mt-2 flex flex-col gap-2 lg:flex-row lg:items-start">
+            <div class="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
+                <div class="min-w-0">
+                    <input x-ref="edit" x-model="name" @input="fieldChanged('filename')" name="proposed_filename" :form="$root.id + '-edit'" :aria-label="'New file name for ' + $root.dataset.reviewFile" dir="auto"
+                           :aria-invalid="fieldErrors.filename ? 'true' : 'false'" :aria-describedby="'edit-filename-error-' + pid"
+                           class="w-full rounded border border-gray-300 bg-white px-2 py-1 font-mono outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
+                    <p :id="'edit-filename-error-' + pid" role="alert" x-show="fieldErrors.filename" x-text="fieldErrors.filename" class="mt-1 text-danger"></p>
+                </div>
+                <div class="min-w-0">
+                    {# A long scan root gets its own line on a phone; wider, it wraps and the input keeps at least 9.5rem. #}
+                    <div class="flex min-w-0 flex-col gap-1 font-mono sm:flex-row sm:items-center">
+                        <span data-edit-root class="min-w-0 break-all text-muted" x-text="(root || '(scan root)') + '/'"></span>
+                        <input x-model="folder" @input="fieldChanged('folder')" name="proposed_path" :form="$root.id + '-edit'" :aria-label="'Destination folder for ' + $root.dataset.reviewFile + ', relative to ' + (root || 'the scan root')" dir="auto"
+                               :aria-invalid="fieldErrors.folder ? 'true' : 'false'" :aria-describedby="'edit-folder-hint-' + pid + ' edit-folder-error-' + pid"
+                               class="w-full min-w-[9.5rem] flex-1 rounded border border-gray-300 bg-white px-2 py-1 outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
+                    </div>
+                    <p :id="'edit-folder-hint-' + pid" class="mt-1 text-muted">Leave empty to rename in place: the file stays in its current folder.</p>
+                    <p :id="'edit-folder-error-' + pid" role="alert" x-show="fieldErrors.folder" x-text="fieldErrors.folder" class="mt-1 text-danger"></p>
+                </div>
+            </div>
+            <div class="flex shrink-0 gap-1.5 max-sm:grid max-sm:grid-cols-2 max-sm:gap-3">
+                <button type="button" data-review-action="save-edit" hx-include="closest [data-review-row]" hx-disabled-elt="this" class="{{ ui.btn('primary', 'sm') }} max-sm:h-11 max-sm:w-full">SAVE EDIT</button>
+                <button type="button" @click="discardEdit()" class="{{ ui.btn('secondary', 'sm') }} max-sm:h-11 max-sm:w-full">DISCARD</button>
+            </div>
+        </div>
+    </template>
 </div>

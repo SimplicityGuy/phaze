@@ -7,7 +7,6 @@ Real routes, real Postgres (the ``client`` fixture's app). The agent half of a m
 from __future__ import annotations
 
 import json
-import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 import uuid
@@ -135,7 +134,8 @@ async def test_review_again_sends_a_failed_row_back_to_review_and_never_approves
     assert row_html.find(attrs={"data-review-action": "review-again"}) is None
     assert "The last attempt failed:" in row_html.find(attrs={"data-row-last-failure": True}).get_text()
     assert ERROR not in row_html.find(attrs={"data-row-reason": True}).get_text(), "the error is never shown as Why"
-    assert row_html.has_attr("x-init"), "the new row takes focus, the pressed button being gone"
+    # phaze-jep00: the row's component (static/js/review_row.js) focuses it on init when its config says so.
+    assert '"focus": true' in str(row_html["x-data"]), "the new row takes focus, the pressed button being gone"
 
 
 async def test_old_approve_tokens_are_refused_and_a_second_press_changes_nothing(client: AsyncClient, session: AsyncSession) -> None:
@@ -310,12 +310,11 @@ async def test_a_proven_move_keeps_its_name_and_says_where_the_file_went(client:
 
 
 def _prefill(row: Any) -> tuple[str, str]:
-    """The name and folder the row's Edit opens with (its Alpine state, ``name:`` / ``folder:``)."""
-    state = row["x-data"]
-    name = re.search(r', name:("(?:[^"\\]|\\.)*")', state)
-    folder = re.search(r', folder:("(?:[^"\\]|\\.)*")', state)
-    assert name is not None and folder is not None, state[-300:]
-    return json.loads(name.group(1)), json.loads(folder.group(1))
+    """The name and folder the row's Edit opens with (its component config, ``reviewRow({...})``, phaze-jep00)."""
+    state = str(row["x-data"])
+    assert state.startswith("reviewRow(") and state.endswith(")"), state[-300:]
+    config = json.loads(state[len("reviewRow(") : -1])
+    return config["name"], config["folder"]
 
 
 @pytest.mark.parametrize("tab", ["blocked", None])
@@ -403,5 +402,5 @@ async def test_the_blocked_tab_offers_review_again_on_a_failed_row(client: Async
     assert button is not None and button.get_text(strip=True) == "REVIEW AGAIN"
     assert button["hx-patch"] == f"/proposals/{proposal.id}/review-again"
     assert proposal.updated_at.isoformat() in button["hx-vals"]
-    assert row.find(attrs={"data-row-reason": True}).get_text(" ", strip=True) == f"Why: {WHY}"
+    assert row.find(attrs={"data-row-reason": True}).get_text(" ", strip=True) == f"The model's reason: {WHY}"
     assert ERROR in row.find(attrs={"data-row-last-failure": True}).get_text()

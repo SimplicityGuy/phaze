@@ -8,6 +8,7 @@ import re
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
+from bs4 import BeautifulSoup
 import pytest
 from sqlalchemy import func, select
 
@@ -444,7 +445,10 @@ async def test_tagwrite_workspace_apply_and_bulk_wiring(
     assert "Approve visible eligible tag writes" in body
     assert "Approve the eligible tag changes visible on this reviewed page?" in body
     # Tag inline-edit is out of cut -- no SAVE-EDIT control, no proposals-facet edit PATCH.
-    assert "SAVE EDIT" not in body, "tag rows render no SAVE-EDIT (tag inline-edit out of cut)"
+    # phaze-jep00: SAVE EDIT lives once in the list's <template id="review-row-edit">, cloned only into a proposal row.
+    tag_row = BeautifulSoup(body, "html.parser").select_one(f"#tagwrite-row-{file.id}")
+    assert tag_row is not None
+    assert "SAVE EDIT" not in str(tag_row) and "editSlot" not in str(tag_row), "tag rows render no SAVE-EDIT (tag inline-edit out of cut)"
     assert f'hx-patch="/tags/{file.id}/write"' not in body, "tag apply never routes through a proposals PATCH"
     # The computed tag diff surfaces (before/after summaries autoescaped through the shared partial).
     assert "New Artist" in body and "grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]" in body

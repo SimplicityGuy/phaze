@@ -29,7 +29,6 @@ from phaze.services.review_changes import (
     SqlChangesReviewReader,
     _build_changes_review_row,
     _changes_review_stats,
-    _changes_review_warnings,
     _pending_proposal_row,
     _proposal_row_base,
 )
@@ -74,7 +73,6 @@ __all__ = [
     "TagwriteReviewPage",
     "_build_changes_review_row",
     "_changes_review_stats",
-    "_changes_review_warnings",
     "_cue_card",
     "_format_quality",
     "_format_size",

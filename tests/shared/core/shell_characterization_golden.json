@@ -2072,6 +2072,11 @@
       [
         "button",
         "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
+      ],
+      [
+        "button",
+        "",
         "{\"hx-disabled-elt\": \"this\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\"}"
       ],
       [
@@ -2372,6 +2377,11 @@
         "a",
         "config-trigger",
         "{\"hx-get\": \"/s/runtime-config\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#stage-workspace\"}"
+      ],
+      [
+        "button",
+        "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
       ],
       [
         "button",
@@ -3013,6 +3023,11 @@
         "a",
         "config-trigger",
         "{\"hx-get\": \"/s/runtime-config\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#stage-workspace\"}"
+      ],
+      [
+        "button",
+        "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
       ],
       [
         "button",

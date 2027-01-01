@@ -45,7 +45,7 @@ async def test_active_threshold_controls_visible_eligibility_and_wire_limit(
 ) -> None:
     await seed_pending_proposal(0.95, original_filename="threshold.mp3")
     body = (await client.get("/s/rename?threshold=99")).text
-    assert "Below the 99% bulk-approval threshold" in body
+    assert "below the 99% bulk threshold" in body
     assert "Excluded: confidence is below 99%." in body
     assert 'name="threshold" value="99"' in body
     token = html.unescape(re.findall(r'<input(?=[^>]*name="review_tokens")(?=[^>]*value="([^"]+)")[^>]*>', body)[0])
@@ -131,10 +131,10 @@ async def test_changes_review_is_the_only_navigation_approval_surface(
     assert 'data-rail-stage="move"' not in body
     assert 'data-rail-stage="tagwrite"' not in body
     assert "Changes Review" in body
-    assert "Filename" in body and "before.mp3" in body and "After.mp3" in body
-    assert "Destination" in body and "Artist/Event/After.mp3" in body
+    assert "data-row-names" in body and "before.mp3" in body and "After.mp3" in body
+    assert "data-row-destination" in body and "Artist/Event/After.mp3" in body
     assert "Confidence:</span> 88%" in body
-    assert "Below the 90% bulk-approval threshold" in body
+    assert "below the 90% bulk threshold" in body
     assert f'hx-patch="/proposals/{proposal.id}/approve"' in body
 
     for alias in ("move", "tagwrite"):
@@ -219,9 +219,12 @@ async def test_changes_review_has_narrow_screen_access_and_visible_disabled_expl
     await seed_pending_proposal(None, original_filename="phone.mp3")
     body = (await client.get("/s/rename", headers={"HX-Request": "true"})).text
 
-    assert "grid-cols-1" in body and "sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]" in body
+    # phaze-jep00: a row is lines of wrapping text, the new path never cut (overflow-wrap:anywhere), rather than a 3-column grid.
+    assert "[overflow-wrap:anywhere]" in body and "data-row-destination" in body
     assert "overflow-x-auto" in body
     assert "disabled:cursor-not-allowed" in body
+    # The visible explanation is one phrase in the confidence line; the full cue is read through the checkbox.
+    assert "no score, so not in bulk approval" in body
     assert "Excluded: confidence unavailable; individual review required." in body
     assert 'title="Already actioned' not in body, "eligibility must not rely on hover-only copy"
 
@@ -282,7 +285,7 @@ async def test_individual_edit_and_undo_keep_active_bulk_threshold(
     }
     edited = await client.patch(f"/proposals/{proposal.id}/edit?threshold=99", data=form)
     assert edited.status_code == 200
-    assert "Below the 99% bulk-approval threshold" in edited.text
+    assert "below the 99% bulk threshold" in edited.text
     assert "Eligible for selected bulk approval." not in edited.text
     assert f"/proposals/{proposal.id}/approve?threshold=99" in edited.text
     refused = await client.patch(f"/proposals/{proposal.id}/approve?threshold=100")
@@ -293,7 +296,7 @@ async def test_individual_edit_and_undo_keep_active_bulk_threshold(
     assert f"/proposals/{proposal.id}/undo?threshold=99" in approved.text
     reverted = await client.patch(f"/proposals/{proposal.id}/undo?threshold=99")
     assert reverted.status_code == 200
-    assert "Below the 99% bulk-approval threshold" in reverted.text
+    assert "below the 99% bulk threshold" in reverted.text
     assert f"/proposals/{proposal.id}/edit?threshold=99" in reverted.text
 
 

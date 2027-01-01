@@ -258,7 +258,9 @@ async def test_a_decided_row_answers_with_its_checkbox_disabled_and_dropped_from
     assert box is not None
     assert box.get("hx-swap-oob") == "true"
     assert box.has_attr("disabled")
-    assert box["x-init"] == f"selected = selected.filter(id => id !== '{proposal.id}')"
+    # phaze-jep00: the list's dropRow reads the row id back from the checkbox's own id (changes-select-<pid>).
+    assert box["x-init"] == "dropRow($el)"
+    assert box["id"] == f"changes-select-{proposal.id}"
 
     proposal = await _current(session, proposal)
     undone = BeautifulSoup(

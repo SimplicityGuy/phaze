@@ -535,7 +535,7 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     await slider.press("End")
     await settled(page)
     assert "Excluded" in await cue.inner_text() and "99%" in await cue.inner_text()
-    assert "Below the 99%" in await row.locator("[data-live-confidence-warning]").inner_text()
+    assert "below the 99% bulk threshold" in await row.locator("[data-live-confidence-warning]").inner_text()
     await slider.press("Home")
     await settled(page)
     assert "Eligible" in await cue.inner_text() and "90%" in await cue.inner_text()
