@@ -423,6 +423,10 @@
                 const d = event.detail;
                 if (!d || !d.xhr || !isScreenLoad(d)) return;
                 pending.add(d.xhr);
+                {# phaze-kh2e6: htmx fires its end-of-request events on the sending element. When that element has left the page (a swap
+                   replaced it) and the network fails, they never reach the body, and the bar would stay for ever. The xhr's own loadend
+                   fires on every end (load, error, abort, timeout) wherever the element is, so it ends the cue too. #}
+                d.xhr.addEventListener('loadend', function () { finished({ detail: { xhr: d.xhr } }); });
                 name = screenName(d);
                 if (!shown && !timer) timer = setTimeout(show, SHOW_AFTER_MS);
             });

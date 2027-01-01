@@ -44,6 +44,74 @@
                 const slot = this.$root.querySelector("[x-ref=editSlot]");
                 if (slot) slot.replaceChildren();
                 if (config.focus) this.$nextTick(() => this.$el.focus({ preventScroll: true }));
+                // phaze-kh2e6: a request that got no answer (offline, a timeout) never reaches the row's hx-on handlers, so the row
+                // listens here, which costs no markup. Tag rows keep their own handlers (tagRefused).
+                if (this.$el.querySelector("[data-tag-approve]")) return;
+                // htmx waits for ever by default. A row action that has not answered in 30 s is reported as unknown.
+                if (!this.$el.hasAttribute("hx-request")) this.$el.setAttribute("hx-request", '{"timeout":30000}');
+                this.$el.addEventListener("htmx:sendError", (event) => this.unanswered(event, "phaze could not be reached"));
+                this.$el.addEventListener("htmx:timeout", (event) => this.unanswered(event, "phaze did not answer in time"));
+                // A new request starts clean: the old sentence (and its Reload button) goes, so a second failure speaks once, afresh.
+                // Reload this row is the exception: its sentence and button stay until its own answer is there, so a Reload that
+                // fails again (still offline) is said again, beside a working button, instead of going silent.
+                this.$el.addEventListener("htmx:beforeRequest", (event) => {
+                    if (this.own(event) && !event.detail.elt.hasAttribute("data-row-reload")) this.clearError();
+                });
+            },
+
+            // Only the row's own actions count: a row button (data-review-action), or the row itself (the list's Z undo
+            // sends its request from the row, Reload this row from the row too). htmx events bubble, so a failed request
+            // from another control in the row (the File record button) reaches the row's handlers too; it is not a
+            // refused decision, and the record panel says it failed (record_host.html).
+            own(event) {
+                const elt = event.detail && event.detail.elt;
+                return !!elt && !!elt.closest && (elt.hasAttribute("data-review-row") || !!elt.closest("[data-review-action]"));
+            },
+
+            clearError() {
+                this.proposalError = null;
+                this.fieldErrors = {};
+                const old = this.$root.querySelector("[data-row-reload]");
+                if (old) old.remove();
+            },
+
+            // Say what happened, and (when the result is not known, or the row moved on) offer the row's current state.
+            // role=alert is on the sentence; the button is beside it and focus is never moved: it stays on the pressed button.
+            fail(text, reload, pressed) {
+                const old = this.$root.querySelector("[data-row-reload]");
+                if (old) old.remove();
+                this.proposalError = text;
+                this.keepFocus(pressed);
+                const source = document.getElementById("review-row-reload");
+                const line = this.$root.querySelector("[data-row-action-error]");
+                if (!reload || !source || !line) return;
+                const button = source.content.firstElementChild.cloneNode(true);
+                // Reload this row asks the server for THIS proposal's state (GET /proposals/{id}/state) and swaps the row, in any tab.
+                const tab = new URLSearchParams(window.location.search).get("status") || "needs_review";
+                button.setAttribute("hx-get", "/proposals/" + this.pid + "/state?tab=" + encodeURIComponent(tab) + "&threshold=" + encodeURIComponent(this.bulkFloor()));
+                if (this.editing) button.textContent = "Reload this row (drops what you typed)";
+                line.after(button);
+                if (window.htmx) window.htmx.process(button);
+            },
+
+            // htmx disables the pressed button while its request is out, and a disabled button drops focus. Once the request
+            // is over, focus goes back to it (only if it has gone nowhere else), so a keyboard user stays where they were.
+            keepFocus(pressed) {
+                if (!pressed || pressed === this.$root || !pressed.focus) return;
+                const restore = () =>
+                    setTimeout(() => {
+                        const now = document.activeElement;
+                        if (pressed.isConnected && !pressed.disabled && (!now || now === document.body)) pressed.focus({ preventScroll: true });
+                    }, 0);
+                // No answer (offline, a timeout) re-enables the button before the error event; an answer does it after.
+                if (pressed.disabled) this.$root.addEventListener("htmx:afterRequest", restore, { once: true });
+                else restore();
+            },
+
+            // After a timeout or no answer the write may have committed: never say that nothing was approved.
+            unanswered(event, what) {
+                if (!this.own(event)) return;
+                this.fail(what + ", so it is not known if this was saved. Reload this row to see its current state.", true, event.detail.elt);
             },
 
             // phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI
@@ -55,8 +123,9 @@
             // (the File record button) reaches this handler too; it is not a refused decision, and the record panel says
             // it failed (record_host.html).
             refused(event) {
-                const elt = event.detail && event.detail.elt;
-                if (!elt || !elt.closest || !(elt.hasAttribute("data-review-row") || elt.closest("[data-review-action]"))) return;
+                if (!this.own(event)) return;
+                const status = event.detail.xhr.status;
+                const elt = event.detail.elt;
                 let body = null;
                 try {
                     body = JSON.parse(event.detail.xhr.responseText);
@@ -69,9 +138,12 @@
                     filename: typeof fields.filename === "string" ? fields.filename : "",
                     folder: typeof fields.folder === "string" ? fields.folder : "",
                 };
-                // Still set when a field is named, which keeps the shell's generic failure box away; the row line
-                // stays hidden then, so one refusal is shown once, beside its field.
-                this.proposalError = typeof detail === "string" && detail ? detail : "Review could not be confirmed. Refresh review evidence before trying again.";
+                // Each failure has its own true sentence and next step (phaze-kh2e6). A refusal the route wrote (4xx) was
+                // decided before anything was written. A 5xx may have come after the write.
+                if (status >= 500) return this.fail("phaze hit an error (" + status + ") while handling this, so it is not known if this was saved. Reload this row to see its current state.", true, elt);
+                if (status === 401) return this.fail("Your login has ended, so this was not saved. Log in again; you come back to this list.", false, elt);
+                // A 409 means the row is not what the page showed: reload it to see what it is now.
+                this.fail(typeof detail === "string" && detail ? detail : "Review could not be confirmed. Refresh review evidence before trying again.", status === 409, elt);
             },
 
             tagRefused(event) {

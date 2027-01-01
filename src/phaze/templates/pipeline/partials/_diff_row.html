@@ -147,6 +147,8 @@
     {% else %}
     {# The row's action error (a refused approve, reject, undo or save). A refusal that names a field shows beside it instead. #}
     <p id="review-error-{{ pid }}" data-row-action-error role="alert" x-show="proposalError && !fieldErrors.filename && !fieldErrors.folder" x-cloak x-text="proposalError" class="mt-2 text-danger"></p>
+    {# phaze-kh2e6: GET /proposals/{id}/state on a tab that no longer lists this row says what became of it. Rendered only then. #}
+    {% if state_note %}<p data-row-state-note role="status" class="mt-2 text-muted">{{ state_note }}</p>{% endif %}
     {% endif %}
     {# The confidence, and the one caution about it. #}
     <p data-row-confidence class="mt-1 flex flex-wrap items-center gap-x-2 text-muted"><span><span class="font-semibold">Confidence:</span> {% if _has_confidence %}{{ _percent }}%{% else %}Unavailable{% endif %}</span>{% if _has_confidence %}<meter min="0" max="100" value="{{ _percent }}" aria-label="Confidence" aria-valuetext="{{ _percent }}% confidence" class="h-3 w-24 shrink-0 dark:[color-scheme:dark]">{{ _percent }}%</meter>{% endif %}
