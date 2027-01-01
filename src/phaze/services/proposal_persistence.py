@@ -11,7 +11,7 @@ import structlog
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.date_convention import CONTEXT_KEY as DATE_CONVENTION_CONTEXT_KEY
-from phaze.services.destination_validation import source_name_of, validate_proposed_destination
+from phaze.services.destination_validation import source_name_of, trim_path_parts, validate_proposed_destination
 from phaze.services.pg_text import sanitize_pg_text
 
 
@@ -95,18 +95,19 @@ async def store_proposals(
             context_used[LLM_MODEL_CONTEXT_KEY] = model
         context_used = _sanitize_json(context_used)
 
+        # phaze-0l2m7: the model's spaces around the name and around every folder part are dropped before the row is
+        # stored and shown, so the operator approves the text they see. Approval and Execute never trim, they refuse.
+        filename = proposal.proposed_filename.strip()
         path_raw = proposal.proposed_path
         if path_raw:
-            path_raw = path_raw.strip("/")
+            path_raw = trim_path_parts(path_raw).strip("/")
             while "//" in path_raw:
                 path_raw = path_raw.replace("//", "/")
 
         # phaze-vecbf: a proposal that breaks a name or folder rule is stored as the model wrote it and
         # flagged here; approval refuses it until the operator edits it (review R1 F6).
         current_path = current_paths.get(fid)
-        violations = validate_proposed_destination(
-            proposal.proposed_filename, path_raw or None, source_name_of(current_path) if current_path is not None else None
-        )
+        violations = validate_proposed_destination(filename, path_raw or None, source_name_of(current_path) if current_path is not None else None)
         if violations:
             context_used[DESTINATION_VIOLATIONS_KEY] = [violation.code for violation in violations]
             logger.warning("proposal breaks the destination rules; stored blocked", file_id=fid, violations=[v.code for v in violations])
@@ -114,7 +115,7 @@ async def store_proposals(
         row = {
             "id": uuid.uuid4(),
             "file_id": uuid.UUID(fid),
-            "proposed_filename": sanitize_pg_text(proposal.proposed_filename),
+            "proposed_filename": sanitize_pg_text(filename),
             "proposed_path": sanitize_pg_text(path_raw) if path_raw else path_raw,
             "confidence": confidence,
             "status": ProposalStatus.PENDING,

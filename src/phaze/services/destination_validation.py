@@ -57,6 +57,12 @@ SMB_ILLEGAL_CHARS: Final = frozenset('<>:"|?*')
 WINDOWS_DEVICE_NAMES: Final = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(1, 10)), *(f"LPT{n}" for n in range(1, 10))})
 """Names Windows reserves for devices, with or without an extension (``CON.mp3`` is reserved too)."""
 
+BIDI_CONTROLS: Final = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+"""Characters that change the direction text is drawn in, so a name can look different from what it is (U+202E).
+
+Only these are refused, not all of Unicode's format characters (category Cf): the joiners U+200C and U+200D are part of
+real Arabic, Persian, Indic and emoji names and stay valid."""
+
 RESERVED_FOLDER_PREFIX: Final = ".phaze-"
 """Folders phaze keeps for itself (``.phaze-quarantine`` and any future one). No move may target them."""
 
@@ -101,6 +107,15 @@ def extensions_match(source_extension: str, proposed_extension: str) -> bool:
     return any(source in aliases and proposed in aliases for aliases in EXTENSION_ALIASES)
 
 
+def trim_path_parts(path: str) -> str:
+    """``path`` with the edges of every ``/``-separated part trimmed, for a value typed or generated, never a stored one.
+
+    The edit form and the AI proposal store this, so the operator approves the exact path shown. Approval and Execute
+    never trim: they refuse (:func:`validate_proposed_path`) instead of changing a path the operator already approved.
+    """
+    return "/".join(part.strip() for part in path.split("/"))
+
+
 def _shown(value: str) -> str:
     return value if len(value) <= 48 else f"{value[:48]}…"
 
@@ -108,8 +123,19 @@ def _shown(value: str) -> str:
 def _component_violations(component: str, *, kind: str, label: str, name_bytes: bool) -> list[DestinationViolation]:
     """The rules a file name and every folder name share: characters, trailing dot, device names, bytes."""
     violations: list[DestinationViolation] = []
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in component):
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in component):
         violations.append(DestinationViolation(f"{kind}.control_char", f"The {label} contains a control character."))
+    bidi = sorted({ch for ch in component if ch in BIDI_CONTROLS})
+    if bidi:
+        shown_bidi = ", ".join(f"U+{ord(ch):04X}" for ch in bidi)
+        violations.append(
+            DestinationViolation(
+                f"{kind}.bidi_control",
+                f"The {label} contains a hidden text-direction character ({shown_bidi}), which can make it look like a different name.",
+            )
+        )
+    if component.startswith(" "):
+        violations.append(DestinationViolation(f"{kind}.leading_space", f"The {label} starts with a space."))
     if "\\" in component:
         violations.append(DestinationViolation(f"{kind}.separator", f"The {label} contains a backslash, a path separator on Windows."))
     illegal = sorted({ch for ch in component if ch in SMB_ILLEGAL_CHARS})

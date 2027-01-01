@@ -35,6 +35,7 @@ from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import (
     describe_violations,
     source_name_of,
+    trim_path_parts,
     validate_proposed_destination,
     validate_proposed_filename,
     validate_proposed_path,
@@ -693,7 +694,7 @@ def _normalize_folder(proposed_path: str) -> str | None:
         return None
     if value.startswith(("/", "\\")):
         return value
-    value = value.rstrip("/")
+    value = trim_path_parts(value).rstrip("/")
     while "//" in value:
         value = value.replace("//", "/")
     return value
