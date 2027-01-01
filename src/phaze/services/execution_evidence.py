@@ -455,6 +455,7 @@ _BATCH_JOBS_SELECT = """
         )
     ORDER BY key
 """
+# nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text -- two module constants joined; every value is a bound parameter.
 _LOCK_BATCH_JOBS_SQL = text(_BATCH_JOBS_SELECT + "    FOR UPDATE\n")
 _READ_BATCH_JOBS_SQL = text(_BATCH_JOBS_SELECT)
 
