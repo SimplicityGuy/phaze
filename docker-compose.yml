@@ -177,6 +177,19 @@ services:
       - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
     ports:
       - "${POSTGRES_BIND_IP:-127.0.0.1}:5432:5432"
+    # phaze-dwkiq: a second, fixed name for this service on the project's own network. On one host
+    # (`just up-all`: this file plus docker-compose.agent.yml, one project, one network) the agent
+    # lanes reach Postgres as the SAQ broker, but AgentSettings refuses a PHAZE_QUEUE_URL whose host
+    # is `postgres` -- on a separate file server that name is the unresolvable default, and the guard
+    # stays. `phaze-db` passes it and resolves for api, worker and agents alike, whatever the
+    # folder or project is called. The alias is scoped to this project's `default` network, so two
+    # projects on one Docker host each resolve it to their own Postgres.
+    # (Short on purpose: the operator guides must name it, and their tracking-label guard reads
+    # `phaze-` plus four or more letters as a bead id.)
+    networks:
+      default:
+        aliases:
+          - phaze-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-phaze}"]
       interval: 5s
