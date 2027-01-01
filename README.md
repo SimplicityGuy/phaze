@@ -25,6 +25,7 @@ executes approved work.
 
 Phaze is a single-operator application intended for a private network. It is not a hosted music
 service, player, or unattended library mutator.
+Every page and action needs one shared operator password; see [How access works](#how-access-works).
 
 ## What Phaze does
 
@@ -103,34 +104,67 @@ See [Architecture](docs/architecture.md), [Agent queue lanes](docs/agent-queue-l
 
 ## Quick start
 
+The [Quick Start](docs/quick-start.md) takes you from a clone to your first approved move, with
+the app server and one file server on one host. In short:
+
+1. `git clone https://github.com/SimplicityGuy/phaze.git`, `cd phaze`, `just install`.
+2. `cp .env.example .env`, then set the database and Valkey passwords, `PHAZE_OPERATOR_PASSWORD`
+   (phaze does not start without it), `PHAZE_IMAGE_TAG`, `SCAN_PATH` and one LLM key.
+3. `just download-models models` (3.1 GB), then `just up`, and log in at <https://localhost:8000>.
+4. `docker compose exec api uv run phaze agents add ...` registers the file server; its token goes
+   into `.env`. Then `just up-all`.
+5. In the console: scan, read tags, analyze, generate proposals, review and approve.
+6. `just backup-db`, then **Execute approved**.
+
 Prerequisites are Docker with Compose v2, `uv`, `just`, and a Python 3.14-capable host. Python
 support is deliberately `>=3.14,<3.15`, and `uv` is the only supported package manager.
 
-```bash
-git clone https://github.com/SimplicityGuy/phaze.git
-cd phaze
-cp .env.example .env
-just install
-just download-models models   # only on a host with no model set; see docs/quick-start.md
-just up
-```
+`PHAZE_IMAGE_TAG` must name a published release that can run Execute. The first one is `2027.1.0`:
+it has to exist on GHCR before `just up-all` can pull it, and an older release such as `2026.12.3`
+gets no Execute work. The quick start shows how to check.
 
 The MTG models that `just download-models` fetches are under a NonCommercial Creative Commons
 licence, not under phaze's MIT licence; see [Third-party licences](#third-party-licences).
 
-`just install` synchronizes the Python environment and builds the Tailwind CSS bundle with the
-pinned standalone binary; no Node toolchain is required. `just up` starts the application-server
-stack: API, controller worker, PostgreSQL, and Valkey (Redis-protocol). The API auto-migrates by default and serves
-HTTPS on <https://localhost:8000>; trust `certs/phaze-ca.crt` or verify it explicitly:
+## How access works
 
-```bash
-curl --cacert ./certs/phaze-ca.crt https://localhost:8000/health
-```
+- **One shared operator password** (`PHAZE_OPERATOR_PASSWORD`) protects every page and every
+  action. There are no user accounts. A browser asks for it once, and the login lasts 7 days. The
+  api refuses to start without it, and so does an existing install that upgrades to a release with
+  the login, until the line is in `.env`.
+- **The console listens on `127.0.0.1`** by default, so only the host it runs on can reach it. Set
+  `API_BIND_IP` to the host's private LAN address to reach it from your network. Never a public
+  address.
+- **It answers only to its own names**, the ones in `PHAZE_API_TLS_SANS`, and speaks HTTPS with
+  its own certificate authority (`certs/phaze-ca.crt`).
+- **File servers use their own tokens**, one per agent, made by `phaze agents add`. They need no
+  login.
 
-This brings up the control plane, not a production file-server agent. Follow the
-[Quick Start](docs/quick-start.md) for a local walkthrough and the
-[Deployment Guide](docs/deployment.md) to register agents, distribute the internal CA, pin images,
-and deploy the split stacks.
+Details: [Deployment → Read first](docs/deployment.md#read-first-the-api-does-not-start-until-the-operator-password-is-set).
+
+## How phaze names files
+
+The LLM proposes a new name and a folder for each file, and you approve or edit it before anything
+moves. The rules are fixed in [`src/phaze/prompts/naming.md`](src/phaze/prompts/naming.md), which is
+part of the image; there is no setting for another pattern. To change them, edit that file and
+rebuild.
+
+- **Live sets, festival and radio recordings:** `{Artist} - Live @ {Venue|Event} {day/stage} {YYYY.MM.DD}.{ext}`,
+  in `performances/artists/{Artist}/`, `performances/festivals/{Festival} {Year}/`,
+  `performances/concerts/{Concert} {Year}/` or `performances/radioshows/{Show}/`.
+- **Album tracks:** `{Artist} - {Track #} - {Title}.{ext}`, in `music/{Artist}/{Album}/`
+  (`music/Compilations/{Album}/` for a Various Artists release).
+- **Dates** are `YYYY.MM.DD`, with `x` for an unknown part (`2024.05.xx`). The extension never changes.
+- **The destination** is the file's own scan root plus the proposed folder. A proposal with no
+  folder renames the file where it is.
+
+Three made-up examples, for a file under the scan root `/data/music`:
+
+| Before | After |
+| --- | --- |
+| `nova_harborfest_2024-05-01_FM.mp3` | `performances/festivals/Harbor Fest 2024/DJ Nova - Live @ Harbor Fest 2024.05.01.mp3` |
+| `03-starfield_trio-glass_river-WEB.mp3` | `music/Starfield Trio/Low Orbit/Starfield Trio - 03 - Glass River.mp3` |
+| `mira.vale.essential.night.ep12.mp3` | `performances/radioshows/Essential Night/Mira Vale - Live @ Essential Night Episode 12.mp3` |
 
 ## Development and validation
 

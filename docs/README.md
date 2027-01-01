@@ -17,7 +17,7 @@ Unresolved repository-local targets in historical snapshots are intentionally cl
 
 | Document | Purpose |
 | -------- | ------- |
-| **[Quick Start Guide](quick-start.md)** | 🚀 Get Phaze running in minutes |
+| **[Quick Start Guide](quick-start.md)** | 🚀 From a clone to your first approved move, on one host |
 | **[Configuration](configuration.md)** | ⚙️ Environment variables and settings reference |
 | **[Configuration Inventory](configuration-inventory.md)** | Settings, deployment inputs, readers and reload behavior |
 | **[Runtime Setting Audit](runtime-config-settings-audit.md)** | 🔎 Reader evidence and keep/remove verdict for every Runtime Config key |

@@ -605,7 +605,7 @@ You should see (per lane worker; `lane=` varies by service):
 
 After each lane completes startup, its heartbeat — an asyncio background task in **each** of the three lane workers (every 30s, each beat tagged with its own lane; see [agent-queue-lanes.md](agent-queue-lanes.md)) — starts firing against `POST /api/internal/agent/heartbeat`.
 
-> **Run both stacks on one host (dev convenience):** `just up-all` runs `docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d`. This is for development only — production keeps the app-server and file-server stacks on separate hosts to preserve filesystem isolation.
+> **Run both stacks on one host (dev convenience):** `just up-all` runs `docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d`. This is for development only — production keeps the app-server and file-server stacks on separate hosts to preserve filesystem isolation. On one host, set `PHAZE_QUEUE_URL` to the host `phaze-db`, a fixed second name of the `postgres` service on the project's own network: the agents refuse the name `postgres`, which on a separate file server is the unresolvable default. The [Quick Start](quick-start.md) walks through it.
 
 ## Step 6 — Verify on the admin page
 

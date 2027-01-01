@@ -1,217 +1,259 @@
 # 🚀 Quick Start
 
-Get Phaze running locally and walk a music file through the full pipeline — scan,
-metadata, analyze, propose, review, execute. This is the fuller companion to the
-short Setup block in the [README](../README.md).
+This guide takes you from a fresh clone to your first approved file move, with everything on
+**one host**: the app server (the web console, the database, the queue) and one file server (the
+agent that reads and moves your files). The short version is in the [README](../README.md#quick-start).
 
-Every command below is a real `just` recipe (see `just --list`) or a verified shell
-command. Configuration details live in [Configuration](configuration.md).
+One host is good for a first look and for a small collection. For a real archive, keep the app
+server and the file servers apart: see the [Deployment Guide](deployment.md).
 
-## 📋 Prerequisites
+Each step has one command or one action, and then what you should see. Configuration details live
+in [Configuration](configuration.md).
+
+## 📋 Before you start
 
 | Tool | Version | Purpose | Install |
 | ---- | ------- | ------- | ------- |
-| **Docker + Docker Compose** | Compose v2 | Runs the Postgres, Redis, API, and worker containers | https://docs.docker.com/get-docker/ |
+| **Docker + Docker Compose** | Compose v2 | Runs all the containers | https://docs.docker.com/get-docker/ |
 | **uv** | latest | Python package manager (replaces `pip`) | https://docs.astral.sh/uv/ |
 | **just** | latest | Command runner for all project recipes | https://just.systems/ |
-| **Python** | `>=3.14,<3.15` | Application runtime (managed by `uv`) | https://www.python.org/ |
+| **Python** | `>=3.14,<3.15` | Application runtime (`uv` installs it for you) | https://www.python.org/ |
 
-The `requires-python = ">=3.14,<3.15"` constraint is enforced by `pyproject.toml`.
-`uv sync` provisions a matching interpreter if one is not already on your machine.
+You also need:
 
-> **macOS note:** essentia-tensorflow `>=2.1b6.dev1438` ships native wheels for macOS
-> (both Apple Silicon `arm64` and Intel `x86_64`), in addition to Linux `x86_64`. The
-> `pyproject.toml` platform marker only skips the dependency on **Linux non-x86_64**
-> (e.g. `linux/arm64`, which has no wheel yet) — on macOS it installs and runs natively via
-> `uv sync`, so local audio analysis works on the host, not just inside Docker.
+- **About 10 GB of free disk**: 3.1 GB for the analysis models and the rest for the images.
+- **A published phaze release that can run Execute.** The file-server containers are pulled from
+  GHCR at the tag you set in `PHAZE_IMAGE_TAG`. The first release that can run Execute is
+  `2027.1.0`; older ones, such as `2026.12.3`, scan and analyze but never get Execute work. That
+  release **must exist on GHCR** before step 11 can pull it. Step 4 shows how to check.
+- **An API key for one LLM provider** (Anthropic or OpenAI). Generating proposals sends your file
+  names, full paths, tags and analysis results to that provider, and it costs money. The full list
+  is in [What is sent to the LLM provider](configuration.md#what-is-sent-to-the-llm-provider).
+- **A linux/amd64 host.** The published image is amd64 only. On an arm64 host (Apple silicon, a
+  Raspberry Pi) Docker has to emulate it, and analysis is then very slow.
+- **A folder of music files** for the file server to read. Phaze only moves a file after you
+  approve it and start Execute. For a first try, use a copy of a few files, not your archive.
 
-## 🛠️ Installation
+## 🛠️ One host, from clone to first move
 
-Run these steps from a terminal. Each `just` recipe is defined in the `justfile`.
-
-1. **Clone the repository.**
+1. **Get the code.**
 
    ```bash
    git clone https://github.com/SimplicityGuy/phaze.git
    cd phaze
    ```
 
-2. **Install Python dependencies.**
+   You should see a new `phaze` folder. Run every later command inside it.
+
+2. **Install the Python tools and build the web styles.**
 
    ```bash
-   uv sync          # just install does this PLUS builds the Tailwind app.css
+   just install
    ```
 
-   > `just install` runs `setup` (including `uv sync`) and then `tailwind` (compiling `assets/src/app.css` →
-   > `src/phaze/static/css/app.css` with the standalone Tailwind binary, no Node). Bare `uv sync` installs Python deps only and **skips the CSS build**, so prefer
-   > `just install` (or run `just build-tailwind` once) if you are serving the Web UI locally.
+   It runs `uv sync` and then builds `src/phaze/static/css/app.css`. The last lines are
+   `≈ tailwindcss v4.3.2` and `Done in …ms`.
 
-3. **Create your environment file.**
+3. **Make your settings file.**
 
    ```bash
    cp .env.example .env
    ```
 
-   The defaults in `.env.example` work for single-host local development out of the box
-   (the `DATABASE_URL` and `REDIS_URL` already point at the `postgres` and `redis`
-   Docker service names; `PHAZE_QUEUE_URL` defaults to the Postgres DSN, since the SAQ task
-   broker has run on Postgres — not Redis — since Postgres broker migration). Before going further, review:
+   `.env` holds your passwords. It is ignored by git; never commit it.
 
-   - `SCAN_PATH` — the music directory mounted into the containers for scanning
-     (default `/data/music`).
-   - `MODELS_PATH` — host directory for essentia models (default `./models`,
-     populated in the next step).
-   - `REDIS_PASSWORD` — placeholder `changeme` is fine for dev; **set a strong value
-     for any networked deployment.**
+4. **Set the passwords, the release, the music folder and the LLM key in `.env`.**
 
-   See [Configuration](configuration.md) for every variable, its default, and whether
-   it is required.
-
-4. **Provision the essentia audio-analysis models.**
-
-   phaze never downloads models on its own: the worker validates the directory
-   `MODELS_PATH` names at boot and exits naming the missing files otherwise. If you already
-   hold the consolidated model directory, point `MODELS_PATH` in `.env` at it. Otherwise
-   provision the default bind source once:
+   Open `.env` in an editor. Set these lines; add any that are missing. Make each password with
+   `openssl rand -hex 24` (hex, because the database password also goes inside two URLs, where
+   `/`, `+` and `@` would break them).
 
    ```bash
-   just download-models models     # runs scripts/download-models.sh -> ./models/
+   POSTGRES_PASSWORD=<database password>
+   DATABASE_URL=postgresql+asyncpg://phaze:<database password>@postgres:5432/phaze
+   PHAZE_QUEUE_URL=postgresql://phaze:<database password>@phaze-db:5432/phaze
+   REDIS_PASSWORD=<Valkey password>
+   PHAZE_OPERATOR_PASSWORD=<your login password, at least 12 characters>
+   PHAZE_IMAGE_TAG=2027.1.0
+   SCAN_PATH=/absolute/path/to/your/music
+   ANTHROPIC_API_KEY=<your Anthropic key>
    ```
 
-   The MTG models it fetches are under a NonCommercial Creative Commons licence, not under
-   phaze's MIT licence; see [Third-party licences](../README.md#third-party-licences).
+   - **The database password** appears three times: `POSTGRES_PASSWORD`, and inside
+     `DATABASE_URL` and `PHAZE_QUEUE_URL`. All three must match.
+   - **`PHAZE_QUEUE_URL` uses the host `phaze-db`**, not `postgres`. It is the same database
+     under a second, fixed name. The file-server containers refuse the name `postgres`, because on
+     a separate file server that name is a mistake; on one host, `phaze-db` reaches it.
+   - **`PHAZE_OPERATOR_PASSWORD`** is the one password that opens the web console, and phaze does
+     not start without it. With no password the api container stops with
+     `PHAZE_OPERATOR_PASSWORD is not set. PHAZE_CONTROL_ENV=production requires PHAZE_OPERATOR_PASSWORD (or PHAZE_OPERATOR_PASSWORD_FILE)`.
+     A password shorter than 12 characters starts, with a warning in the log. An existing install
+     that upgrades to this release does not start either until its `.env` has this line: see
+     [the upgrade note](deployment.md#read-first-the-api-does-not-start-until-the-operator-password-is-set).
+   - **`PHAZE_IMAGE_TAG`** is the release the file-server containers run. Check that it exists:
 
-   This is required before the analyze stage can run. Skipping it causes the analysis
-   step to fail (see [Common setup issues](#-common-setup-issues)).
+     ```bash
+     docker manifest inspect ghcr.io/simplicityguy/phaze:2027.1.0
+     ```
 
-5. **Start the core services.**
+     A published release prints a JSON manifest. `manifest unknown` means it is not published
+     yet: stop here, because step 11 cannot pull it.
+   - **`SCAN_PATH`** is the folder on this host that holds your music. Inside the containers it
+     is always `/data/music`.
+   - **The LLM key**: `ANTHROPIC_API_KEY` works with the default model (`LLM_MODEL=claude-sonnet-5`).
+     For OpenAI, set `OPENAI_API_KEY` and an OpenAI model in `LLM_MODEL` instead.
+
+   Then check the file:
 
    ```bash
-   just up                  # docker compose up -d
+   docker compose -f docker-compose.yml -f docker-compose.agent.yml config --quiet
    ```
 
-   `just up` starts the core Compose stack; it does not run Tailwind. Container image builds compile CSS in their own build stage. For a host-served UI, run `just install` or `just build-tailwind` after stylesheet changes. This launches four containers: `api` (FastAPI),
-   `worker` (SAQ), `postgres`, and `redis`.
+   It prints nothing when the file is complete. An error such as
+   `required variable PHAZE_IMAGE_TAG is missing a value` names the line you still have to set.
 
-6. **Apply database migrations.**
+5. **Download the analysis models.**
 
    ```bash
-   just upgrade-db          # uv run alembic upgrade head
+   just download-models models
    ```
 
-   > The `api` container also runs migrations on startup by default
-   > (`PHAZE_AUTO_MIGRATE=true`), so the schema is normally already at head after
-   > `just up`. Running `just upgrade-db` is a safe, idempotent confirmation —
-   > and the explicit command you use when auto-migrate is disabled.
-   >
-   > **Host vs container:** `just upgrade-db` runs `uv run alembic` on the **host**, but the
-   > shipped `.env` points `DATABASE_URL` at the Docker service DNS name
-   > (`…@postgres:5432/phaze`), which does not resolve outside the compose network — the
-   > command fails there. Before running it from the host, swap `DATABASE_URL` (and
-   > `PHAZE_QUEUE_URL` / `REDIS_URL` alongside it) to their `localhost` forms, as documented
-   > at the top of `.env.example`. If auto-migrate is left on, you can skip this step entirely.
+   It fetches 68 files (3.1 GB) into `./models` and prints one `model download complete` line per
+   file. Phaze never downloads them by itself: the file-server containers check them when they
+   start and stop if one is missing. The models are under a NonCommercial Creative Commons
+   licence, not under phaze's MIT licence; see
+   [Third-party licences](../README.md#third-party-licences). If you already have the 68 files,
+   set `MODELS_PATH` in `.env` to their folder and skip this step.
 
-## ✅ First Run / Verify
+6. **Start the app server.**
 
-Confirm the API is healthy:
+   ```bash
+   just up
+   ```
 
-```bash
-curl --cacert ./certs/phaze-ca.crt https://localhost:8000/health
-```
+   It builds the image the first time (a few minutes), then starts four containers: `api`,
+   `worker`, `postgres` and `redis` (Valkey). You should see `Started` for each. The api upgrades
+   the database by itself on start.
 
-The container entrypoint bootstraps a self-signed internal CA and execs `uvicorn` with
-`--ssl-keyfile`/`--ssl-certfile`, so the server speaks **HTTPS** — hence `--cacert`. Plain
-`http://localhost:8000` applies only under `just up-dev`, whose dev overlay skips the
-cert-bootstrap entrypoint.
+7. **Check that it answers.**
 
-Expected response (the endpoint checks the database with a `SELECT 1` before answering):
+   ```bash
+   curl --cacert ./certs/phaze-ca.crt https://localhost:8000/health
+   ```
 
-```json
-{"status": "ok"}
-```
+   You should see `{"status":"ok"}`. If the connection is refused, wait a few seconds and try
+   again; `just logs` shows what the api is doing. Phaze speaks HTTPS with its own certificate
+   authority, which it writes to `certs/phaze-ca.crt`. It listens on `127.0.0.1` only, so only this
+   host can open it (see [Deployment](deployment.md#read-first-the-api-listens-on-127001-and-answers-only-to-its-own-names)
+   to open it to your network).
 
-If you get a connection error, the containers may still be starting — check
-`just ps-docker` and `just logs`.
+8. **Log in.**
 
-### 🌐 Service URLs
+   Open <https://localhost:8000> in a browser. It warns about the certificate until you trust
+   `certs/phaze-ca.crt`. You should see the login page: type your `PHAZE_OPERATOR_PASSWORD`. A
+   login lasts 7 days in that browser. The Summary then shows one step: **Register a file server**.
 
-| Service | URL / Address | Stack | Notes |
-| ------- | ------------- | ----- | ----- |
-| 🖥️ **Web UI / API** | https://localhost:8000 | core (`just up`) | FastAPI app + HTMX admin UI. HTTPS with a self-signed internal CA — browsers warn until you trust `certs/phaze-ca.crt`; curl needs `--cacert ./certs/phaze-ca.crt`. Plain HTTP only under `just up-dev`. |
-| 🐘 **PostgreSQL** | `${POSTGRES_BIND_IP:-127.0.0.1}:5432` | core (`just up`) | user `POSTGRES_USER` (default `phaze`); `POSTGRES_PASSWORD` is **required** — compose fails to parse without it |
-| 🔴 **Redis** | `${REDIS_BIND_IP:-127.0.0.1}:6379` | core (`just up`) | bound to `127.0.0.1` in dev; override `REDIS_BIND_IP` to a LAN IP so off-host agents can connect. Password from `REDIS_PASSWORD` (**required** — compose fails to parse without it) |
+   A script logs in with `POST /login` and keeps the cookie; see
+   [Scripts](deployment.md#read-first-the-api-does-not-start-until-the-operator-password-is-set).
 
-## 🔄 Your First Workflow
+9. **Register the file server.**
 
-A file advances through six pipeline stages. There is no stored `files.state` column —
-each stage's status (`not_started` / `in_flight` / `done` / `skipped` / `failed`) is derived
-on read from that stage's own output table (see [Database → Derived per-stage
-status](database.md#derived-per-stage-status)). The numbered steps below map 1:1 onto the
-stages:
+   ```bash
+   docker compose exec api uv run phaze agents add --id fileserver-1 --name "File Server 1" --scan-roots /data/music
+   ```
+
+   You should see `Agent 'fileserver-1' registered.`, a `token:` line and
+   `queue: phaze-agent-fileserver-1`. **Copy the token now**: it is printed once and cannot be
+   shown again (phaze stores only its hash). Do not paste it anywhere but `.env`.
+
+10. **Tell the file server who it is.** Add these lines to `.env`:
+
+    ```bash
+    PHAZE_AGENT_API_URL=https://api:8000
+    PHAZE_AGENT_ID=fileserver-1
+    PHAZE_AGENT_TOKEN=<the token from step 9>
+    PHAZE_AGENT_QUEUE=phaze-agent-fileserver-1
+    PHAZE_AGENT_CA_FILE=/certs/phaze-ca.crt
+    PHAZE_AGENT_ENV=production
+    PHAZE_AGENT_SCAN_ROOTS=/data/music
+    ```
+
+    `api` is the app server's name inside Docker. The queue is always `phaze-agent-` plus the id.
+
+11. **Start the file server next to the app server.**
+
+    ```bash
+    just up-all
+    ```
+
+    It pulls `ghcr.io/simplicityguy/phaze:2027.1.0` and starts `worker-analyze`, `worker-meta`,
+    `worker-io` and `watcher`; `api` and `worker` restart to read the new lines. After about a
+    minute, check one of them:
+
+    ```bash
+    docker compose -f docker-compose.yml -f docker-compose.agent.yml logs worker-meta | grep "startup complete"
+    ```
+
+    You should see `startup complete agent_id=fileserver-1 queue=phaze-agent-fileserver-1-meta lane=meta`.
+    The **Agents** page in the console shows the file server as online.
+
+12. **Scan your music.** In the console, open **Discover**, choose **File Server 1
+    (fileserver-1)** and the scan root `/data/music`, and press **Start Scan**.
+
+    You should see `Scan complete`, with the number of files found (for example `3 / 3 files`).
+
+13. **Read the tags.** Open **Metadata** and press **EXTRACT ALL**, then confirm.
+
+    You should see `Enqueued <n> files for metadata extraction.`
+
+14. **Analyze the audio.** Open **Analyze** and press **RUN ANALYSIS**, then confirm.
+
+    You should see `Enqueued <n> local, 0 cloud, 0 awaiting cloud for analysis.` A file takes
+    roughly its own length, or less, on a normal amd64 host. Proposals need both tags and analysis.
+
+15. **Generate proposals.** Open **Propose changes** and press **GENERATE ALL**, then confirm.
+    This is the step that sends your file data to the LLM provider.
+
+    You should see `Enqueued <n> files for proposal generation in <b> batches.`, and then each file
+    with a proposed name and folder. Nothing moves: a proposal is only a suggestion. How phaze names files is described in the
+    [README](../README.md#how-phaze-names-files).
+
+16. **Review.** Open **Changes Review**. Each row shows the file's path now and after, for example
+    `/data/music/performances/radioshows/Essential Night/Mira Vale - Live @ Essential Night Episode 12.mp3`.
+    Press **APPROVE** on the rows you want (you can edit a row first), and reject or skip the rest.
+
+    Approved rows move to the **Approved** tab. Still nothing moves on disk.
+
+17. **Back up the database.**
+
+    ```bash
+    just backup-db
+    ```
+
+    You should see `backup-db: OK backups/phaze_<time> (<n> bytes of dump)` after a few seconds. Do this before
+    every Execute: once a file is moved, its old path exists only in the database. How to restore
+    is in the [runbook](runbook.md#restore-a-backup).
+
+18. **Execute approved.** Open **Execute approved**. It lists every file it will move and to where.
+    Press **EXECUTE APPROVED**. The dialog names each move and says `Back up first: run just backup-db`;
+    press **Execute <n>** to start.
+
+    You should see the batch run to the end. Each file is copied to its new place, checked, and
+    only then removed from the old one. The **Audit log** shows each move as `Move` with `✓ Completed`,
+    and the file is now in its new folder under `SCAN_PATH`. If a rename failed, press **REVIEW AGAIN** on its row in Changes Review: it goes back to
+    Needs Review, where you can edit and approve it again.
+
+To stop everything, run `just down-all`. Your database and settings stay for the next `just up-all`.
+
+### The pipeline in one picture
+
+A file moves through six stages. Each stage's state (`not_started`, `in_flight`, `done`,
+`skipped`, `failed`) is read from that stage's own results; see
+[Database → Derived per-stage status](database.md#derived-per-stage-status).
 
 ![Your First Workflow](diagrams/quick-start-1.png)
 
 [Open the interactive-size HTML](diagrams/quick-start-1.html) · [Download SVG](diagrams/quick-start-1.svg)
-
-You drive each stage from the responsive console (`/` plus `/s/<stage>` workspaces; ⌘K to
-search or jump) or the documented HTTP endpoints.
-
-1. **Open the console.**
-
-   Visit https://localhost:8000/ — the console opens on the actionable **Summary**, which
-   reports collection metrics, recent activity, operational problems, and the recommended
-   next action. The left rail groups Overview, Pipeline, Review, and Operations workspaces;
-   clicking a destination swaps the workspace in place. Press **⌘K** at any time for the
-   command palette (search files/tracklists/artists or jump to a workspace).
-
-2. **Start a scan** (file discovery, dispatched to a registered agent):
-
-   The **Discover** stage of the DAG rail (`/s/discover`) is the primary way to trigger a
-   scan: pick an agent + scan root (and optional subpath) and submit the form. Scans are
-   agent-scoped — file discovery is dispatched to a registered agent's `scan_directory`
-   job, not run in-process by the api server.
-
-   ```bash
-   # Equivalent HTMX form POST against the api host (agent_id must be a registered,
-   # non-revoked agent id; scan_root must be one of that agent's configured scan_roots):
-   API_HOST=https://localhost:8000
-   curl -s --cacert ./certs/phaze-ca.crt -X POST "$API_HOST/pipeline/scans" \
-     -d "agent_id=dev-agent" -d "scan_root=/data/music"
-   ```
-
-   The scan runs in the background as a `ScanBatch`. Check its progress with the returned
-   batch ID (see the Recent Scans panel on the Discover workspace, or poll directly):
-
-   ```bash
-   curl -s --cacert ./certs/phaze-ca.crt "$API_HOST/pipeline/scans/<BATCH_ID>"   # HTMX progress-card fragment
-   ```
-
-3. **Run the pipeline stages.** From the DAG rail, open each stage workspace (`/s/<stage>`) and advance the discovered files through:
-
-   - **Extract metadata** (mutagen) — `POST /pipeline/extract-metadata`
-   - **Analyze** (essentia: BPM, key, mood, style) — `POST /pipeline/analyze`
-   - **Generate proposals** (LLM rename/path suggestions) — `POST /pipeline/proposals`
-
-   Each button enqueues SAQ jobs handled by the `worker` container. Follow them with
-   `just logs-worker`.
-
-4. **Review proposals in the Web UI.**
-
-   **Propose changes** generates and inspects suggestions; it is not an authorization surface.
-   Open **Changes Review** to see each filename + destination decision as an atomic before →
-   after diff. Approve, edit, or skip individual rows, or bulk-act only on the reviewed
-   selection. The former corpus-wide "approve all high-confidence" action was removed. Nothing
-   is moved on disk at this point — approval only marks a proposal as ready to execute.
-
-   Duplicate groups surface under **Duplicates**, and concert tracklist matches under
-   **Tracklists**.
-
-5. **Execute the approved batch.**
-
-   Approved proposals are committed to disk through the safe copy-verify-delete protocol
-   from **Execute approved** after reviewing its preflight manifest (`POST /execution/start`), with live progress at
-   `GET /execution/progress/{batch_id}`. The audit trail of every operation is at
-   the **Audit log** workspace (`/s/audit`; legacy `/audit/` redirects there).
 
 ## 🧪 Running the tests
 
@@ -282,6 +324,17 @@ Every run prints its resolved target in the pytest header — check it before tr
 unprotected. See [CLAUDE.md](../CLAUDE.md) for the full rules.
 
 ## 🩹 Common Setup Issues
+
+- **The api stops with `PHAZE_OPERATOR_PASSWORD is not set`.**
+  Set `PHAZE_OPERATOR_PASSWORD` in `.env` (at least 12 characters) and run `just up` again.
+
+- **The file-server containers restart with `PHAZE_QUEUE_URL is required when PHAZE_ROLE=agent`.**
+  `PHAZE_QUEUE_URL` still names the host `postgres`. On one host use `phaze-db`
+  (step 4); on a separate file server use the app server's LAN address.
+
+- **Execute lists the file server under "Agent must be upgraded".**
+  `PHAZE_IMAGE_TAG` names a release older than `2027.1.0`. Set it to the release the server
+  runs and run `just up-all` again.
 
 - **The worker exits with `essentia models are not provisioned at /models`.**
   The analyze stage needs the pre-trained TensorFlow models, and phaze never downloads
