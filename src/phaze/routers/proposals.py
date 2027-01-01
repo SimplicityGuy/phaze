@@ -74,6 +74,7 @@ from phaze.services.review_changes import (
     current_folder,
     destination_violation_messages,
     extension_change_for,
+    proposal_belongs_to_tab,
     proposal_evidence,
     proposal_reason,
     scan_root_text,
@@ -125,14 +126,25 @@ async def _guarded_status_update(
     """Call update_proposal_status, translating state-machine errors into 409 responses."""
     try:
         return await update_proposal_status(session, proposal_id, new_status, allowed_from=allowed_from, expected_updated_at=expected_updated_at)
+    # phaze-kh2e6: the operator reads these beside the row, so each names what is true and what to do, never an id or a state-machine arrow.
     except ProposalTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409, detail=f"This proposal is now {exc.current_status}, so this cannot be done. Reload this row to see its current state."
+        ) from exc
     except ProposalPendingConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail="This file already has another proposal waiting for review, so this one cannot go back to pending. Reload this row to see its current state.",
+        ) from exc
     except ProposalStaleWriteError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409, detail="This proposal changed since you reviewed it. Reload this row to see its current name before deciding."
+        ) from exc
     except ProposalSetAsideError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail="This proposal is for a copy that was set aside on the Duplicates page. Undo that group there to review it again.",
+        ) from exc
 
 
 async def _already_in_state(session: AsyncSession, proposal_id: uuid.UUID, state: ProposalStatus) -> RenameProposal | None:
@@ -331,6 +343,7 @@ async def _diff_row_response(
     threshold: int = 90,
     collides: bool | None = None,
     focus_row: bool = False,
+    state_note: str | None = None,
 ) -> HTMLResponse:
     """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
 
@@ -372,6 +385,7 @@ async def _diff_row_response(
         context["select_enabled"] = row_state == "pending" and not context["violations"] and not collides
     # phaze-gj5rw: the button that was pressed is gone with the old row, so the new row takes focus (as Z's undo does).
     context["focus_row"] = focus_row
+    context["state_note"] = state_note
     context["request"] = request
     # phaze-3n885: the decision is announced, and the page re-reads its header, tab and rail counts and its preview once.
     return templates.TemplateResponse(request=request, name=template, context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS)
@@ -475,7 +489,7 @@ async def approve_proposal(
         # Status alone does not prove that (another tab can undo, edit and approve again). No digest, or a different one, is refused.
         if not content_digest or content_digest != proposal_review_digest(repeat):
             raise HTTPException(
-                status_code=409, detail="This proposal changed since you reviewed it. Refresh to see its current name before approving."
+                status_code=409, detail="This proposal changed since you reviewed it. Reload this row to see its current name before approving."
             )
         row_id_prefix, facet = _row_target(request, proposal_id)
         return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="approved", threshold=threshold)
@@ -553,6 +567,64 @@ async def undo_proposal(
         threshold=threshold,
         collides=await review_collides(session, proposal_id),
     )
+
+
+@router.get(
+    "/{proposal_id}/state",
+    response_class=HTMLResponse,
+    description="Read one proposal's current state as its row: what 'Reload this row' asks after a result the page could not confirm.",
+)
+async def proposal_state(
+    request: Request,
+    proposal_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    tab: str = Query(default="all", max_length=32),
+    threshold: int = Query(default=90, ge=90, le=99),
+) -> HTMLResponse:
+    """The row as it stands now, built the way an action's answer is, wherever the open tab is.
+
+    Read only: no write and no lock. A row the open ``tab`` does not list any more carries a sentence saying so, so the
+    operator sees what happened to it (approved, rejected, moved) without the row vanishing from under them.
+    """
+    result = await session.execute(
+        select(RenameProposal).options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile)).where(RenameProposal.id == proposal_id)
+    )
+    proposal = result.scalar_one_or_none()
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="This proposal was not found. It may have been removed.")
+    row_id_prefix, facet = _row_target(request, proposal_id)
+    row_state = _ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)]
+    note = None
+    if not await proposal_belongs_to_tab(session, proposal_id, tab):
+        note = await _leaves_list_note(session, proposal, row_state)
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state=row_state,
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id) if row_state == "pending" else None,
+        state_note=note,
+        focus_row=True,  # the Reload button that asked is gone with the old row: the new row takes focus
+    )
+
+
+async def _leaves_list_note(session: AsyncSession, proposal: RenameProposal, row_state: str) -> str:
+    """``"Approved. This row leaves this list when you reload it."``: the state's name, then what reloading does."""
+    word = "Set aside" if await set_aside_note(session, proposal) is not None else _STATE_WORD[row_state]
+    return f"{word}. This row leaves this list when you reload it."
+
+
+_STATE_WORD = {
+    "pending": "Waiting for review",
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "executing": "Moving",
+    "executed": "Moved",
+    "failed": "Failed",
+}
 
 
 @router.patch(
@@ -800,7 +872,7 @@ async def edit_proposal(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProposalStaleWriteError as exc:
         raise HTTPException(
-            status_code=409, detail="This proposal changed since you loaded it. Refresh to see its current name and folder before editing."
+            status_code=409, detail="This proposal changed since you loaded it. Reload this row to see its current name and folder before editing."
         ) from exc
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")

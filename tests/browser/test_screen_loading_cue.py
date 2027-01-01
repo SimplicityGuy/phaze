@@ -155,3 +155,21 @@ async def test_reduced_motion_stops_the_animation(page: Any) -> None:
     await page.emulate_media(reduced_motion="no-preference")
     name = await page.evaluate("() => getComputedStyle(document.querySelector('.screen-loading-bar')).animationName")
     assert name == "screen-loading-slide"
+
+
+async def test_the_cue_ends_when_the_network_fails_after_the_sending_element_left_the_page(page: Any, seed: Seeder) -> None:
+    """htmx fires its end events on the sender. A sender swapped out mid-request never reaches the body, so the xhr's loadend ends the cue."""
+    await seed.file(filename="one.mp3")
+    await open_shell(page, "/s/summary")
+
+    async def fail_late(route: Any) -> None:
+        await asyncio.sleep(1.2)
+        await route.abort("connectionreset")
+
+    await page.route("**/s/files", fail_late)
+    await page.locator("[data-rail-stage='files']").click()
+    await page.locator(_CUE).wait_for(state="visible", timeout=3_000)
+    # The sender leaves the page while the request is out (as a swap of the rail or the workspace would do).
+    await page.evaluate("document.querySelector(\"[data-rail-stage='files']\").remove()")
+    await page.locator(_CUE).wait_for(state="hidden", timeout=5_000)
+    assert (await page.locator(_STATUS).inner_text()) == ""

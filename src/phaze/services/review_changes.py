@@ -258,6 +258,15 @@ async def _changes_review_stats(session: AsyncSession, search: str = "") -> Chan
     return ChangesReviewStats(all=aggregate.all, **{label: getattr(aggregate, label) for label in _CHANGES_STATUS_MAP}, set_aside=aggregate.set_aside)
 
 
+async def proposal_belongs_to_tab(session: AsyncSession, proposal_id: uuid.UUID, tab: str) -> bool:
+    """Whether ``tab`` lists this proposal now (phaze-kh2e6): the same :func:`changes_filter` the list reads, for one row.
+
+    A tab that is not one of the tabs (or ``all``) lists every row, as the list itself does.
+    """
+    stmt = _with_set_aside_marker(select(RenameProposal.id)).where(RenameProposal.id == proposal_id, *changes_filter(tab))
+    return (await session.execute(stmt)).first() is not None
+
+
 class SetAsideNote(NamedTuple):
     """Why a row is set aside: the keeper it is a copy of (None when the marker names none) and the decision it keeps."""
 

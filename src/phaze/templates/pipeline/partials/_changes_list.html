@@ -273,6 +273,8 @@
                 let reason = "";
                 try { reason = JSON.parse(xhr.responseText).detail; } catch { reason = ""; }
                 this.undoRequest = null;
+                {# phaze-kh2e6: no answer (0) or a 5xx may come after the write, so it is not "Not undone": the result is unknown. #}
+                if (xhr.status === 0 || xhr.status >= 500) return this.say("Undo not confirmed: it is not known if it was saved. Reload the row to see its current state.");
                 return this.say(`Not undone: ${typeof reason === "string" && reason ? reason : "the row could not be confirmed."}`);
             }
             if (!xhr || !xhr.phazeDecision) return;
@@ -587,6 +589,8 @@
        (static/js/review_row.js, edit()), where it binds to the row's own values; a row no longer carries it unused.
        form= points away from the bulk form, so neither htmx nor a bulk submit picks the inputs up; SAVE EDIT's
        hx-include sends them, with the version the row was loaded at (the row's hx-vals, phaze-ijym2), to its own row only (R-6). #}
+    {# phaze-kh2e6: Reload this row, for a result the page could not confirm. One copy here, cloned beside a row's error (review_row.js, fail()). #}
+    <template id="review-row-reload"><button type="button" data-review-action="reload" data-row-reload hx-get="/proposals/0/state" hx-target="closest [data-review-row]" hx-swap="outerHTML" class="phaze-tap mt-1 underline focus-visible:ring-2 focus-visible:ring-blue-500">Reload this row</button></template>
     <template id="review-row-edit">
         <div data-row-edit class="mt-2 flex flex-col gap-2 lg:flex-row lg:items-start">
             <div class="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
