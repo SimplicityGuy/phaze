@@ -13,7 +13,8 @@
     {% endif %}
     <p class="mt-1 text-xs text-muted" data-preview-excluded>Nothing has been approved. Excluded: resolved decisions, confidence below {{ threshold }}% or unavailable, changed selected versions, {% if _quoted %}colliding destinations, and decisions that do not match the search{{ _quoted }}{% else %}and colliding destinations{% endif %}. Individual review remains available.</p>
     {% if eligible_count %}
-    <ol aria-label="Exact proposals in this approval preview" class="relative mt-3 max-h-80 space-y-2 overflow-y-auto rounded-md border border-gray-200 p-2 dark:border-phaze-border">
+    {# phaze-5wxqa (review R2 F16): the list takes most of the screen's height rather than a 320 px window inside a page that also scrolls. #}
+    <ol aria-label="Exact proposals in this approval preview" tabindex="0" class="relative mt-3 max-h-[calc(100dvh-14rem)] space-y-2 overflow-y-auto overscroll-contain rounded-md border border-gray-200 p-2 focus-visible:outline-2 focus-visible:outline-blue-500 dark:border-phaze-border">
         {% for row in preview_rows %}
         <li data-preview-proposal="{{ row.id }}" class="border-b border-gray-200 pb-2 text-xs last:border-0 dark:border-phaze-border">
             <p class="break-all"><span class="text-muted">Filename:</span> {{ row.before_filename }} → <strong>{{ row.after_filename }}</strong></p>
@@ -22,16 +23,31 @@
         </li>
         {% endfor %}
     </ol>
-    <form hx-patch="/proposals/bulk?{{ view_query }}" hx-target="#changes-workspace-list" hx-swap="outerHTML"
-          hx-confirm="Approve only these {{ eligible_count }} listed proposals at {{ threshold }}%{{ _matching }}?">
-        <input type="hidden" name="action" value="approve_eligible">
-        <input type="hidden" name="threshold" value="{{ threshold }}">
-        {% for token in review_tokens %}<input type="hidden" name="review_tokens" value="{{ token }}">{% endfor %}
-        <fieldset disabled :disabled="!previewReady" class="border-0 p-0">
-            <button type="submit" disabled data-hx-guard hx-disabled-elt="this" class="{{ ui.btn('primary', 'sm', 'mt-3') }}">Approve these {{ eligible_count }} previewed proposals</button>
-        </fieldset>
-    </form>
+    {# phaze-5wxqa (review R2 F9): the question is asked in phaze's own dialog, not the browser's prompt. The dialog lives in this preview, so a new
+       preview (a decision, a threshold) replaces it, and Approve posts exactly the tokens of the list above it. Cancel and Escape post nothing. #}
+    <fieldset disabled :disabled="!previewReady" class="border-0 p-0">
+        <button type="button" disabled data-hx-guard data-bulk-approve aria-haspopup="dialog" onclick="document.getElementById('changes-bulk-confirm').showModal()"
+                class="{{ ui.btn('primary', 'sm', 'mt-3') }}">Approve these {{ eligible_count }} previewed proposals</button>
+    </fieldset>
+    <dialog id="changes-bulk-confirm" aria-labelledby="changes-bulk-confirm-title" onpointerdown="if (event.target === this) this.close()"
+            class="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border border-gray-200 bg-white p-0 text-gray-900 shadow-xl backdrop:bg-black/60 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-100">
+        <div class="p-5">
+            <h2 id="changes-bulk-confirm-title" class="font-jura text-sm font-medium uppercase tracking-[0.15em]" data-bulk-confirm-question>Approve only these {{ eligible_count }} listed proposals at {{ threshold }}%{{ _matching }}?</h2>
+            <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">They are the ones listed in the preview. Nothing moves until you press Execute.</p>
+            <div class="mt-5 flex flex-col gap-4 sm:flex-row sm:justify-end">
+                <form method="dialog"><button autofocus class="{{ ui.btn('secondary', 'touch', 'w-full') }}">Cancel</button></form>
+                <form hx-patch="/proposals/bulk?{{ view_query }}" hx-target="#changes-workspace-list" hx-swap="outerHTML" hx-disabled-elt="find button" hx-sync="this:drop">
+                    <input type="hidden" name="action" value="approve_eligible">
+                    <input type="hidden" name="threshold" value="{{ threshold }}">
+                    {% for token in review_tokens %}<input type="hidden" name="review_tokens" value="{{ token }}">{% endfor %}
+                    <button type="submit" disabled data-hx-guard class="{{ ui.btn('primary', 'touch', 'w-full') }}" data-bulk-confirm>Approve {{ eligible_count | count_noun("proposal") }}</button>
+                </form>
+            </div>
+        </div>
+    </dialog>
     {% else %}
-    <p class="mt-2 text-xs text-muted">No proposal qualifies for this preview. Lower the threshold, choose another status filter, or review exclusions individually.</p>
+    {# phaze-5wxqa (review R2 F4): the threshold cannot go below 90%, so this never asks for a lower one. Rows below it are approved one
+       at a time, or a whole folder at once after seeing every file of it (docs/design/0008-changes-review-approval-boundary.md, Approve this folder). #}
+    <p class="mt-2 text-xs text-muted" data-preview-none>No proposal qualifies at {{ threshold }}% or above. Approve a file below that on its own, or turn on Group by folder and use Approve this folder, which lists every file of the folder first.</p>
     {% endif %}
 </section>

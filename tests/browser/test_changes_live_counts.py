@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_bulk_panel, open_shell, swap_settles
+from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -107,9 +107,9 @@ async def test_header_tabs_rail_and_preview_match_a_fresh_load_after_every_decis
         await page.click(f"{third} [data-review-action=save-edit]")
     await _matches_a_fresh_load(page)
     # A bulk approval of the previewed rows.
-    page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
     async with swap_settles(page):
-        await page.click("#changes-approval-preview button[type=submit]")
+        await page.click("#changes-approval-preview [data-bulk-approve]")
+        await confirm_bulk_approval(page)
     after = await _matches_a_fresh_load(page)
     assert after["chips"]["needs_review"] == "1", after
     assert after["preview"] == []
@@ -288,9 +288,9 @@ async def test_the_previewed_bulk_approval_is_disabled_at_once_after_a_decision(
     rows = [await seed.proposal(filename=f"<set-6{index}>.mp3") for index in range(3)]
     await open_shell(page, "/s/rename?status=all")
     await open_bulk_panel(page)
-    approve = page.locator("#changes-approval-preview button[type=submit]")
+    approve = page.locator("#changes-approval-preview [data-bulk-approve]")
     await page.wait_for_function(
-        "() => { const b = document.querySelector('#changes-approval-preview button[type=submit]'); return b && !b.matches(':disabled'); }"
+        "() => { const b = document.querySelector('#changes-approval-preview [data-bulk-approve]'); return b && !b.matches(':disabled'); }"
     )
     assert (await approve.text_content() or "").strip() == "Approve these 3 previewed proposals"
 
@@ -311,7 +311,7 @@ async def test_the_previewed_bulk_approval_is_disabled_at_once_after_a_decision(
 
     release.set()
     await page.wait_for_function(
-        "() => { const b = document.querySelector('#changes-approval-preview button[type=submit]'); return b && !b.matches(':disabled') && b.textContent.includes('2'); }"
+        "() => { const b = document.querySelector('#changes-approval-preview [data-bulk-approve]'); return b && !b.matches(':disabled') && b.textContent.includes('2'); }"
     )
     listed = await page.locator("#changes-approval-preview [data-preview-proposal]").evaluate_all("els => els.map(el => el.dataset.previewProposal)")
     assert str(rows[0].id) not in listed

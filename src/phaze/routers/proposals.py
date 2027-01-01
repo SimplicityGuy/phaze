@@ -40,6 +40,17 @@ from phaze.services.destination_validation import (
     validate_proposed_filename,
     validate_proposed_path,
 )
+from phaze.services.folder_approval import (
+    MANIFEST_MAX_LENGTH,
+    FolderApprovalRefused,
+    approve_folder,
+    folder_result_sentence,
+    login_session_of,
+    open_manifest,
+    preview_folder,
+    resolve_folder,
+    seal_manifest,
+)
 from phaze.services.proposal_queries import (
     CLEAR_FIELD,
     ProposalEditRefusedError,
@@ -451,6 +462,63 @@ async def bulk_undo(
     context["changes_toast"] = (
         f"{reverted} reverted, {len(selected) - reverted} skipped. Edited, executed, or conflicting versions cannot be reverted."
     )
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
+
+
+# phaze-5wxqa: "Approve this folder" (services/folder_approval.py has the rules). Declared before the /{proposal_id}/...
+# routes, which would otherwise take "folder" for a proposal id.
+@router.get("/folder/preview", response_class=HTMLResponse, description="List every file of one folder for the Approve this folder dialog.")
+async def folder_approval_preview(
+    request: Request,
+    folder: str = Query(default="", max_length=64),
+    session: AsyncSession = Depends(get_session),
+) -> HTMLResponse:
+    """The dialog for one folder heading: every pending file under the list's search, with its full new path. Approves nothing."""
+    view = changes_view(request)
+    try:
+        folder_key = await resolve_folder(session, folder)
+    except FolderApprovalRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.sentence) from refused
+    preview = await preview_folder(session, folder_key, view.q)
+    context = {
+        "preview": preview,
+        "folder_digest": folder,
+        "manifest": seal_manifest(preview, login_session=login_session_of(request.scope.get("state", {}), request.cookies)) if preview.listed else "",
+        "view_query": changes_bulk_query(request, view, selected=request.query_params.get("selected", ""), threshold=90),
+    }
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_folder_approval.html", context=context, headers=DUAL_SHAPE_RESPONSE_HEADERS
+    )
+
+
+@router.patch("/folder/approve", response_class=HTMLResponse, description="Approve exactly the files the Approve this folder dialog listed.")
+async def folder_approve(
+    request: Request,
+    folder: str = Form(default="", max_length=64),
+    manifest: str = Form(default="", max_length=MANIFEST_MAX_LENGTH),
+    session: AsyncSession = Depends(get_session),
+) -> HTMLResponse:
+    """Approve the listed files still exactly as listed, whatever their confidence; queue nothing (Execute moves files).
+
+    A manifest phaze did not sign for this login session, one older than 30 minutes, or one for another folder is
+    refused before anything is read, with a sentence and no row written; so is an approval Postgres aborted in a lock
+    conflict (409, nothing written: press Approve again). The list comes back as after a bulk
+    approval: the result sentence, and one batch undo for exactly the rows this approved.
+    """
+    try:
+        checked = open_manifest(manifest, folder_digest=folder, login_session=login_session_of(request.scope.get("state", {}), request.cookies))
+        result = await approve_folder(session, checked)
+    except FolderApprovalRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.sentence) from refused
+    context = await build_changes_review_context(request, session, threshold=90)
+    context |= {
+        "request": request,
+        "changes_toast": folder_result_sentence(result, checked.folder),
+        "changes_toast_stays": not result.complete,
+        "bulk_undo_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in result.approved],
+    }
     return templates.TemplateResponse(
         request=request, name="pipeline/partials/_changes_list.html", context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS
     )

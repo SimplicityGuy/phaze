@@ -78,6 +78,50 @@ left out of it, and Summary says how many (its words: "of <N> approved; the rest
 Review's Approved tab equals Ready to execute only when every approved row can be sent. Both are counts of
 persisted `approved` rows; nothing here changes a status.
 
+### Amendment (phaze-5wxqa, 2027-01-01): "Approve this folder" may approve files below 90%
+
+Operator decision, 2026-12-27, epic phaze-68agn. Question as put, in the dispatcher's update of 06:51: "3. Let
+"Approve this folder" include names below 90% confidence? phaze would list every file and ask you once." Answer as
+given, verbatim: "yes to all". (The answer covered every numbered question of that update at once.) Durable record: the
+epic phaze-68agn description.
+
+Everything else in this amendment is the implementer's decision, not the operator's.
+
+A folder heading in the grouped list (Needs Review and All tabs) has "Approve this folder". It opens phaze's own dialog,
+which lists every pending file of that folder under the list's search, across pages: the old and new name, the full new
+path, the confidence, and the files below 90% marked and counted in the heading. It then lists the files it leaves out,
+each with its reason. One press approves exactly the listed files. This is the only place a file below 90% is approved
+with others. The 90% bulk path below is unchanged: hand-ticked rows below 90% are still refused there, and its message
+now says how to approve them instead of asking for a threshold that cannot go lower.
+
+- **Bound to the list.** The dialog's Approve sends one signed list (`services/folder_approval.py`): a purpose label,
+  the folder's stored text, the search, the time of issue, and per file its id, its version and a seal over its review
+  digest and the full new path shown. The signature is HMAC-SHA256 with a key made when the process starts, over the
+  login session too. A list that phaze did not make for this session, one older than 30 minutes, or one for another
+  folder is refused with a sentence and writes nothing; after a restart or a new login the operator opens the folder
+  again.
+- **Checked under lock.** The write locks the listed rows (`FOR UPDATE`, in id order), checks status, folder, version,
+  seal, collisions and the name rules, and updates in the same transaction. The UPDATE repeats the set-aside guard,
+  because a Duplicates resolve writes another table that the row lock does not hold. Every listed file ends as
+  approved, already approved, not approved (changed, collides now, or set aside now, each named with that reason) or
+  no longer waiting. A file added to the folder after the list is not approved: it is named when it could have been,
+  and counted when it is itself left out. A result that leaves any file unapproved stays on screen until it is
+  dismissed. A second press approves nothing more.
+- **A lock conflict approves nothing.** The 90% bulk approve and the batch undo update rows in no set order, so
+  Postgres may abort a folder approval to break a deadlock. The whole transaction rolls back and the operator gets a
+  409 that says nothing was approved and to press Approve again, as the Execute claim does.
+- **The new path is Execute's.** It is computed with `display_destination`, the function the Execute preflight and
+  dialog use, and computed again inside the approving transaction.
+- **Left out, with the reason shown:** a failed move, a copy set aside on the Duplicates page, a new path that collides
+  with any pending, approved or moving row (inside or outside the folder), a name or folder that breaks a rule, and a
+  file with no confidence score. A file with no score is left out because the decision covers names below 90%, and a
+  file with no score is not below 90%.
+- **Limits.** At most 500 files are listed and approved at once; the dialog says how many more wait. The folder is its
+  exact stored text, so a folder whose name only starts the same, or differs in case or Unicode form, is another
+  folder. The rename-in-place group is not a folder and has no folder action. Rows outside the folder are not
+  locked, so a row outside it that starts to collide after the check can still be saved, as with a single Approve;
+  Execute checks collisions again before it moves anything and refuses the batch.
+
 ## Consequences
 
 - Propose remains generation and inspection only.
@@ -88,5 +132,7 @@ persisted `approved` rows; nothing here changes a status.
   only after execution makes a tag write eligible.
 - Bulk proposal approval is limited to selected rows that are still `pending` and still at or above
   90% confidence when the server executes the update. Missing and low confidence remain individually
-  reviewable. Disabled and excluded reasons are visible text, never tooltip-only.
+  reviewable. Disabled and excluded reasons are visible text, never tooltip-only. The one exception is
+  "Approve this folder" (the phaze-5wxqa amendment above), which approves files below 90% after listing
+  every one of them, and still never a file with no confidence score.
 - Existing proposal state, tag audit rows, execution logs, and undo snapshots require no migration.

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.browser.helpers import open_shell, swap_settles
+from tests.browser.helpers import confirm_bulk_approval, open_shell, swap_settles
 
 
 if TYPE_CHECKING:
@@ -52,6 +52,25 @@ async def test_the_first_row_name_is_visible_without_scrolling(
         assert bottom <= _VIEWPORT_HEIGHT[viewport]
 
 
+async def test_the_first_row_name_and_new_path_are_fully_visible_on_a_phone(
+    page_at: Callable[..., AbstractAsyncContextManager[Page]], seed: Seeder, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """phaze-5wxqa (review R2 F8): at 390x844 the first row's name AND its full new path are on the first screen, unscrolled."""
+    for index in range(30):
+        await seed.proposal(filename=f"long-list-{index:02d}.mp3", confidence=0.99, proposed_path=f"Festival/2023 Tent Two/Set {index:02d}")
+    async with page_at(viewport="phone") as page:
+        await open_shell(page, "/s/rename?status=all")
+        await page.locator(_FIRST_NAME).first.wait_for()
+        assert await page.evaluate("window.scrollY") == 0
+        for selector in (_FIRST_NAME, "[data-review-row] [data-row-destination]"):
+            box = await page.locator(selector).first.bounding_box()
+            assert box is not None
+            with capsys.disabled():
+                print(f"\nFIRST-ROW phone {selector}: top {box['y']:.0f}px bottom {box['y'] + box['height']:.0f}px of 844px")
+            assert box["y"] >= 0
+            assert box["y"] + box["height"] <= _VIEWPORT_HEIGHT["phone"], selector
+
+
 @pytest.mark.parametrize("viewport", ["desktop", "phone"])
 async def test_the_first_row_name_is_visible_with_a_collision_warning(
     page_at: Callable[..., AbstractAsyncContextManager[Page]], seed: Seeder, viewport: str, capsys: pytest.CaptureFixture[str]
@@ -75,7 +94,7 @@ async def test_the_empty_state_is_visible_without_scrolling(
     async with page_at(viewport=viewport) as page:
         await open_shell(page, "/s/rename?status=all")
         heading = page.get_by_text("No decisions match this filter", exact=True)
-        await page.wait_for_selector("#changes-bulk-toggle")
+        await page.wait_for_selector("#changes-bulk-toggle", state="attached")
         assert await heading.count() == 1, (await page.locator("#stage-workspace").inner_text())[:1500]
         box = await heading.bounding_box()
         assert box is not None
@@ -213,8 +232,8 @@ async def test_the_result_and_the_batch_undo_are_visible_with_the_panel_closed(p
     await page.get_by_role("button", name="Bulk approval", exact=True).click()
     approve = page.get_by_role("button", name="Approve these 1 previewed proposals", exact=True)
     await _enabled(approve)
-    page.once("dialog", lambda dialog: dialog.accept())
     await approve.click()
+    await confirm_bulk_approval(page)
     result = page.get_by_text("1 approved, 0 skipped.", exact=True)
     await result.wait_for()
     assert not await page.locator("#changes-bulk-panel").is_visible()

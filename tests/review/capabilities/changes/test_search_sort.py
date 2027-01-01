@@ -435,9 +435,13 @@ async def test_with_a_search_bulk_approval_leaves_a_non_matching_eligible_row_pe
     assert [row["data-preview-proposal"] for row in soup.select("[data-preview-proposal]")] == [str(matching.id)]
     heading = soup.select_one("[data-preview-heading]")
     assert heading is not None and heading.get_text(strip=True) == "1 eligible at 90% matching “coachella”"
-    form = soup.select_one("form[hx-patch]")
+    # phaze-5wxqa: the question moved from the browser's prompt (hx-confirm) into phaze's own dialog, word for word.
+    form = soup.select_one("dialog#changes-bulk-confirm form[hx-patch]")
     assert form is not None
-    assert form["hx-confirm"] == "Approve only these 1 listed proposals at 90% matching “coachella”?"
+    assert not form.has_attr("hx-confirm")
+    question = soup.select_one("dialog#changes-bulk-confirm [data-bulk-confirm-question]")
+    assert question is not None
+    assert " ".join(question.get_text().split()) == "Approve only these 1 listed proposals at 90% matching “coachella”?"
     assert parse_qs(urlsplit(str(form["hx-patch"])).query)["q"] == ["coachella"]
     # The selected scope too: a selected non-matching row is not offered.
     selected = (

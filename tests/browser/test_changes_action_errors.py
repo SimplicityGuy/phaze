@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from tests.browser.conftest import BROWSER_OPERATOR_PASSWORD
-from tests.browser.helpers import open_bulk_panel, open_shell
+from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell
 
 
 pytestmark = pytest.mark.browser
@@ -267,8 +267,8 @@ async def test_bulk_approve_with_a_500_says_how_it_is_not_known(page: Page, seed
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 99%", exact=False).wait_for()
     await page.route(lambda url: urlsplit(url).path == "/proposals/bulk", lambda route: route.fulfill(status=500, body="boom"))
-    page.once("dialog", lambda dialog: dialog.accept())
     await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+    await confirm_bulk_approval(page)
     box = page.locator("[data-action-failure]")
     await box.wait_for(state="visible")
     text = await box.inner_text()

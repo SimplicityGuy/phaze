@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from tests.browser.helpers import open_bulk_panel, open_shell, swap_settles
+from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -94,9 +94,9 @@ async def test_both_rail_counts_follow_approve_reject_undo_and_bulk_approve_toge
             await page.click(f"{first} [data-review-action=undo]")
 
     async def bulk() -> None:
-        page.once("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
         async with swap_settles(page):
-            await page.click("#changes-approval-preview button[type=submit]")
+            await page.click("#changes-approval-preview [data-bulk-approve]")
+            await confirm_bulk_approval(page)
 
     delays = {
         "approve": await _act(page, [3, 0], [2, 1], approve),

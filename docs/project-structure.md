@@ -25,7 +25,7 @@ a module makes the inventory fail until this page is reconciled.
 | `models/` | 35 | SQLAlchemy application schema, including companion acquisition attempts, resumable import progress and the remote transport ledger, plus the list of database-only objects `alembic check` skips |
 | `routers/` | 70 | FastAPI UI, public, and internal-agent endpoints, and the operator login page; includes `pipeline/` and `shell/` packages |
 | `schemas/` | 31 | Pydantic wire contracts; agent payloads remain ORM-free |
-| `services/` | 176 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
+| `services/` | 177 | Business rules and infrastructure adapters, including bounded companion acquisition/import, companion detail/view projection, the remote transport effect and the operator-triggered remote lookup; includes `backends/` and `pipeline/` packages |
 | `tasks/` | 54 | SAQ controller/agent jobs, periodic junk-review observations, and shared queue policy |
 | `telemetry/` | 12 | OpenTelemetry bootstrap, producer identity, and HTTP, DB, SAQ, and pipeline instrumentation |
 | `utils/` | 2 | Dependency-light general helpers |
@@ -60,7 +60,7 @@ and validation tools, and `tests/` is organized into the buckets documented in
 | Queue policy | `tasks/_shared/queue_factory.py`, `queue_defaults.py`, `deterministic_key.py`, `stage_control.py`, `resilient_queue.py`; `live_worker.py` makes SAQ worker concurrency live-resizable |
 | Settings | `config.py` is the public facade over `config_base.py`, `config_control.py`, `config_agent.py`, and the existing settings-policy collaborators |
 | Proposal generation | `services/proposal.py` is the stable facade over context, parsing, provider, and persistence modules |
-| Review workspaces | `services/review.py` is the stable facade over changes, cue, dedupe, and tag-write read models; `services/dedupe_wording.py` holds the Duplicates page's words for what resolving does; `services/proposal_review_again.py` sends a failed rename back to review and reads what its earlier attempts left |
+| Review workspaces | `services/review.py` is the stable facade over changes, cue, dedupe, and tag-write read models; `services/dedupe_wording.py` holds the Duplicates page's words for what resolving does; `services/proposal_review_again.py` sends a failed rename back to review and reads what its earlier attempts left; `services/folder_approval.py` lists one folder for Approve this folder and approves exactly that signed list |
 | Approved execution | `tasks/execution.py` orchestrates SAQ and reporting; `tasks/execution_filesystem.py` owns guarded local moves |
 | Recovery orchestration | `tasks/reenqueue.py` is the facade over recovery backfill, policy, queries, and replay modules |
 | Cloud reconciliation | `tasks/reconcile_cloud_jobs.py` owns transitions and effects; `tasks/cloud_reconcile_observation.py` owns observation and classification |

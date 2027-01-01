@@ -213,6 +213,8 @@ Only **terminal** scans (`completed` / `failed`) are deletable; the delete runs 
 | PATCH  | `/proposals/{proposal_id}/edit`        | Save a pending proposal's new filename and destination folder in one write (`proposed_filename`, `proposed_path` relative to the scan root, empty = rename in place, and the loaded `expected_updated_at`; a row changed since is refused) |
 | POST   | `/proposals/bulk/preview`     | Show the exact eligible selection; changes nothing and dispatches nothing |
 | PATCH  | `/proposals/bulk/undo`        | Undo only unchanged approved versions; executed or edited rows stay as they are |
+| GET    | `/proposals/folder/preview`   | The Approve this folder dialog for one folder (`folder` = the heading's digest): every pending file under the search, with its full new path; changes nothing |
+| PATCH  | `/proposals/folder/approve`   | Approve exactly the files that dialog listed (a signed `manifest`), whatever their confidence; queues nothing (see docs/design/0008-changes-review-approval-boundary.md) |
 | PATCH  | `/proposals/bulk`             | Bulk approve/reject — the live Changes Review bulk path (`action=approve_eligible\|reject` over selected `review_tokens`) |
 
 > **Removed:** `PATCH /proposals/bulk-approve-high-confidence`. The
