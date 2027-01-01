@@ -99,7 +99,8 @@ async def test_an_empty_folder_saves_a_rename_in_place(page: Any, seed: Any) -> 
     await folder.fill("")
     async with swap_settles(page):
         await row.get_by_role("button", name="SAVE EDIT", exact=True).click()
-    await row.get_by_text("the file will be renamed in its current directory", exact=False).wait_for(state="visible")
+    # phaze-jep00 (review R2 F10): a rename in place is said by the folder line, not by a warning.
+    await row.locator("[data-row-folders]").get_by_text("(same folder)").wait_for(state="visible")
 
 
 async def test_saving_one_row_while_another_is_open_sends_only_that_rows_inputs(page: Any, seed: Any) -> None:

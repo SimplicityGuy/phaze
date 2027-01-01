@@ -52,8 +52,6 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     expected = await baseline_review.get_changes_review_page(session, status="not-a-status", page=99, page_size=1)
     actual = await review.get_changes_review_page(session, status="not-a-status", page=99, page_size=1)
 
-    # phaze-vssr1: the additive warning channel excludes generated confidence copy only.
-    assert actual.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
     # phaze-vecbf: the additive violations channel is empty for these valid destinations.
     assert all(row["violations"] == [] for row in actual.rows)
     # phaze-lolyg: no seeded file is set aside, so the additive set-aside note is None on every row.
@@ -66,7 +64,6 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
             for key, value in row.items()
             if key
             not in {
-                "other_warnings",
                 "violations",
                 "set_aside",
                 "reason",
@@ -77,6 +74,8 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
                 "moved_to",
                 "attempt_notice",
                 "move_edit",
+                "current_folder",  # phaze-jep00: the folder line and the facts phaze read, both additive
+                "evidence",
             }
         }
         for row in actual.rows
@@ -87,17 +86,15 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert (actual.stats.blocked, actual.stats.rejected) == tuple(expected.stats)[3:]
     # phaze-lolyg: the stats' set_aside field is additive and zero here (no seeded copy is set aside).
     assert actual.stats.set_aside == 0, actual.stats
-    assert actual._replace(rows=original_rows, stats=None) == expected._replace(stats=None)
+    # phaze-jep00: the rows' warning sentences had no reader left (the row shows confidence and "(same folder)" itself).
+    expected_rows = [{key: value for key, value in row.items() if key != "warnings"} for row in expected.rows]
+    assert actual._replace(rows=original_rows, stats=None) == expected._replace(rows=expected_rows, stats=None)
     assert actual.pagination.page == 2
     assert actual.rows[0]["id"] == low.id
     absent_page = await review.get_changes_review_page(session, status="needs_review", page=1, page_size=1)
     assert absent_page.rows[0]["id"] == absent.id
     # phaze-5xnfk: the reason is its own field ("Why"), never a warning.
-    assert absent_page.rows[0]["other_warnings"] == ["No destination change; the file will be renamed in its current directory."]
-    assert absent_page.rows[0]["warnings"] == [
-        "Confidence unavailable; individual review required.",
-        "No destination change; the file will be renamed in its current directory.",
-    ]
+    assert "warnings" not in absent_page.rows[0] and "other_warnings" not in absent_page.rows[0]
     assert absent_page.rows[0]["reason"] == "Operator-visible reason."
 
 

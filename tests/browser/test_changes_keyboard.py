@@ -15,6 +15,13 @@ from tests.browser.helpers import open_shell, swap_settles
 pytestmark = pytest.mark.browser
 
 
+async def sent_values(page: Any, row_id: str, button: Any) -> dict[str, Any]:
+    """What htmx sends with a row button: the row's hx-vals (its version, phaze-jep00) under the button's own."""
+    row = await page.locator(f"#{row_id}").get_attribute("hx-vals")
+    own = await button.get_attribute("hx-vals")
+    return {**json.loads(row or "{}"), **json.loads(own or "{}")}
+
+
 async def focused(page: Any, row_id: str) -> None:
     await page.wait_for_function("id => document.activeElement.id === id && document.getElementById(id).dataset.reviewFocused === 'true'", arg=row_id)
 
@@ -43,7 +50,7 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         assert not writes
         for key, row_id, action, next_row in [("a", first, "approve", second), ("r", second, "reject", third)]:
             button = page.locator(f"#{row_id} [data-review-action={action}]")
-            values = json.loads(await button.get_attribute("hx-vals"))
+            values = await sent_values(page, row_id, button)
             url = await button.get_attribute("hx-patch")
             async with swap_settles(page):
                 await page.keyboard.press(key)
@@ -55,7 +62,7 @@ async def test_native_triage_keys_use_row_routes_tokens_and_advance(page_at: Any
         await focused(page, first)
         # phaze-mhys1: Z undoes the LAST decision (the rejection of the second row), not the focused row, and focus stays put.
         undo = page.locator(f"#{second} [data-review-action=undo]")
-        values = json.loads(await undo.get_attribute("hx-vals"))
+        values = await sent_values(page, second, undo)
         url = await undo.get_attribute("hx-patch")
         async with swap_settles(page):
             await page.keyboard.press("z")

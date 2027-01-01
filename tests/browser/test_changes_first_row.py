@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.browser
 
 _VIEWPORT_HEIGHT = {"desktop": 900, "phone": 844}
-_FIRST_NAME = "[data-review-row] [title]"
+# phaze-jep00: the file's name is the row's first line; it wraps rather than being cut, so it carries no title= now.
+_FIRST_NAME = '[data-review-row] [data-diff-side="before"]'
 
 
 async def _first_name_bottom(page: Any) -> float:

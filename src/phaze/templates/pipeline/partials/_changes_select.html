@@ -6,9 +6,11 @@
    that renders disabled drops its row from `selected`, so a row just approved, rejected or blocked can never ride
    along in a later bulk submit or selected preview.
 
+   The row id is read back from the checkbox's own id (`changes-select-<pid>`) by the list's isSelected / toggleRow /
+   dropRow (phaze-jep00: a row repeated its id in three bindings).
+
    Context: pid, review_token, selectable, filename, oob. #}
 <input type="checkbox" id="changes-select-{{ pid }}" value="{{ review_token }}" name="review_tokens"{% if oob %} hx-swap-oob="true"{% endif %}
-       :checked="selected.includes('{{ pid }}')" @change="$event.target.checked ? selected.push('{{ pid }}') : selected = selected.filter(id => id !== '{{ pid }}'); sync()"
-       {% if not selectable %}disabled x-init="selected = selected.filter(id => id !== '{{ pid }}')"{% endif %}
+       :checked="isSelected($el)" @change="toggleRow($el)"{% if not selectable %} disabled x-init="dropRow($el)"{% endif %}
        class="mt-1 rounded border-gray-300 focus:ring-2 focus:ring-blue-500 disabled:opacity-40 dark:border-phaze-border"
        aria-label="Select {{ filename }}" aria-describedby="changes-eligibility-{{ pid }}">

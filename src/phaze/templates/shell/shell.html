@@ -28,6 +28,7 @@
             window.addEventListener('load', function () {
                 if (typeof window.htmx === 'undefined') window.phazeAssetFailed('htmx');
                 if (typeof window.Alpine === 'undefined') window.phazeAssetFailed('Alpine.js');
+                if (typeof window.phazeReviewRow === 'undefined') window.phazeAssetFailed('Changes Review rows');
             });
         })();
     </script>
@@ -71,6 +72,9 @@
     <script src="{{ static_url('js/format_count.js') }}"></script>
     <script defer src="{{ static_url('js/local_time.js') }}"></script>
     <script defer src="{{ static_url('js/analysis_timeline.js') }}"></script>
+    {# phaze-jep00: the Changes Review row component (Alpine.data('reviewRow')). Deferred and BEFORE Alpine core, so it registers on
+       alpine:init before any row initialises; a failed load names itself in the asset-load notice. #}
+    <script defer src="{{ static_url('js/review_row.js') }}" onerror="phazeAssetFailed('Changes Review rows')"></script>
 
     {# HTMX SSE extension #}
     <script src="{{ static_url('vendor/htmx-ext-sse-2.2.4.js') }}" onerror="phazeAssetFailed('htmx live-update extension')"></script>

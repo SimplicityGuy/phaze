@@ -69,11 +69,12 @@ from phaze.services.proposal_review_again import (
 )
 from phaze.services.review_changes import (
     COLLISION_CONFLICT_MESSAGE,
-    _changes_review_warnings,
     agent_scan_roots,
     attempt_context,
+    current_folder,
     destination_violation_messages,
     extension_change_for,
+    proposal_evidence,
     proposal_reason,
     scan_root_text,
     set_aside_note,
@@ -242,10 +243,7 @@ def _diff_facet_fields(
         # so a row swap names the scan root exactly as the page did.
         destination = display_destination(file_record.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
         extra_context = {
-            "diff_label": "Filename",
-            "secondary_label": "Destination",
-            "secondary_before": file_record.current_path,
-            "secondary_after": destination,
+            "destination": destination,
         }
     return before, after, edit_facet, extra_context
 
@@ -293,22 +291,19 @@ def _diff_row_context(
         "edit_root": scan_root_text(proposal, scan_roots),
         "row_state": row_state,
         "confidence": proposal.confidence,
-        "warnings": _changes_review_warnings(proposal, threshold=threshold),
         "reason": proposal_reason(proposal),
+        # phaze-jep00: the row's facts, its file's record, the folder it is in now and the version token, as the page renders them.
+        "evidence": proposal_evidence(proposal),
+        "file_id": file_record.id,
+        "current_folder": current_folder(proposal),
+        "review_token": f"{pid}|{proposal.updated_at.isoformat()}|{proposal_review_digest(proposal)}",
+        "bulk_threshold": threshold,
+        "bulk_collision": None,
         "extension_change": extension_change_for(proposal),
         # phaze-vecbf: a row breaking a name or folder rule shows why and offers Edit, not Approve.
         "violations": violations,
         "bulk_invalid": bool(violations),
         "show_approve": not violations,
-        "eligibility_reason": (
-            "Excluded: the proposed name or folder breaks a rule; edit it before approving."
-            if violations and ProposalStatus(proposal.status) == ProposalStatus.PENDING
-            else "Eligible for selected bulk approval."
-            if ProposalStatus(proposal.status) == ProposalStatus.PENDING
-            and proposal.confidence is not None
-            and proposal.confidence >= threshold / 100
-            else f"Individual approval only: confidence is below {threshold}% or unavailable, or this decision is already resolved."
-        ),
         # phaze-exivg: the optimistic-concurrency token the APPROVE button round-trips back via
         # hx-vals. Always the row's LIVE updated_at at render time -- after an undo/edit/re-propose
         # the next render of this same partial carries the row's NEW value, so a stale button never
@@ -369,10 +364,7 @@ async def _diff_row_response(
         context["show_approve"] = False
     template = "pipeline/partials/_diff_row.html"
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
-        context["live_bulk_eligibility"] = True
         context["bulk_collision"] = collides  # None: a swap that gathered no population collision proof.
-        context["bulk_threshold"] = threshold
-        context["warnings"] = _changes_review_warnings(proposal, threshold=threshold, include_confidence=False)
         # phaze-3n885: the row's bulk-selection checkbox sits beside the row, outside this swap, so it comes along out of
         # band with the row's new review token and the page render's own rule for whether it can be selected.
         template = "pipeline/partials/_changes_row_response.html"
