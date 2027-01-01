@@ -48,6 +48,7 @@ from phaze.services.execution_preflight import get_execution_preflight
 from phaze.services.junk_review_page import GROUP_PAGE_SIZE as JUNK_GROUP_PAGE_SIZE, count_open_groups, list_open_groups
 from phaze.services.pagination import DEFAULT_PAGE_SIZE, clamp_page, clamp_page_size
 from phaze.services.pipeline import (
+    MAX_NAME_FILTER_LENGTH,
     ORPHANED_BUCKET,
     analyze_lanes_content_hash,
     count_proposal_pending_files,
@@ -58,8 +59,9 @@ from phaze.services.pipeline import (
     get_metadata_status_snapshot,
     get_stage_activity_snapshot,
     get_stage_progress,
+    normalize_name_filter,
 )
-from phaze.services.pipeline.review_counts import note_review_pending
+from phaze.services.pipeline.review_counts import note_execute_ready, note_review_pending, read_live_execute_ready
 from phaze.services.proposal_context import SENT_FIELD_GROUPS, llm_provider_name
 from phaze.services.proposal_queries import (
     CHANGES_SEARCH_MAX_LENGTH,
@@ -460,9 +462,25 @@ async def build_changes_counts_context(request: Request, session: AsyncSession) 
     proposal_stats, corpus_stats = await _changes_stats_pair(session, view.q)
     tag_page = await get_tagwrite_review_page(session)
     counts = combine_changes_counts(proposal_stats, tag_page, view.status, search=view.q, corpus_stats=corpus_stats)
+    # phaze-z4o10: the same decision moves a proposal in or out of Execute's ready set, so the rail's other count is read live too.
+    # Both are read BEFORE either is written to the cache, with no await between the two writes, so the 5 s poll can never
+    # hand the page one count from after the decision and the other from before it.
+    execute_ready: int | None
+    try:
+        execute_ready = await read_live_execute_ready(session)
+    except Exception:
+        logger.warning("changes counts: the Execute ready count could not be read", exc_info=True)
+        execute_ready = None
     if counts.review_pending is not None:
         note_review_pending(counts.review_pending)
-    context: dict[str, Any] = {"changes_counts": counts, "changes_subcount": changes_subcount_text(counts), "changes_tabs": CHANGES_TABS}
+    if execute_ready is not None:
+        note_execute_ready(execute_ready)
+    context: dict[str, Any] = {
+        "execute_ready": execute_ready,
+        "changes_counts": counts,
+        "changes_subcount": changes_subcount_text(counts),
+        "changes_tabs": CHANGES_TABS,
+    }
     # phaze-0dt94: a heading's count and the file view's notice are live too, out of band, never the rows. The folder
     # digests (not names) come from the page; the file id is the one in the URL.
     file_raw = changes_file_param(request)
@@ -645,6 +663,8 @@ async def _files_stage_context(request: Request, session: AsyncSession, stage: s
     active_scope = request.query_params.get("scope")
     if active_scope not in (None, "media"):
         raise HTTPException(status_code=422, detail="Unknown file scope")
+    raw_name = request.query_params.get("name")
+    active_name = normalize_name_filter(raw_name)
     files_sort_state = FILES_SORT.resolve(
         sort=request.query_params.get("sort"),
         order=request.query_params.get("order"),
@@ -653,10 +673,18 @@ async def _files_stage_context(request: Request, session: AsyncSession, stage: s
             "stage": active_stage.value if active_stage is not None else None,
             "bucket": active_bucket,
             "scope": active_scope,
+            "name": active_name,
         },
     )
     files_page = await get_files_page(
-        session, page=page, page_size=page_size, stage=active_stage, bucket=active_bucket, sort=files_sort_state, media_only=active_scope == "media"
+        session,
+        page=page,
+        page_size=page_size,
+        stage=active_stage,
+        bucket=active_bucket,
+        sort=files_sort_state,
+        media_only=active_scope == "media",
+        name=active_name,
     )
     # phaze-t0b8: files_workspace.html now composes _workspace_scaffold.html like every other
     # STAGE_PARTIALS host, which both supplies the <h1 tabindex="-1"> focus target this stage was
@@ -668,6 +696,8 @@ async def _files_stage_context(request: Request, session: AsyncSession, stage: s
         "active_stage": active_stage.value if active_stage is not None else None,
         "active_bucket": active_bucket,
         "active_scope": active_scope,
+        "active_name": active_name,
+        "name_text": raw_name[:MAX_NAME_FILTER_LENGTH] if raw_name else None,
         "sort": files_sort_state,
         "stage": stage,
         "stage_partial": _stage_partial(stage),

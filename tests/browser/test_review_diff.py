@@ -35,7 +35,9 @@ async def test_paired_review_rows_mark_changes_confidence_and_preserve_keyboard_
         assert "line-through" not in await old.evaluate("node => getComputedStyle(node).textDecorationLine"), "the old name stays readable"
         assert "underline" in await old.locator("[data-diff-changed]").evaluate("node => getComputedStyle(node).textDecorationLine")
         assert "underline" in await new.locator("ins").evaluate("node => getComputedStyle(node).textDecorationLine")
-        assert await row.locator('code[data-diff-side="after"]').count() == 2, "Destination must use the same marked diff"
+        # phaze-jep00: the name is the one marked diff; the destination is its own line, the full new path, unmarked and whole.
+        assert await row.locator('code[data-diff-side="after"]').count() == 1
+        assert (await row.locator("[data-row-destination]").inner_text()).endswith("/new-song.mp3")
         meter = row.get_by_role("meter", name="Confidence")
         assert await meter.get_attribute("value") == "88"
         assert await meter.get_attribute("aria-valuetext") == "88% confidence"

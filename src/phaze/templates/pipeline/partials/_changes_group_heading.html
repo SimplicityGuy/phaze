@@ -1,3 +1,4 @@
+{% import "ui/primitives.html" as ui %}
 {# phaze-0dt94: one folder's heading in the grouped list. A real <h3> (under the list's <h2>), so a screen reader can jump
    from folder to folder. It is NOT a [data-review-row], so J/K, A, S and Z never land on it.
    `head` is stage_context._group_heads. The label is the folder as the rows show it (root + folder), escaped by Jinja; a
@@ -5,9 +6,23 @@
    are two headings: stored data is not normalized here.
    The count is the WHOLE folder under the current tab and search. Its span is refreshed out of band by the live counts
    (_changes_counts.html) by `data-group-digest`, a short hash of the folder: the name is never put in a URL.
-   A count that reaches 0 while the rows are still on screen reads "0 decisions", as the tab chips do. #}
-<h3 id="changes-group-{{ head.digest }}" data-changes-group data-group-digest="{{ head.digest }}" class="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-gray-200 bg-gray-50 px-4 py-2 text-sm font-semibold dark:border-phaze-border dark:bg-white/[0.03]">
+   A count that reaches 0 while the rows are still on screen reads "0 decisions", as the tab chips do.
+   phaze-5wxqa: on Needs Review and All, a real folder (not the rename-in-place group) has "Approve this folder" beside
+   its heading, outside the <h3> so the heading's name stays the folder. It reads the dialog (GET, by digest: the name is
+   never in a URL) into #changes-folder-approval, outside the rows; nothing is approved until the dialog's own button. #}
+{% set _folder_action = head.key and not changes_file and changes_view.status in ("needs_review", "all") %}
+{% if _folder_action %}<div data-changes-group-bar class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-gray-200 bg-gray-50 pr-4 dark:border-phaze-border dark:bg-white/[0.03]">{% endif %}
+<h3 id="changes-group-{{ head.digest }}" data-changes-group data-group-digest="{{ head.digest }}" class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2 text-sm font-semibold{% if not _folder_action %} border-b border-gray-200 bg-gray-50 dark:border-phaze-border dark:bg-white/[0.03]{% endif %}">
     <span class="min-w-0 break-all {% if head.in_place %}text-muted{% endif %}" data-group-label>{{ head.label }}</span>
     {% if head.count is not none %}<span id="changes-group-count-{{ head.digest }}" data-group-count class="text-xs font-normal text-muted">{{ head.count | count_noun("decision") }}</span>{% endif %}
     {% if head.continued_from or head.continues %}<span data-group-split class="text-xs font-normal text-muted">{{ head.shown }} on this page{% if head.continued_from %} · continued from the previous page{% endif %}{% if head.continues %} · continues on the next page{% endif %}</span>{% endif %}
 </h3>
+{% if _folder_action %}
+    <span class="flex items-center gap-2 py-1 pl-4">
+        <button type="button" id="changes-folder-open-{{ head.digest }}" data-folder-approve hx-get="/proposals/folder/preview?{{ changes_bulk_query }}&amp;folder={{ head.digest }}" hx-target="#changes-folder-approval" hx-swap="innerHTML"
+                hx-disabled-elt="this" aria-describedby="changes-group-{{ head.digest }}" aria-haspopup="dialog"
+                hx-on::after-request="this.nextElementSibling.textContent = event.detail.successful ? '' : 'This folder could not be opened. Try again.'"
+                class="{{ ui.btn('secondary', 'sm') }}">Approve this folder</button><span role="alert" data-folder-error class="text-xs text-danger"></span>
+    </span>
+</div>
+{% endif %}

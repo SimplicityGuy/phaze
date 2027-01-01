@@ -54,8 +54,10 @@
     "GET /pipeline/tracklist-sets",
     "GET /preview/",
     "GET /proposals/",
+    "GET /proposals/folder/preview",
     "GET /proposals/review-counts",
     "GET /proposals/{proposal_id}/detail",
+    "GET /proposals/{proposal_id}/state",
     "GET /proposals/{proposal_id}/timeline",
     "GET /record/{file_id}",
     "GET /recording-discogs/{media_id}",
@@ -74,6 +76,7 @@
     "PATCH /api/internal/agent/tag-writes/{log_id}/before-snapshot",
     "PATCH /proposals/bulk",
     "PATCH /proposals/bulk/undo",
+    "PATCH /proposals/folder/approve",
     "PATCH /proposals/{proposal_id}/approve",
     "PATCH /proposals/{proposal_id}/edit",
     "PATCH /proposals/{proposal_id}/reject",
@@ -1711,17 +1714,17 @@
       [
         "a",
         "files-filter-failed",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=failed&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=failed&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "a",
         "files-filter-in_flight",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=in_flight&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=in_flight&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "a",
         "files-filter-skipped",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=skipped&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=skipped&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "button",
@@ -1736,12 +1739,17 @@
       [
         "form",
         "status-filter-bar",
-        "{\"hx-get\": \"/s/files\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"change\"}"
+        "{\"hx-get\": \"/s/files\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"change[target.name!='name'], submit\"}"
       ],
       [
         "input",
         "",
         "{\"hx-get\": \"/search/\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#cmdk-results\", \"hx-trigger\": \"load, input changed delay:200ms\"}"
+      ],
+      [
+        "input",
+        "files-name-filter",
+        "{\"hx-get\": \"/s/files\", \"hx-include\": \"closest form\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"input[!isComposing] changed delay:300ms, compositionend changed delay:300ms, search\"}"
       ]
     ],
     "GET /s/junk": [
@@ -2072,12 +2080,22 @@
       [
         "button",
         "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
+      ],
+      [
+        "button",
+        "",
         "{\"hx-disabled-elt\": \"this\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\"}"
       ],
       [
         "button",
         "",
         "{\"hx-disabled-elt\": \"this\"}"
+      ],
+      [
+        "button",
+        "",
+        "{\"hx-get\": \"/proposals/0/state\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"closest [data-review-row]\"}"
       ],
       [
         "button",
@@ -2376,12 +2394,22 @@
       [
         "button",
         "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
+      ],
+      [
+        "button",
+        "",
         "{\"hx-disabled-elt\": \"this\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\"}"
       ],
       [
         "button",
         "",
         "{\"hx-disabled-elt\": \"this\"}"
+      ],
+      [
+        "button",
+        "",
+        "{\"hx-get\": \"/proposals/0/state\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"closest [data-review-row]\"}"
       ],
       [
         "button",
@@ -3017,12 +3045,22 @@
       [
         "button",
         "",
+        "{\"hx-disabled-elt\": \"this\", \"hx-include\": \"closest [data-review-row]\"}"
+      ],
+      [
+        "button",
+        "",
         "{\"hx-disabled-elt\": \"this\", \"hx-post\": \"/proposals/bulk/preview?status=needs_review&q=&page=1&page_size=25&sort=confidence&order=asc&selected=&threshold=90\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#changes-approval-preview\"}"
       ],
       [
         "button",
         "",
         "{\"hx-disabled-elt\": \"this\"}"
+      ],
+      [
+        "button",
+        "",
+        "{\"hx-get\": \"/proposals/0/state\", \"hx-swap\": \"outerHTML\", \"hx-target\": \"closest [data-review-row]\"}"
       ],
       [
         "button",

@@ -15,6 +15,7 @@ from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import TERMINAL_STATUSES, ProposalStatus, RenameProposal
 from phaze.schemas.agent_proposals import destination_display
+from phaze.services.date_convention import CONTEXT_KEY as DATE_CONVENTION_CONTEXT_KEY
 from phaze.services.destination_display import display_destination, owning_scan_root
 from phaze.services.destination_validation import source_name_of, validate_proposed_destination
 from phaze.services.proposal_persistence import LLM_MODEL_CONTEXT_KEY
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
 
     from sqlalchemy import ColumnElement, Select
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from phaze.services.destination_validation import DestinationViolation
 
 logger = structlog.get_logger(__name__)
 
@@ -255,6 +258,15 @@ async def _changes_review_stats(session: AsyncSession, search: str = "") -> Chan
     return ChangesReviewStats(all=aggregate.all, **{label: getattr(aggregate, label) for label in _CHANGES_STATUS_MAP}, set_aside=aggregate.set_aside)
 
 
+async def proposal_belongs_to_tab(session: AsyncSession, proposal_id: uuid.UUID, tab: str) -> bool:
+    """Whether ``tab`` lists this proposal now (phaze-kh2e6): the same :func:`changes_filter` the list reads, for one row.
+
+    A tab that is not one of the tabs (or ``all``) lists every row, as the list itself does.
+    """
+    stmt = _with_set_aside_marker(select(RenameProposal.id)).where(RenameProposal.id == proposal_id, *changes_filter(tab))
+    return (await session.execute(stmt)).first() is not None
+
+
 class SetAsideNote(NamedTuple):
     """Why a row is set aside: the keeper it is a copy of (None when the marker names none) and the decision it keeps."""
 
@@ -304,17 +316,6 @@ async def _group_counts(session: AsyncSession, status: str, search: str, digests
     return {row.digest: row.rows for row in (await session.execute(stmt)).all()}
 
 
-def _changes_review_warnings(proposal: RenameProposal, *, threshold: int = 90, include_confidence: bool = True) -> list[str]:
-    warnings: list[str] = []
-    if include_confidence and proposal.confidence is None:
-        warnings.append("Confidence unavailable; individual review required.")
-    elif include_confidence and proposal.confidence is not None and proposal.confidence < threshold / 100:
-        warnings.append(f"Below the {threshold}% bulk-approval threshold; individual review required.")
-    if proposal.proposed_path is None:
-        warnings.append("No destination change; the file will be renamed in its current directory.")
-    return warnings
-
-
 def proposal_reason(proposal: RenameProposal) -> str | None:
     """Why the proposer suggested this change: evidence for it, shown as "Why", never as a caution (phaze-5xnfk).
 
@@ -356,6 +357,72 @@ def attempt_context(proposal: RenameProposal, evidence: AttemptEvidence | None) 
     }
 
 
+class EvidenceFact(NamedTuple):
+    """One input phaze read or measured for a proposal, with where it came from (phaze-jep00, review R2 F3)."""
+
+    label: str
+    value: str
+    source: str
+
+
+INPUT_CONTEXT_KEY = "input_context"
+"""``context_used`` key holding exactly what phaze sent the model for this file.
+
+``store_proposals`` writes it from the per-file context ``tasks/proposal.py`` builds BEFORE the model is called
+(``build_file_context``: the file's tags and analysis; then the reviewed tracklist or release source, the Discogs match
+the operator accepted, the date read from the name, and companion text). Nothing the model returns is written into it;
+the model's own reading (``artist``, ``date``, ``event_name`` ... at the top level of ``context_used``) sits beside it
+and is never shown as evidence. It has been written with every proposal since the first proposal code (Phase 6).
+"""
+
+_SOURCE_KINDS = {"tracklist": "Tracklist", "release_metadata": "Release notes"}
+_TAG_FIELDS = ("artist", "title", "album", "year")
+
+
+def _joined(values: dict[str, Any], fields: Sequence[str]) -> str:
+    return " · ".join(f"{field} {values[field]}" for field in fields if values.get(field) not in (None, ""))
+
+
+def proposal_evidence(proposal: RenameProposal) -> tuple[EvidenceFact, ...] | None:
+    """What phaze read or measured for this proposal, each fact labelled with its source. ``None``: nothing was saved.
+
+    Read from ``context_used["input_context"]`` only (see :data:`INPUT_CONTEXT_KEY`). A row without it says no evidence
+    was saved; it never falls back to the model's values, which would present the model's output as evidence. File
+    tags are what the file says about itself, not proof, and are labelled so.
+    """
+    context = (proposal.context_used or {}).get(INPUT_CONTEXT_KEY)
+    if not isinstance(context, dict):
+        return None
+    facts: list[EvidenceFact] = []
+    tags = context.get("tags")
+    tag_text = _joined(tags, _TAG_FIELDS) if isinstance(tags, dict) else ""
+    facts.append(EvidenceFact("File tags", tag_text or "none", "what the file's own tags say, not checked" if tag_text else "no tags were read"))
+    sources = context.get("reviewed_source_evidence")
+    source_tags = context.get("reviewed_source_tags")
+    if isinstance(sources, list | tuple) and sources:
+        kinds = [_SOURCE_KINDS.get(str(item.get("kind")), "Source") for item in sources if isinstance(item, dict)] or ["Source"]
+        values = _joined(source_tags, ("artist", "title", "year")) if isinstance(source_tags, dict) else ""
+        facts.append(EvidenceFact(" and ".join(dict.fromkeys(kinds)), values or "selected", "the source you reviewed and selected"))
+    else:
+        facts.append(EvidenceFact("Tracklist", "none", "no reviewed tracklist was selected"))
+    discogs = context.get("reviewed_discogs_evidence")
+    if isinstance(discogs, dict) and discogs.get("id"):
+        text = " - ".join(str(discogs[field]) for field in ("artist", "title") if discogs.get(field))
+        if discogs.get("year"):
+            text = f"{text} ({discogs['year']})" if text else str(discogs["year"])
+        facts.append(EvidenceFact("Discogs", text or "matched", "the Discogs match you accepted"))
+    date = context.get(DATE_CONVENTION_CONTEXT_KEY)
+    if isinstance(date, dict) and date.get("date"):
+        where = "folder" if date.get("origin") == "folder" else "file"
+        if date.get("source") == "release_group_convention":
+            supporting, contradicting = date.get("supporting_count") or 0, date.get("contradicting_count") or 0
+            source = f"read from the {where} name ({date.get('raw')}), its order learned from {supporting:,} agreeing and {contradicting:,} contradicting names"
+        else:
+            source = f"read from the {where} name ({date.get('raw')})"
+        facts.append(EvidenceFact("Date", str(date["date"]), source))
+    return tuple(facts)
+
+
 async def agent_scan_roots(session: AsyncSession, agent_ids: set[str]) -> dict[str, list[str]]:
     """Each agent's configured scan roots, for naming the root a destination lands under."""
     if not agent_ids:
@@ -376,8 +443,20 @@ def scan_root_text(proposal: RenameProposal, scan_roots: Sequence[str]) -> str |
 
 
 def extension_change_for(proposal: RenameProposal) -> tuple[str, str] | None:
-    """``(old, new)`` suffixes when this proposal changes the file's extension."""
-    return extension_change(proposal.file.original_filename, proposal.proposed_filename)
+    """``(old, new)`` suffixes when this proposal changes the file's extension to an allowed spelling of it.
+
+    phaze-jep00 (review R2 F10): a change the extension rule refuses is said once, by the row's "Blocked" line, so it
+    is not also reported here.
+    """
+    change = extension_change(proposal.file.original_filename, proposal.proposed_filename)
+    if change is None or any(violation.code.startswith("filename.extension") for violation in _live_violations(proposal)):
+        return None
+    return change
+
+
+def current_folder(proposal: RenameProposal) -> str:
+    """The folder the file is in now, shown beside its new path so two files with one name stay distinguishable."""
+    return proposal.file.current_path.rpartition("/")[0] or "/"
 
 
 def destination_violation_messages(proposal: RenameProposal) -> list[str]:
@@ -387,10 +466,13 @@ def destination_violation_messages(proposal: RenameProposal) -> list[str]:
     cannot be approved, singly or in bulk, until it is edited. A terminal row is a record of what
     happened and is not judged. Needs ``proposal.file`` loaded.
     """
+    return [violation.message for violation in _live_violations(proposal)]
+
+
+def _live_violations(proposal: RenameProposal) -> Sequence[DestinationViolation]:
     if ProposalStatus(proposal.status) in TERMINAL_STATUSES:
-        return []
-    violations = validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
-    return [violation.message for violation in violations]
+        return ()
+    return validate_proposed_destination(proposal.proposed_filename, proposal.proposed_path, source_name_of(proposal.file.current_path))
 
 
 COLLISION_CONFLICT_MESSAGE = "Destination collides with another pending or approved operation; approval is blocked."
@@ -419,14 +501,14 @@ def _build_changes_review_row(
         "proposed_filename": proposal.proposed_filename,
         "proposed_path": proposal.proposed_path,
         "destination_display": destination_display_for(proposal, scan_roots),
+        "current_folder": current_folder(proposal),
+        "evidence": proposal_evidence(proposal),
         "scan_root": scan_root_text(proposal, scan_roots),
         "extension_change": extension_change_for(proposal),
         "reason": proposal_reason(proposal),
         "confidence": proposal.confidence,
         "status": review_status,
         "raw_status": proposal.status,
-        "warnings": _changes_review_warnings(proposal, threshold=threshold),
-        "other_warnings": _changes_review_warnings(proposal, threshold=threshold, include_confidence=False),
         "conflicts": conflicts,
         "violations": violations,
         "set_aside": set_aside,

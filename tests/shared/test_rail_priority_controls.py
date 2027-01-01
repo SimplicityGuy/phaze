@@ -53,7 +53,8 @@ def test_review_and_operations_counts_have_identical_formatted_accessible_labels
     assert "formatCount(" in count["x-text"]
     assert "seedKnown" in count["x-text"]
     assert count[":title"] == count[":aria-label"]
-    assert "formatCount(" in count[":title"]
+    # The label formats the count AND agrees the noun ("1 change", "2 changes"): formatCount, or countNoun which calls it.
+    assert "formatCount(" in count[":title"] or "countNoun(" in count[":title"]
     assert count.get_text(strip=True) == ("12,345 ready" if route == "apply" else "12,345")
 
 

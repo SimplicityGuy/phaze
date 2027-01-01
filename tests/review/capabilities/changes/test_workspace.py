@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from bs4 import BeautifulSoup
 import pytest
 import pytest_asyncio
 
@@ -150,18 +151,19 @@ async def test_canonical_review_discloses_destination_before_whole_proposal_appr
 
     review = (await client.get("/s/rename", headers={"HX-Request": "true"})).text
     row = review.split(f'id="rename-row-{proposal.id}"', 1)[1].split('id="rename-row-', 1)[0]
-    assert "Filename" in row and "Reviewed Name.mp3" in row
-    assert "Destination" in row and "Artist/Event/Reviewed Name.mp3" in row
+    # phaze-jep00: line 1 names the old and new file, line 2 the full new path the approval authorizes.
+    assert "data-row-names" in row and "Reviewed Name.mp3" in row
+    assert "data-row-destination" in row and "Artist/Event/Reviewed Name.mp3" in row
     assert f'hx-patch="/proposals/{proposal.id}/approve"' in row
     assert "/proposals/bulk-approve-high-confidence" not in review
 
     move_review = (await client.get("/s/move", headers={"HX-Request": "true"})).text
     move_row = move_review.split(f'id="rename-row-{proposal.id}"', 1)[1].split('id="rename-row-', 1)[0]
-    assert "Destination" in move_row and "Artist/Event/Reviewed Name.mp3" in move_row
-    assert "Filename" in move_row and "Reviewed Name.mp3" in move_row
+    assert "data-row-destination" in move_row and "Artist/Event/Reviewed Name.mp3" in move_row
+    assert "data-row-names" in move_row and "Reviewed Name.mp3" in move_row
     assert f'hx-patch="/proposals/{proposal.id}/approve"' in move_row
     assert "/proposals/bulk-approve-high-confidence" not in move_review
-    assert move_row.count("whitespace-pre-wrap break-all") == 4, "the compatibility alias renders the same complete canonical decision"
+    assert move_row == row, "the compatibility alias renders the same complete canonical decision"
 
 
 @pytest.mark.asyncio
@@ -200,7 +202,7 @@ async def test_edit_patch_targets_own_row(
     # mutation route now has exactly one response shape.
     assert f'id="rename-row-{proposal.id}"' in resp.text, "returns the targeted row"
     assert "<html" not in resp.text, "returns only the row, not a full page"
-    assert "Destination" in resp.text and "Artist/Event/Original.mp3" in resp.text, "row swaps must retain the path being authorized"
+    assert "data-row-destination" in resp.text and "Artist/Event/Original.mp3" in resp.text, "row swaps must retain the path being authorized"
     await session.refresh(proposal)
     assert proposal.proposed_filename == "Edited Name.mp3"
     assert proposal.status == ProposalStatus.PENDING.value, "edit is pre-approve -- row stays PENDING"
@@ -214,11 +216,15 @@ async def test_edit_patch_targets_own_row(
     await session.refresh(proposal)
     assert proposal.proposed_filename == "Edited Name.mp3", "rejected edits leave the row unchanged"
 
-    # The workspace SAVE EDIT targets ONLY its own row (R-6): the diff-row id + an outerHTML swap.
-    frag = await client.get("/s/rename", headers={"HX-Request": "true"})
-    assert f'hx-patch="/proposals/{proposal.id}/edit"' in frag.text
-    assert f'hx-target="#rename-row-{proposal.id}"' in frag.text
-    assert 'hx-swap="outerHTML"' in frag.text
+    # The workspace SAVE EDIT targets ONLY its own row (R-6). phaze-jep00: the row declares hx-target="this" +
+    # outerHTML once, which its buttons inherit, and SAVE EDIT (cloned in from the list's one copy) gets the row's
+    # own edit route from the row's component config.
+    soup = BeautifulSoup((await client.get("/s/rename", headers={"HX-Request": "true"})).text, "html.parser")
+    row = soup.select_one(f"#rename-row-{proposal.id}")
+    assert row is not None and row["hx-target"] == "this" and row["hx-swap"] == "outerHTML"
+    assert f'"editUrl": "/proposals/{proposal.id}/edit"' in row["x-data"]
+    controls = soup.select_one("template#review-row-edit")
+    assert controls is not None and 'hx-include="closest [data-review-row]"' in str(controls)
 
 
 @pytest.mark.asyncio
@@ -245,14 +251,16 @@ async def test_diff_row_before_after(
     rn = await client.get("/s/rename", headers={"HX-Request": "true"})
     assert rn.status_code == 200
     body = rn.text
-    assert "line-through" not in body and "rose" not in body and "emerald" in body, "the old name is plain readable text"
-    assert "grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]" in body
+    assert "line-through" not in body and "rose" not in body and "text-ok" in body, "the old name is plain readable text"
     assert "messy.mp3" in body and "Renamed.mp3" in body
     assert f'hx-patch="/proposals/{p.id}/approve"' in body
     assert f'hx-post="/proposals/{p.id}/approve"' not in body
-    assert "x-data='{ editing" in body
-    assert 'name="proposed_filename"' in body
-    assert 'name="proposed_path"' in body
+    # phaze-jep00: one registered component per row, and ONE copy of the edit controls for the whole list.
+    assert "x-data='reviewRow(" in body
+    edit = BeautifulSoup(body, "html.parser").select_one("template#review-row-edit")
+    assert edit is not None
+    assert 'name="proposed_filename"' in str(edit)
+    assert 'name="proposed_path"' in str(edit)
     assert f'id="rename-row-{p.id}"' in body
 
     mv = await client.get("/s/move", headers={"HX-Request": "true"})
@@ -286,7 +294,7 @@ async def test_diff_row_edit_island_is_js_context_safe(
     # The vulnerable single-quote-delimited JS-string pattern must be gone entirely.
     assert "val:'" not in body, "|e-in-JS breakout pattern (val:'...') must not be present"
     # The tojson-safe island delimiter is in use, and the apostrophe is unicode-escaped.
-    assert "x-data='{ editing" in body
+    assert "x-data='reviewRow(" in body
     assert "\\u0027" in body, "apostrophe must be JS-escaped by |tojson, not left raw in the attribute"
 
 

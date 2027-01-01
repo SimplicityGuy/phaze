@@ -1818,3 +1818,44 @@ purpose, is where the run actually fails.
 `combine-coverage`'s `coverage report --fail-under=<N>` equals `pyproject.toml`'s
 `[tool.coverage.report] fail_under`, so `coverage report` carrying the real floor is not something
 a future edit can quietly relax — the two sites must move together or the guard fails the build.
+
+## The browser contract job is a matrix (phaze-68agn.4)
+
+`Browser contract` in `.github/workflows/tests.yml` runs `tests/browser` plus
+`tests/shared/test_tailwind_source_parity.py` as **two parallel legs**, each with its own Postgres and
+Valkey service containers, `timeout-minutes: 20` and `fail-fast: false`. The CI job used to be one job
+and reached its own limit: main `e6dfc1bd` took 19 min 32 s (pytest 1108 s), PR 870 run 53163574194
+took 17 min 16 s (pytest 978 s), and PR 870 run 53172187785 was cancelled at 20 min with more than
+90 percent done and no failed test.
+
+**How the legs are chosen.** The `named-files` leg lists 36 test files; the `everything-else` leg runs
+`tests/browser` and the parity test with `--ignore=` for each of those 36. So a browser test file added
+later lands in exactly one leg (the second) without a matrix edit. `tests/shared/test_browser_ci_matrix.py`
+fails when a file is in no leg or in two, when a named file no longer exists, and when a leg loses
+`fail-fast: false`; it also pins that `aggregate-results` in `ci.yml` is red when the `test` workflow ends
+`failure`, `cancelled` (a job timeout) or `skipped`. `just test-browser` with no argument still runs the
+whole suite; with an argument it runs only those paths, which is how each leg calls it.
+
+**The numbers.** One complete local run on an isolated seat (`--durations=0`, 2027-01-01):
+714 passed, 4 skipped, 3 deselected in 1399 s; the per-test setup, call and teardown times sum to
+1389 s over 71 files. The two legs come out at 695 s and 694 s of summed test time by that measure
+(the split was made by longest-first assignment to the lighter leg). CI runs about 0.70 to 0.79 of the
+local time (CI pytest 978 s and 1108 s against 1399 s local), so each leg is expected at about 490 to
+550 s of pytest plus about 64 s of job overhead (main's job minus its pytest time): 9 to 10.5 minutes,
+below the 13 minute target. The slow run sets the bound: cancelled run 53172187785 was at 90 percent of the
+tests after about 1160 s of pytest, against 1288 s of local time for the same 90 percent, a ratio of about
+0.90. At that ratio a leg is 695 s x 0.90 = about 626 s of pytest, and with the 64 s job overhead (and a
+generous further minute for a slower start) about 11.5 to 12.5 minutes, still below 13. (At that ratio the
+whole suite would be about 1260 s, which is why one job cannot hold it.) That is a prediction from those
+numbers; the CI run of PR 870 decides.
+The limit stays at 20 minutes on purpose: a limit just above the expected duration would bring the same
+chance-red back.
+
+**Why 80 to 90 percent was slow.** By test count the ninth tenth of the suite took 304 s locally, against
+87 to 169 s for the others, and 220 to 295 s in CI against 55 to 122 s. Those tests are
+`test_responsive_matrix.py` (97 s: six `test_every_workspace_holds_the_layout_contract` cases of 12.6 to
+16.4 s each, every workspace at three widths and two themes), `test_seed_execute_heartbeat.py` (98 s, of
+which 95.5 s is one test, `test_execute_is_still_available_after_the_heartbeat_window_lapses`, which
+does `await asyncio.sleep(AGENT_LIVENESS_ALIVE_SECONDS + 5)`: a fixed real-time wait for the liveness
+window to lapse, not a timeout), `test_scans_and_duplicates.py` (36 s) and `test_record_page_poll.py` (22 s).
+No test was changed here; the fixed wait is the one worth looking at separately.

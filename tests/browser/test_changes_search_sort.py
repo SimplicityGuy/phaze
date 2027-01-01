@@ -55,6 +55,10 @@ async def test_search_sort_page_and_size_live_in_the_url_and_come_back_on_reload
     async with page_at(viewport=viewport) as page:
         await open_shell(page, "/s/rename?status=needs_review")
         await _no_page_scroll(page)
+        if viewport == "phone":  # phaze-5wxqa: on a phone the search sits behind one button, open once a search is active
+            tools = page.get_by_role("button", name="Search, sort and bulk", exact=True)
+            assert await tools.get_attribute("aria-expanded") == "false"
+            await tools.click()
 
         await page.locator("#changes-search").fill("coachella")
         async with swap_settles(page):
@@ -152,5 +156,5 @@ async def test_the_bulk_panel_says_which_search_it_is_limited_to(page: Any, seed
     assert (await heading.inner_text()).strip() == "3 eligible at 90% matching “coachella”"
     listed = await page.locator("#changes-approval-preview [data-preview-proposal]").evaluate_all("els => els.map(el => el.dataset.previewProposal)")
     assert len(listed) == 3 and str(other.id) not in listed
-    form = page.locator("#changes-approval-preview form[hx-confirm]")
-    assert await form.get_attribute("hx-confirm") == "Approve only these 3 listed proposals at 90% matching “coachella”?"
+    question = page.locator("#changes-approval-preview [data-bulk-confirm-question]")
+    assert (await question.text_content() or "").strip() == "Approve only these 3 listed proposals at 90% matching “coachella”?"

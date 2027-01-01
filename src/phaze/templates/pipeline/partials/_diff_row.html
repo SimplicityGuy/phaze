@@ -1,327 +1,192 @@
-{# Phase 60 (60-02, REVIEW-01 / D-06): the ONE shared before->after diff row.
+{# The ONE shared Changes Review row (Phase 60 REVIEW-01 / D-06; ADR-0008 (changes review approval boundary)).
 
-   ONE partial, parameterized by facet vars the caller passes. It was written for the separate
-   Rename/Path (proposed_filename facet) and Move-files (proposed_path facet) diff workspaces over
-   the SAME RenameProposal source (D-06 LOCKED), plus the Tag-write workspace (Plan 60-03).
-   phaze-tzy6s.11 / ADR-0008 (changes review approval boundary) deleted all three of those workspaces and consolidated them into
-   Changes Review, so the parameterization now serves ONE caller with two sections:
-   pipeline/partials/_changes_list.html, at :69 (Filename + Destination) and :120 (Tag Changes).
+   Two callers, both in pipeline/partials/_changes_list.html: proposal rows ("rename-row", routed by
+   routers/proposals.py) and tag-write rows ("tagwrite-row", routed by routers/tags.py). The row actions' answers
+   render this same partial for the row they target.
 
-   Context contract (all caller-supplied):
-     * row_id_prefix  -- stable id stem. The row id is `{row_id_prefix}-{pid}`; every in-row control
-                         hx-targets THIS id only (R-6). Two prefixes are LIVE, and they are the two
-                         _changes_list.html passes: "rename-row" (:69, routed by routers/proposals.py)
-                         and "tagwrite-row" (:120, routed by routers/tags.py). "move-row" lost its
-                         renderer with move_workspace.html and "tag-row" was never rendered by
-                         anything -- do not reintroduce either as an example. phaze-7tiqp dropped
-                         both from routers/proposals.py's _V7_ROW_FACETS, which now carries only the
-                         one live stem.
-     * pid            -- the proposal (or file) id.
-     * file           -- display name (truncating first line) and its `title=` tooltip. The
-                         phaze-ogcrr decision is to derive both from this one value: all four live
-                         bindings passed the filename to the former separate tooltip slot, so keeping
-                         a second slot only made an omitted binding silently render `title=""`.
-                         This preserves the operator's 2026-08-25 decision that tooltips contain only
-                         the filename because `current_path` may be too long, and makes divergence
-                         structurally impossible. A path belongs in the Destination facet below,
-                         never here.
-     * before / after -- the current (struck rose) and proposed (emerald) values.
-     * diff_label     -- optional visible label for the primary before/after facet.
-     * secondary_label / secondary_before / secondary_after -- optional read-only second facet.
-                         Used by canonical Rename/Path Review because approving either field
-                         authorizes the whole proposal, including its destination.
-     * approve_url / reject_url / undo_url / edit_url -- the VERIFIED routes (rename/move = PATCH).
-     * approve_method -- the APPROVE verb, templated so a later facet (Tag, Plan 60-03) can pass
-                         "post" WITHOUT editing this literal; rename/move leave it defaulted to patch.
-     * undo_method    -- the UNDO verb, templated in BOTH the pending and the approved/lifecycle
-                         branch (phaze-ldaq) so the tag facet's POST-only /tags/{id}/undo route
-                         works from either row state; rename/move pass none and stay defaulted patch.
-     * edit_filename / edit_folder / edit_root -- (phaze-ijym2) what EDIT prefills: the proposed name, the
-                         RELATIVE proposed folder ("" for a rename in place) and the scan root it is
-                         relative to, shown as fixed text (None when no root contains the file). SAVE EDIT
-                         sends both inputs and this render's updated_at in one request; an empty folder
-                         is stored as NULL. A caller that passes no edit_folder (the Tag facet) gets no
-                         folder input.
-     * row_state      -- "pending" (default) shows Approve/Edit/Reject; "approved"/"applied" show the
-                         emerald lifecycle word + a neutral UNDO (Pattern 6); "executing"
-                         (phaze-jm3z5) and "queued" show a neutral word and no UNDO. get_pending_proposal_rows
-                         returns only PENDING rows, so the workspaces render the pending branch.
-                         (phaze-7tiqp removed the `oob` parameter this partial used to accept. Its
-                         one producer was the bulk-approve-high-confidence response, which marked
-                         each row `hx-swap-oob="true"` because its primary swap target was a status
-                         div elsewhere; that route and its two host workspaces are retired. Every
-                         remaining response swaps the row it targeted, so a row is never an
-                         out-of-band fragment -- which is also what R-2 below requires.)
-     * updated_at     -- (phaze-exivg, optional) this render's RenameProposal.updated_at, round-tripped
-                         by the APPROVE button as an optimistic-concurrency token (hx-vals
-                         expected_updated_at) so /proposals/{id}/approve can refuse a row a concurrent
-                         store_proposals upsert rewrote after this partial rendered. Undefined/None
-                         (the Tag facet, whose approve_url is unrelated) renders an empty token, which
-                         the route treats as "no guard" -- byte-identical to every pre-phaze-exivg caller.
-     * profile        -- (phaze-x1qr3.9, optional) the row's file's ``SetProfile`` (or ``None``/
-                         undefined). Undefined/falsy renders the filename cell BYTE-IDENTICAL to a
-                         caller that never mentions this key (no placeholder strip) -- both
-                         ``_changes_list.html`` bindings pass it (``p.set_profile`` / ``f.set_profile``,
-                         both eager-loaded, never a per-row query); the single-row swap responses in
-                         ``routers/proposals.py`` and ``routers/tags.py`` do not pass it, so an
-                         approve/undo/edit swap degrades to no glyph rather than an N+1 fetch.
-                         Renders through the SAME ``ui/primitives.html`` ``set_glyph`` macro every
-                         other glyph surface uses, at the row-scale 10px (``h-2.5``) height.
+   phaze-jep00 (review R2 F2, F3, F10, F12; R1 F11): a proposal row reads in three lines --
+     1. the old name -> the new name (the old name once; changed words marked only when part of the name is kept,
+        services/review_diff.changed_segments);
+     2. the folder the file is in now -> the FULL new path. Never truncated: approving authorizes exactly that path,
+        and the old folder tells two files with one name apart;
+     3. what phaze read for the proposal, each fact with its source (services/review_changes.proposal_evidence), the
+        model's reason labelled as the model's, and a File record button (the record:open dock).
+   Each caution shows once. The confidence caution is a short phrase in the confidence line, on every row but an
+   executed one (an approved or executing row can still be undone). The full bulk cue is read to a screen reader by
+   the selection checkbox (aria-describedby="changes-eligibility-<id>"), not shown. The behaviour is one registered
+   Alpine component, reviewRow (static/js/review_row.js); a row passes only its own values.
 
-   Trust boundary: every before/after/file cell is autoescaped by Jinja and is NEVER rendered raw or
-   unescaped -- DB-sourced filenames/paths cross into rendered HTML (T-60-XSS). Colour is a static
-   caller class string, not user data. Row-body click is UNBOUND (R-1 -- record is Phase 61); only the
-   in-row controls are live. Rename/Move controls all use the PATCH verb (no POST); the row starts no
-   second poll and is never an out-of-band swap target (R-2 counts-only -- the chrome poll must never
-   re-render this subtree, so an in-progress inline edit is never clobbered).
+   Context contract (caller-supplied):
+     * row_id_prefix   -- "rename-row" or "tagwrite-row". The row id is `{row_id_prefix}-{pid}`; every in-row control
+                          hx-targets THIS id only (R-6). "move-row" and "tag-row" have no renderer; do not reintroduce them.
+     * pid             -- the proposal (or, for a tag row, the file) id.
+     * file            -- the file's name. A tag row shows it as its title; a proposal row's old name IS `before`, so
+                          it is not printed twice (it stays in data-review-file and the title tooltip, which hold only
+                          the filename: the operator's 2026-08-25 decision, current_path may be too long).
+     * before / after  -- the two values compared (names for a proposal row, tag summaries for a tag row).
+     * diff_label      -- optional visible label over a tag row's before/after.
+     * current_folder / destination / file_id / evidence / review_token -- proposal rows: the folder now, the full new
+                          path, the file (record link), the facts phaze read (None: none were saved) and the row's
+                          `id|updated_at|digest` token (data-review-token, for a row-level action that needs the
+                          version the operator saw).
+     * approve_url / reject_url / undo_url / edit_url, approve_method / undo_method (default patch; the tag facet posts).
+     * edit_filename / edit_folder / edit_root -- (phaze-ijym2) what Edit is prefilled with: the name, the folder
+                          RELATIVE to the scan root (empty: rename in place) and that root, shown as fixed text.
+     * row_state       -- "pending" (default) shows Approve/Edit/Reject; "approved"/"applied"/"rejected" a status word
+                          and UNDO; "executing"/"queued" a neutral word and no UNDO; "set_aside" (phaze-lolyg) no control;
+                          "executed"/"failed"/"blocked" their words (failed may offer Review again, phaze-gj5rw).
+     * updated_at / content_digest -- (phaze-exivg) the optimistic-concurrency token the buttons round-trip.
+     * confidence, bulk_threshold, bulk_collision, bulk_invalid -- the inputs of the bulk cue (proposal rows).
+     * reason, extension_change, violations, conflicts, set_aside, last_failure, attempt_notice -- the row's notes.
+     * warnings / consequences -- tag rows only.
+     * profile         -- (phaze-x1qr3.9, optional) the file's SetProfile glyph; a row swap does not pass it.
+     * focus_row       -- focus the row once it is in the page (a swap whose pressed button is gone).
+
+   Trust boundary: every value is autoescaped by Jinja, never rendered raw (T-60-XSS); the component config is
+   `tojson`, which escapes < > & and ', so it is safe inside the single-quoted x-data attribute. Row-body click is
+   unbound; the row starts no poll and is never an out-of-band swap target (R-2), so an inline edit is never
+   clobbered by a count refresh.
 #}
 {% import "ui/primitives.html" as ui %}
-{# Segments stay plain text until this autoescaped macro. Removed/added changes also have a
-   weight/decorative channel, so the diff remains legible without colour. #}
-{% macro diff_value(value, segments, removed=false) -%}
-<code title="{{ value }}" data-diff-side="{{ 'before' if removed else 'after' }}"
-      class="block whitespace-pre-wrap break-all rounded px-2 py-1 font-mono {{ 'bg-gray-50 text-gray-900 dark:bg-white/5 dark:text-gray-200' if removed else 'bg-emerald-50 text-ok dark:bg-emerald-500/10' }}">{%- for segment in segments -%}{%- if segment.changed -%}{% if removed %}<span class="font-semibold underline decoration-dotted decoration-2 underline-offset-2" data-diff-changed>{{ segment.text }}</span>{% else %}<ins class="font-semibold underline decoration-2" data-diff-changed>{{ segment.text }}</ins>{% endif %}{%- else -%}{{ segment.text }}{%- endif -%}{%- endfor -%}</code>
+{% macro marked(segments, removed=false) -%}
+{%- for segment in segments -%}{%- if not segment.changed -%}{{ segment.text }}{%- elif removed -%}<span class="font-semibold underline decoration-dotted decoration-2 underline-offset-2" data-diff-changed>{{ segment.text }}</span>{%- else -%}<ins class="font-semibold underline decoration-2" data-diff-changed>{{ segment.text }}</ins>{%- endif -%}{%- endfor -%}
 {%- endmacro %}
 {% set _segments = before | changed_segments(after) %}
-{# phaze-ggrx5: on a phone the row's buttons are 44 px tall touch targets with 12 px between them (WCAG 2.5.8). The size lives here, not in
-   the shared btn macro (tests/shared/ui/test_button_macro.py pins that). #}
-{% set _touch = ' max-sm:h-11 max-sm:w-full' %}
-{% set _primary = ui.btn('primary', 'sm') ~ _touch %}
-{% set _sec = ui.btn('secondary', 'sm') ~ _touch %}
-{% set _tag_approval = row_id_prefix == 'tagwrite-row' %}
-<div id="{{ row_id_prefix }}-{{ pid }}"
-     data-review-row data-review-file="{{ file }}" tabindex="-1"{% if focus_row | default(false) %} x-init="$nextTick(() => $el.focus({ preventScroll: true }))"{% endif %}
-     class="scroll-mt-12 px-4 py-3 sm:px-6 border-b border-gray-200 dark:border-phaze-border hover:bg-gray-50 dark:hover:bg-white/5 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500{% if row_state and row_state != 'pending' %} opacity-70{% endif %}"
-     x-data='{ editing:false, proposalError:null, fieldErrors:{}, proposalRefused(event) {
-        {# phaze-ggrx5: `detail` is a string for a refusal the route wrote and a list of objects for a request FastAPI rejected before the route ran; a list rendered into text read "[object Object]". Only a string is shown, anything else gets the generic sentence. phaze-ijym2: a refused Save also names its fields (`fields.filename` / `fields.folder`); those sentences go beside their inputs, which keep what was typed (htmx swaps nothing on a 4xx), instead of into the row-level line. #}
-        let body = null;
-        try { body = JSON.parse(event.detail.xhr.responseText); } catch { body = null; }
-        const detail = body && body.detail;
-        const fields = body && body.fields && typeof body.fields === "object" ? body.fields : {};
-        this.fieldErrors = { filename: typeof fields.filename === "string" ? fields.filename : "", folder: typeof fields.folder === "string" ? fields.folder : "" };
-        {# proposalError is still set when a field is named, which also keeps the generic shell failure box away (action_feedback.html); the row-level line just stays hidden then, so one refusal is shown once, beside its field. #}
-        this.proposalError = typeof detail === "string" && detail ? detail : "Review could not be confirmed. Refresh review evidence before trying again.";
-     },
-     discardEdit() {
-        this.editing = false;
-        this.name = {{ (edit_filename if edit_filename is defined else after)|tojson }};
-        this.folder = {{ (edit_folder | default(""))|tojson }};
-        this.fieldErrors = {};
-        this.$nextTick(() => this.$root.focus());
-     }{% if live_bulk_eligibility | default(false) %},
-     bulkFloor() { return typeof threshold === "undefined" ? {{ bulk_threshold }} : threshold; },
-     confidenceWarning() {
-        const confidence = {{ confidence | tojson }};
-        return confidence === null ? "Confidence unavailable; individual review required."
-            : confidence < this.bulkFloor() / 100 ? "Below the " + this.bulkFloor() + "% bulk-approval threshold; individual review required." : "";
-     },
-     bulkCue() {
-        if ({{ (row_state == "set_aside") | tojson }}) return "Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.";
-        if ({{ (row_state != "pending") | tojson }}) return "Disabled: this decision is already resolved.";
-        if ({{ bulk_collision | tojson }} === true) return "Excluded: destination conflict; approval is blocked.";
-        if ({{ (bulk_invalid | default(false)) | tojson }}) return "Excluded: the proposed name or folder breaks a rule; edit it before approving.";
-        if (this.confidenceWarning()) return "Excluded: " + this.confidenceWarning();
-        return {{ bulk_collision | tojson }} === null
-            ? "Confidence meets " + this.bulkFloor() + "%; preview must confirm destinations and reviewed versions."
-            : "Eligible for selected bulk approval at " + this.bulkFloor() + "%.";
-     }{% endif %}, name:{{ (edit_filename if edit_filename is defined else after)|tojson }}, folder:{{ (edit_folder | default(""))|tojson }}{% if _tag_approval %}, tagApprovalStale:false, tagApprovalError:false{% endif %} }'
-     {% if not _tag_approval %}
-     @htmx:response-error.camel="proposalRefused($event)"
-     {% endif %}
-     {% if show_edit|default(true) %}
-     @keydown.escape="if (editing) { $event.preventDefault(); discardEdit(); }"
-     {% endif %}
-     {% if _tag_approval %}
-     @htmx:response-error.camel="if ($event.detail.elt.hasAttribute('data-tag-approve')) { tagApprovalStale = true; tagApprovalError = true; }"
-     @htmx:send-error.camel="if ($event.detail.elt.hasAttribute('data-tag-approve')) { tagApprovalStale = true; tagApprovalError = true; }"
-     @htmx:timeout="if ($event.detail.elt.hasAttribute('data-tag-approve')) { tagApprovalStale = true; tagApprovalError = true; }"
-     {% endif %}>
-    <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div class="min-w-0 truncate text-sm text-gray-900 dark:text-gray-200" title="{{ file }}">{{ file }}{% if profile is defined and profile %} <span class="inline-block h-2.5 w-10 align-middle">{{ ui.set_glyph(profile, height_class='h-2.5') }}</span>{% endif %}</div>
-        {% if row_state and row_state != 'pending' %}
-        {# Applied/approved/skipped lifecycle (Pattern 6): status word + neutral UNDO (never destructive-red).
-           'rejected' is a neutral-gray word; approved/applied stay emerald. #}
-        {# phaze-6bkk: 'queued' is the tag facet's in-flight state -- the write has been dispatched to
-           the file server's agent (DIST-01: the api container holds no media mount and can never
-           perform it) but no on-disk outcome has been reported yet. Neutral-gray like 'rejected', and
-           it deliberately carries NO undo control: there is nothing on disk to revert, and the
-           before-tags snapshot an undo needs does not exist until the agent reports it. #}
-        {# phaze-jm3z5: 'executing' is a rename/move claimed by a running Execute batch. Same shape as
-           'queued': neutral word, NO undo -- the job already carries this row's source, destination and
-           filename, so the undo/edit/skip routes refuse it until the agent reports. #}
-        {# phaze-lolyg: 'set_aside' is a pending or approved row whose copy was set aside on the Duplicates
-           page. Neutral word and NO control: approve, claim and Execute refuse it, and the way back is
-           Undo on the Duplicates page, which the notice below links to. #}
-        {% set _life_word = dedupe_words.past if row_state == 'set_aside' else 'executed ✓' if row_state == 'executed' else ('failed ✕' if row_state == 'failed' else ('applied ✓' if row_state == 'applied' else ('rejected' if row_state == 'rejected' else ('queued …' if row_state == 'queued' else ('executing …' if row_state == 'executing' else ('blocked ✕' if row_state == 'blocked' else 'approved')))))) %}
-        {% set _life_tint = 'text-danger ' if row_state in ('blocked', 'failed') else ('text-muted ' if row_state in ('rejected', 'queued', 'executing', 'set_aside') else 'text-ok ') %}
-        <div class="flex items-center gap-1.5 shrink-0 ml-4">
+{% set _tag = row_id_prefix == 'tagwrite-row' %}
+{% set _state = row_state or 'pending' %}
+{% set _pending = _state == 'pending' %}
+{% set _edit = show_edit | default(true) and not _tag %}
+{# phaze-ggrx5: on a phone the buttons are 44 px touch targets (WCAG 2.5.8); the size lives here, not in ui.btn. #}
+{% set _primary = ui.btn('primary', 'sm') ~ ' max-sm:h-11 max-sm:w-full' %}
+{% set _sec = ui.btn('secondary', 'sm') ~ ' max-sm:h-11 max-sm:w-full' %}
+{% set _version = {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson %}
+{% set _has_confidence = confidence is defined and confidence is not none %}
+{% set _threshold = bulk_threshold | default(90) %}
+{% if _has_confidence %}{% set _percent = (confidence * 100) | round | int %}{% endif %}
+{% set _fixed_cue = ('Excluded: this copy was ' ~ dedupe_words.past ~ ' on the Duplicates page.') if _state == 'set_aside'
+    else 'Disabled: this decision is already resolved.' if not _pending
+    else 'Excluded: destination conflict; approval is blocked.' if bulk_collision is defined and bulk_collision is sameas true
+    else 'Excluded: the proposed name or folder breaks a rule; edit it before approving.' if bulk_invalid | default(false)
+    else '' %}
+{% set _note = '' if _state == 'executed' or _tag
+    else 'no score, so not in bulk approval' if not _has_confidence
+    else ('below the ' ~ _threshold ~ '% bulk threshold') if confidence < _threshold / 100
+    else '' %}
+{% set _cue = _fixed_cue or ('Excluded: confidence unavailable; individual review required.' if not _has_confidence
+    else ('Excluded: confidence is below ' ~ _threshold ~ '%.') if confidence < _threshold / 100
+    else ('Confidence meets ' ~ _threshold ~ '%; preview must confirm destinations and reviewed versions.') if bulk_collision is not defined or bulk_collision is none
+    else ('Eligible for selected bulk approval at ' ~ _threshold ~ '%.')) %}
+{% set _config = {"pid": pid | string, "confidence": confidence if _has_confidence else none, "threshold": _threshold,
+    "collision": bulk_collision if bulk_collision is defined else none} %}
+{% if _fixed_cue %}{% set _ = _config.update({"fixedCue": _fixed_cue}) %}{% endif %}
+{% if focus_row | default(false) %}{% set _ = _config.update({"focus": true}) %}{% endif %}
+{% if _edit %}{% set _ = _config.update({"name": edit_filename if edit_filename is defined else after, "folder": edit_folder | default(""), "editUrl": edit_url, "root": edit_root | default(none)}) %}{% endif %}
+<div id="{{ row_id_prefix }}-{{ pid }}" data-review-row data-review-file="{{ file }}" tabindex="-1"
+     hx-target="this" hx-swap="outerHTML"{% if not _tag %} hx-vals='{{ _version }}'{% endif %}
+     x-data='reviewRow({{ _config | tojson }})'
+     {% if _tag %}@htmx:response-error.camel="tagRefused($event)" @htmx:send-error.camel="tagRefused($event)" @htmx:timeout="tagRefused($event)"{% else %}@htmx:response-error.camel="refused($event)"{% endif %}{% if _edit %} @keydown.escape="escape($event)"{% endif %}
+     class="relative scroll-mt-12 border-b border-gray-200 px-4 py-3 text-xs hover:bg-gray-50 data-[review-focused=true]:ring-2 data-[review-focused=true]:ring-inset data-[review-focused=true]:ring-blue-500 sm:px-6 dark:border-phaze-border dark:hover:bg-white/5{% if not _pending %} opacity-70{% endif %}">
+    <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div class="min-w-0 flex-1 [overflow-wrap:anywhere]">
+        {% if _tag %}
+            <p class="truncate text-sm text-gray-900 dark:text-gray-200" title="{{ file }}"><bdi>{{ file }}</bdi>{% if profile is defined and profile %} <span class="inline-block h-2.5 w-10 align-middle">{{ ui.set_glyph(profile, height_class='h-2.5') }}</span>{% endif %}</p>
+        {% else %}
+            {# Line 1: the old name once, then the new one. #}
+            <p data-row-names class="text-sm text-gray-900 dark:text-gray-200">
+                <code data-diff-side="before" dir="auto" class="font-mono">{{ marked(_segments.before, removed=true) }}</code>{% if profile is defined and profile %} <span class="inline-block h-2.5 w-10 align-middle">{{ ui.set_glyph(profile, height_class='h-2.5') }}</span>{% endif %}
+                <span class="text-muted" aria-hidden="true">&rarr;</span><span class="sr-only">becomes</span>
+                <code data-diff-side="after" dir="auto" x-show="!editing" class="font-mono font-medium text-ok">{{ marked(_segments.after) }}</code>
+            </p>
+            {# Line 2: the folder now, then the full new path, which approval authorizes. #}
+            {% set _same_folder = destination.rpartition("/")[0] == current_folder %}
+            <p data-row-folders class="mt-1 text-muted"><span class="sr-only">Now in </span><bdi data-row-folder class="font-mono">{{ current_folder }}</bdi>
+                <span aria-hidden="true">&rarr;</span><span class="sr-only">{{ ', stays in its folder as ' if _same_folder else ', moves to ' }}</span>
+                <bdi data-row-destination class="font-mono text-gray-900 dark:text-gray-100">{{ destination }}</bdi>{% if _same_folder %} <span aria-hidden="true">(same folder)</span>{% endif %}</p>
+        {% endif %}
+        </div>
+        {% if not _pending %}
+        {% set _life_word = dedupe_words.past if _state == 'set_aside' else {'executed': 'executed ✓', 'failed': 'failed ✕', 'applied': 'applied ✓', 'rejected': 'rejected', 'queued': 'queued …', 'executing': 'executing …', 'blocked': 'blocked ✕'}.get(_state, 'approved') %}
+        {% set _life_tint = 'text-danger' if _state in ('blocked', 'failed') else ('text-muted' if _state in ('rejected', 'queued', 'executing', 'set_aside') else 'text-ok') %}
+        <div class="flex shrink-0 items-center gap-1.5 sm:ml-4">
             <span class="font-jura text-[11px] font-medium uppercase tracking-wider {{ _life_tint }}">{{ _life_word }}</span>
-            {% if row_state in ('applied', 'approved', 'rejected') or (row_state == 'blocked' and show_undo|default(false)) %}
-            {# phaze-ldaq: this branch is ALSO reached by the tag facet's post-write "approved" row,
-               which passes undo_method="post" because /tags/{id}/undo is POST-only -- unlike this
-               branch, the pending branch below already templates the verb. Rename/move pass no
-               undo_method (defaults to "patch") and their undo routes are PATCH, so templating the
-               verb here is a no-op for them and the fix for the tag facet. #}
-            <button type="button" data-review-action="undo" hx-{{ undo_method|default('patch') }}="{{ undo_url }}" {% if not _tag_approval %}hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}'{% endif %} hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _sec }}">UNDO</button>
+            {% if _state in ('applied', 'approved', 'rejected') or (_state == 'blocked' and show_undo | default(false)) %}
+            <button type="button" data-review-action="undo" hx-{{ undo_method | default('patch') }}="{{ undo_url }}" hx-disabled-elt="this" class="{{ _sec }}">UNDO</button>
             {% endif %}
-            {% if row_state == 'failed' and review_again_url is defined and review_again_url %}{% include "pipeline/partials/_review_again_button.html" %}{% endif %}
+            {% if _state == 'failed' and review_again_url is defined and review_again_url %}{% include "pipeline/partials/_review_again_button.html" %}{% endif %}
         </div>
         {% else %}
-        {# Pending action cluster -- Alpine LOCAL island (x-data above); swaps to Save edit / Discard while editing.
-           show_edit / show_reject (default TRUE) let a facet suppress a control WITHOUT editing the callers that
-           don't pass them (rename/move keep Approve/Edit/Reject); show_undo (default FALSE) surfaces a per-row UNDO
-           in the pending cluster for the Tag facet (Plan 60-03: tag inline-edit is out of cut, but a written tag
-           is reversible via /tags/{id}/undo). The APPROVE + UNDO verbs are templated (hx-{{ *_method }}) so the
-           Tag facet can POST while rename/move stay PATCH. #}
-        <div class="flex flex-wrap gap-1.5 shrink-0 max-sm:grid max-sm:grid-cols-3 max-sm:gap-3 sm:ml-4" x-show="!editing">
-            {# phaze-exivg: hx-vals round-trips this render's updated_at back to the approve route as
-               expected_updated_at, an optimistic-concurrency token. Folded into the server's
-               conditional UPDATE, it catches a concurrent store_proposals upsert that rewrote this
-               row's content (same id, same PENDING status) after this partial rendered -- the write
-               refuses instead of approving content the operator never actually saw. `updated_at` is
-               caller-supplied like every other row field here (see the context contract at top);
-               callers that don't pass one (the Tag facet, whose approve_url targets an unrelated
-               /tags/{id}/write route) get an empty token, which the route treats as "no guard". #}
-            {% if show_approve|default(true) %}
-            {% if _tag_approval %}<fieldset :disabled="tagApprovalStale" class="border-0 p-0">{% endif %}
-            <button type="button" data-review-action="approve" hx-{{ approve_method|default('patch') }}="{{ approve_url }}"
-                    {% if _tag_approval %}data-tag-approve hx-request='{"timeout":15000}'{% endif %}
-                    hx-vals='{% if review_token is defined and review_token %}{{ {"review_token": review_token} | tojson }}{% else %}{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else "", "content_digest": content_digest|default("")} | tojson }}{% endif %}'
-                    hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _primary }}">APPROVE</button>
-            {% if _tag_approval %}</fieldset>{% endif %}
+        <div class="flex shrink-0 flex-wrap gap-1.5 max-sm:grid max-sm:grid-cols-3 max-sm:gap-3 sm:ml-4" x-show="!editing">
+            {% if show_approve | default(true) %}
+            {% if _tag %}<fieldset :disabled="tagApprovalStale" class="border-0 p-0">{% endif %}
+            <button type="button" data-review-action="approve" hx-{{ approve_method | default('patch') }}="{{ approve_url }}"{% if _tag %} data-tag-approve hx-request='{"timeout":15000}'{% endif %}
+                    hx-vals='{{ ({"review_token": review_token} if _tag else {"content_digest": content_digest | default("")}) | tojson }}' hx-disabled-elt="this" class="{{ _primary }}">APPROVE</button>
+            {% if _tag %}</fieldset>{% endif %}
             {% endif %}
-            {% if show_edit|default(true) %}
-            <button type="button" data-review-action="edit" @click="editing=true; $nextTick(()=>$refs.edit.focus())" class="{{ _sec }}">EDIT</button>
-            {% endif %}
-            {% if show_reject|default(true) %}
-            <button type="button" data-review-action="reject" hx-patch="{{ reject_url }}" hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}' hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" class="{{ _sec }}">REJECT</button>
-            {% endif %}
-            {% if show_undo|default(false) %}
-            <button type="button" data-review-action="undo" hx-{{ undo_method|default('patch') }}="{{ undo_url }}" hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _sec }}">UNDO</button>
-            {% endif %}
+            {% if _edit %}<button type="button" data-review-action="edit" @click="edit()" class="{{ _sec }}">EDIT</button>{% endif %}
+            {% if show_reject | default(true) %}<button type="button" data-review-action="reject" hx-patch="{{ reject_url }}" class="{{ _sec }}">REJECT</button>{% endif %}
+            {% if show_undo | default(false) %}<button type="button" data-review-action="undo" hx-{{ undo_method | default('patch') }}="{{ undo_url }}" hx-disabled-elt="this" class="{{ _sec }}">UNDO</button>{% endif %}
         </div>
-        {% if show_edit|default(true) %}
-        <div class="flex gap-1.5 shrink-0 max-sm:grid max-sm:grid-cols-2 max-sm:gap-3 sm:ml-4" x-show="editing">
-            {# SAVE EDIT targets ONLY its own row (R-6); hx-include pulls this row's name and folder inputs, and hx-vals the version
-               the row was loaded at (phaze-ijym2), so an edit against a row changed since is refused. #}
-            <button type="button" data-review-action="save-edit" hx-patch="{{ edit_url }}" hx-include="#{{ row_id_prefix }}-{{ pid }}" hx-vals='{{ {"expected_updated_at": updated_at.isoformat() if updated_at is defined and updated_at else ""} | tojson }}' hx-target="#{{ row_id_prefix }}-{{ pid }}" hx-swap="outerHTML" hx-disabled-elt="this" class="{{ _primary }}">SAVE EDIT</button>
-            <button type="button" @click="discardEdit()" class="{{ _sec }}">DISCARD</button>
-        </div>
-        {% endif %}
         {% endif %}
     </div>
-    {% if not _tag_approval %}
-    <p role="alert" x-show="proposalError && !fieldErrors.filename && !fieldErrors.folder" x-cloak x-text="proposalError" class="mt-2 text-xs text-danger"></p>
-    {% endif %}
-    {% if _tag_approval %}
+    {# Edit's inputs and SAVE EDIT / DISCARD: cloned in from the list's one copy (#review-row-edit) while editing, not sent with every row. #}
+    {% if _edit %}<div x-ref="editSlot"></div>{% endif %}
+    {% if _tag %}
+    {% if diff_label is defined and diff_label %}<p class="mt-2 font-jura text-[10px] uppercase tracking-[0.18em] text-muted">{{ diff_label }}</p>{% endif %}
+    <div class="mt-1 grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:items-center sm:gap-3">
+        <code title="{{ before }}" data-diff-side="before" dir="auto" class="block whitespace-pre-wrap break-all rounded bg-gray-50 px-2 py-1 font-mono text-gray-900 dark:bg-white/5 dark:text-gray-200">{{ marked(_segments.before, removed=true) }}</code>
+        <span class="text-muted" aria-hidden="true">&rarr;</span>
+        <code title="{{ after }}" data-diff-side="after" dir="auto" class="block whitespace-pre-wrap break-all rounded bg-emerald-50 px-2 py-1 font-mono text-ok dark:bg-emerald-500/10">{{ marked(_segments.after) }}</code>
+    </div>
     {# Refusals replace only this local feedback, leaving the reviewed token, sibling edits and selections intact. #}
     <div id="tagwrite-feedback-{{ pid }}" data-conflict-swap class="mt-2">
-        <div role="alert" x-show="tagApprovalError" x-cloak class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+        <div role="alert" x-show="tagApprovalError" x-cloak class="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
             <p>Tag approval could not be confirmed. Refresh review evidence and check the current write status before approving again.</p>
             <button type="button" @click="window.location.reload()" class="{{ ui.btn('secondary', 'sm', 'mt-2') }}">Refresh review evidence</button>
         </div>
     </div>
+    {% else %}
+    {# The row's action error (a refused approve, reject, undo or save). A refusal that names a field shows beside it instead. #}
+    <p id="review-error-{{ pid }}" data-row-action-error role="alert" x-show="proposalError && !fieldErrors.filename && !fieldErrors.folder" x-cloak x-text="proposalError" class="mt-2 text-danger"></p>
+    {# phaze-kh2e6: GET /proposals/{id}/state on a tab that no longer lists this row says what became of it. Rendered only then. #}
+    {% if state_note %}<p data-row-state-note role="status" class="mt-2 text-muted">{{ state_note }}</p>{% endif %}
     {% endif %}
-    <p class="mt-2 flex items-center gap-2 text-xs text-muted"><span><span class="font-semibold">Confidence:</span> {% if confidence is defined and confidence is not none %}{% set _confidence_percent = (confidence * 100) | round | int %}{{ _confidence_percent }}%{% else %}Unavailable{% endif %}</span>
-        {% if confidence is defined and confidence is not none %}<meter min="0" max="100" value="{{ _confidence_percent }}" aria-label="Confidence" aria-valuetext="{{ _confidence_percent }}% confidence" class="h-3 w-24 shrink-0 dark:[color-scheme:dark]">{{ _confidence_percent }}%</meter>{% endif %}
-    </p>
-    {% if diff_label is defined and diff_label %}<p class="mt-2 font-jura text-[10px] uppercase tracking-[0.18em] text-muted ">{{ diff_label }}</p>{% endif %}
-    <div class="{% if not diff_label %}mt-2 {% endif %}grid grid-cols-1 gap-2 text-xs sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:gap-3 sm:items-center">
-        {# BEFORE -- current value as plain readable text; a changed word is bold with a dotted underline (a non-colour cue, WCAG 1.4.1). #}
-        {{ diff_value(before, _segments.before, removed=true) }}
-        <span class="text-muted " aria-hidden="true">&rarr;</span>
-        {# AFTER -- proposed value (emerald); swapped for the inline edit input while editing. #}
-        <template x-if="!editing">{{ diff_value(after, _segments.after) }}</template>
-        {% if show_edit|default(true) %}
-        <template x-if="editing">
-            <div class="min-w-0">
-                {# form= points away from the Changes Review bulk form, so htmx (which sends the enclosing form) and a bulk submit never pick up
-                   this row's edit inputs; SAVE EDIT's hx-include sends them, and only them. #}
-                <input x-ref="edit" x-model="name" name="proposed_filename" form="{{ row_id_prefix }}-{{ pid }}-edit" aria-label="New file name"
-                       :aria-invalid="fieldErrors.filename ? 'true' : 'false'" aria-describedby="edit-filename-error-{{ pid }}"
-                       class="w-full rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
-                <p id="edit-filename-error-{{ pid }}" role="alert" x-show="fieldErrors.filename" x-text="fieldErrors.filename" class="mt-1 text-xs text-danger"></p>
-            </div>
-        </template>
+    {# The confidence, and the one caution about it. #}
+    <p data-row-confidence class="mt-1 flex flex-wrap items-center gap-x-2 text-muted"><span><span class="font-semibold">Confidence:</span> {% if _has_confidence %}{{ _percent }}%{% else %}Unavailable{% endif %}</span>{% if _has_confidence %}<meter min="0" max="100" value="{{ _percent }}" aria-label="Confidence" aria-valuetext="{{ _percent }}% confidence" class="h-3 w-24 shrink-0 dark:[color-scheme:dark]">{{ _percent }}%</meter>{% endif %}
+        {% if not _tag and _state != 'executed' %}<span data-live-confidence-warning x-show="confidenceNote()" x-text="confidenceNote()" class="font-medium text-warn"{% if not _note %} style="display:none"{% endif %}>{{ _note }}</span>{% endif %}
+        {% if not _tag %}<span id="changes-eligibility-{{ pid }}" class="sr-only" x-text="bulkCue()">{{ _cue }}</span>{% endif %}</p>
+    {% if not _tag %}
+    {# Line 3: what phaze read, each with its source. The model's reason is labelled as the model's, never as evidence. #}
+    <div data-row-evidence class="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-gray-700 dark:text-gray-300">
+        {% if evidence is defined and evidence %}
+        <dl class="contents">{% for fact in evidence %}<div data-evidence-fact><dt class="inline font-semibold">{{ fact.label }}:</dt> <dd class="inline"><bdi>{{ fact.value }}</bdi> <span class="text-muted">({{ fact.source }})</span></dd></div>{% endfor %}</dl>
+        {% else %}
+        <p data-no-evidence class="text-muted">No evidence was saved with this proposal.</p>
         {% endif %}
+        {% if file_id is defined and file_id %}<button type="button" data-row-record hx-get="/record/{{ file_id }}" hx-params="none" hx-target="#record-body" hx-swap="innerHTML" @click="$dispatch('record:open', { el: $el })" aria-label="File record for {{ before }}" class="text-link underline">File record</button>{% endif %}
     </div>
-    {% if secondary_label is defined and secondary_label %}
-    {% set _secondary_segments = secondary_before | changed_segments(secondary_after) %}
-    <div class="mt-2 border-t border-gray-200 pt-2 dark:border-phaze-border">
-        <p class="font-jura text-[10px] uppercase tracking-[0.18em] text-muted ">{{ secondary_label }}</p>
-        <div class="grid grid-cols-1 gap-2 text-xs sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:items-center sm:gap-3">
-            {{ diff_value(secondary_before, _secondary_segments.before, removed=true) }}
-            <span class="text-muted ">&rarr;</span>
-            {% if show_edit|default(true) and edit_folder is defined %}
-            {# x-show, not x-if: the destination stays in the server-rendered row for every reader, editing or not. #}
-            <div class="min-w-0" x-show="!editing">{{ diff_value(secondary_after, _secondary_segments.after) }}</div>
-            {# phaze-ijym2: the folder is edited RELATIVE to the scan root, which is fixed text; empty means rename in place. #}
-            <template x-if="editing">
-                <div class="min-w-0">
-                    {# A scan root can be far longer than the column (a 69-character root is ~500 px of mono text). On a phone it gets its own
-                       line above the input; wider, it stays inline but shrinks and wraps, and the input never drops below 9.5rem. #}
-                    <div class="flex min-w-0 flex-col gap-1 font-mono sm:flex-row sm:items-center">
-                        <span data-edit-root class="min-w-0 break-all text-muted">{{ (edit_root ~ "/") if edit_root else "(scan root)/" }}</span>
-                        <input x-model="folder" name="proposed_path" form="{{ row_id_prefix }}-{{ pid }}-edit" aria-label="Destination folder, relative to {{ edit_root or 'the scan root' }}"
-                               :aria-invalid="fieldErrors.folder ? 'true' : 'false'" aria-describedby="edit-folder-hint-{{ pid }} edit-folder-error-{{ pid }}"
-                               class="w-full min-w-[9.5rem] flex-1 rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs outline-none focus:ring-2 focus:ring-blue-500 aria-[invalid=true]:border-red-500 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-200">
-                    </div>
-                    <p id="edit-folder-hint-{{ pid }}" class="mt-1 text-xs text-muted">Leave empty to rename in place: the file stays in its current folder.</p>
-                    <p id="edit-folder-error-{{ pid }}" role="alert" x-show="fieldErrors.folder" x-text="fieldErrors.folder" class="mt-1 text-xs text-danger"></p>
-                </div>
-            </template>
-            {% else %}
-            {{ diff_value(secondary_after, _secondary_segments.after) }}
-            {% endif %}
-        </div>
-    </div>
-    {% endif %}
-    {% if live_bulk_eligibility | default(false) %}
-    <div x-show="confidenceWarning()" class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-        <p data-live-confidence-warning x-text="confidenceWarning()">{% if confidence is none %}Confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Below the {{ bulk_threshold }}% bulk-approval threshold; individual review required.{% endif %}</p>
-    </div>
-    {% endif %}
-    {% if warnings is defined and warnings %}
-    <div class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-        {% for warning in warnings %}<p>Warning: {{ warning }}</p>{% endfor %}
-    </div>
-    {% endif %}
     {% if reason is defined and reason %}
-    {# phaze-5xnfk: the proposer's reason is evidence FOR the change, so it is plain text labelled Why, never a Warning. #}
-    <p data-row-reason class="mt-2 text-xs text-gray-700 dark:text-gray-300"><span class="font-semibold">Why:</span> {{ reason }}</p>
+    <p data-row-reason class="mt-1 text-gray-700 dark:text-gray-300"><span class="font-semibold">The model's reason:</span> {{ reason }}</p>
+    {% endif %}
     {% endif %}
     {% include "pipeline/partials/_attempt_notes.html" %}
     {% if extension_change is defined and extension_change %}
-    <p data-extension-change class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"><span class="font-semibold">Extension changes:</span> <code>{{ extension_change[0] or "none" }}</code> &rarr; <code>{{ extension_change[1] or "none" }}</code></p>
+    <p data-extension-change class="mt-1 text-warn"><span class="font-semibold">Extension changes:</span> <code>{{ extension_change[0] or "none" }}</code> &rarr; <code>{{ extension_change[1] or "none" }}</code></p>
     {% endif %}
-    {% if violations is defined and violations %}
-    {# phaze-vecbf: the name or folder rules this proposal breaks. Approval refuses it until it is edited. #}
-    <div data-destination-violations class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
-        {% for violation in violations %}<p>Blocked: {{ violation }}</p>{% endfor %}
-    </div>
-    {% endif %}
-    {% if conflicts is defined and conflicts %}
-    <div class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
-        {% for conflict in conflicts %}<p>Conflict: {{ conflict }}</p>{% endfor %}
-    </div>
-    {% endif %}
+    {% for note in (violations if violations is defined and violations else []) %}{% if loop.first %}<div data-destination-violations role="alert" class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">{% endif %}<p>Blocked: {{ note }}</p>{% if loop.last %}</div>{% endif %}{% endfor %}
+    {% for note in (conflicts if conflicts is defined and conflicts else []) %}{% if loop.first %}<div data-row-conflicts role="alert" class="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">{% endif %}<p>Conflict: {{ note }}</p>{% if loop.last %}</div>{% endif %}{% endfor %}
     {% if set_aside is defined and set_aside %}
-    <div data-set-aside-notice class="mt-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-bg dark:text-gray-300">
+    <div data-set-aside-notice class="mt-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-2 text-gray-700 dark:border-phaze-border dark:bg-phaze-bg dark:text-gray-300">
         <p>Not moved: this copy was {{ dedupe_words.past }} on the Duplicates page{% if set_aside.keeper %} as a copy of <span class="break-all font-mono">{{ set_aside.keeper }}</span>{% endif %}.
         {% if set_aside.decision == "approved" %}Your approval is kept and counts again if you undo the group there.{% else %}It returns to review if you undo the group there.{% endif %}
         <a href="/s/dedupe?view=resolved" class="text-link">Open set-aside groups</a></p>
     </div>
     {% endif %}
-    {% if consequences is defined and consequences %}
-    <p class="mt-2 text-xs text-muted "><span class="font-semibold">Operation:</span> {{ consequences }}</p>
+    {% if warnings is defined and warnings %}
+    <div class="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+        {% for warning in warnings %}<p>Warning: {{ warning }}</p>{% endfor %}
+    </div>
     {% endif %}
-    {% if live_bulk_eligibility | default(false) %}
-    {# phaze-5xnfk: the cue is spoken (aria-describedby) for every row, but SHOWN only when a row is excluded: "eligible" repeated on every row is noise. #}
-    {% set _routine = row_state == "pending" and not bulk_invalid | default(false) and bulk_collision is not sameas true and confidence is not none and confidence >= bulk_threshold / 100 %}
-    <p class="mt-1 text-xs text-muted"{% if _routine %} style="display:none"{% endif %} x-show="!/^(Eligible|Confidence meets)/.test(bulkCue())"><span class="font-semibold">Bulk eligibility:</span>
-        <span id="changes-eligibility-{{ pid }}" x-text="bulkCue()">{% if row_state == "set_aside" %}Excluded: this copy was {{ dedupe_words.past }} on the Duplicates page.{% elif row_state != "pending" %}Disabled: this decision is already resolved.{% elif bulk_collision is sameas true %}Excluded: destination conflict; approval is blocked.{% elif bulk_invalid | default(false) %}Excluded: the proposed name or folder breaks a rule; edit it before approving.{% elif confidence is none %}Excluded: confidence unavailable; individual review required.{% elif confidence < bulk_threshold / 100 %}Excluded: confidence is below {{ bulk_threshold }}%.{% elif bulk_collision is none %}Confidence meets {{ bulk_threshold }}%; preview must confirm destinations and reviewed versions.{% else %}Eligible for selected bulk approval at {{ bulk_threshold }}%.{% endif %}</span>
-    </p>
-    {% elif eligibility_reason is defined and eligibility_reason and not eligibility_reason.startswith("Eligible") %}
-    <p class="mt-1 text-xs text-muted "><span class="font-semibold">Bulk eligibility:</span> {{ eligibility_reason }}</p>
+    {% if consequences is defined and consequences %}
+    <p class="mt-2 text-muted"><span class="font-semibold">Operation:</span> {{ consequences }}</p>
     {% endif %}
 </div>

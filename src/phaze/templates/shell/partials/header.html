@@ -53,7 +53,7 @@
             id="cmdk-trigger"
             x-data
             @click="$dispatch('cmdk:open')"
-            class="sm:ml-2 min-w-0 flex-1 max-w-md h-9 flex items-center gap-2 px-2 sm:px-3.5 rounded-lg bg-white dark:bg-phaze-panel border border-gray-200 dark:border-phaze-border text-muted text-sm hover:bg-gray-50 dark:hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            class="phaze-tap sm:ml-2 min-w-0 flex-1 max-w-md h-9 flex items-center gap-2 px-2 sm:px-3.5 rounded-lg bg-white dark:bg-phaze-panel border border-gray-200 dark:border-phaze-border text-muted text-sm hover:bg-gray-50 dark:hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             aria-label="Open command palette">
         <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-width="2" d="M21 21l-4.35-4.35M11 18a7 7 0 110-14 7 7 0 010 14z"/>
@@ -91,15 +91,15 @@
             }
         }" @keydown.escape.window="closeAttention()" @htmx:after-request="if ($event.detail.successful && $event.detail.elt.closest('#attention-tray-content')) closeAttention()"
            @htmx:after-settle="if (attentionOpen && $event.detail.target.id === 'attention-tray-content') focusAttention()">
-            {% set attention_label = ((pipeline_seed.attentionCount | thousands) ~ ' attention items; open attention tray') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Attention status unavailable; open attention tray' %}
+            {% set attention_label = ((pipeline_seed.attentionCount | count_noun('attention item')) ~ '; open attention tray') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Attention status unavailable; open attention tray' %}
             <button type="button" id="attention-pill" x-ref="pill"
                     @attention:state.window="expanded = $event.detail.open" @click="toggleAttention()"
                     aria-expanded="false" :aria-expanded="expanded" aria-controls="attention-tray"
                     title="{{ attention_label }}" aria-label="{{ attention_label }}"
                     hx-get="/shell/attention" hx-trigger="attention:load" hx-target="#attention-tray-content" hx-swap="innerHTML"
-                    :title="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? formatCount($store.pipeline.attentionCount) + ' attention items; open attention tray' : 'Attention status unavailable; open attention tray'"
-                    :aria-label="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? formatCount($store.pipeline.attentionCount) + ' attention items; open attention tray' : 'Attention status unavailable; open attention tray'"
-                    class="h-8 inline-flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    :title="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? countNoun($store.pipeline.attentionCount, 'attention item') + '; open attention tray' : 'Attention status unavailable; open attention tray'"
+                    :aria-label="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? countNoun($store.pipeline.attentionCount, 'attention item') + '; open attention tray' : 'Attention status unavailable; open attention tray'"
+                    class="phaze-tap h-8 inline-flex shrink-0 items-center gap-1 rounded-lg border border-gray-200 bg-white px-2 text-xs text-gray-700 dark:border-phaze-border dark:bg-phaze-panel dark:text-gray-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                     :class="$store.pipeline.seedKnown && $store.pipeline.attentionKnown && $store.pipeline.attentionCount > 0 ? 'text-warn' : ''">
                 <span x-text="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? (formatCount($store.pipeline.attentionCount) === '0' ? 'Healthy' : 'Attention') : 'Health'">{{ ('Attention' if pipeline_seed.attentionCount > 0 else 'Healthy') if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else 'Health' }}</span>
                 <span class="font-mono" x-text="$store.pipeline.seedKnown && $store.pipeline.attentionKnown ? formatCount($store.pipeline.attentionCount) : '—'">{{ (pipeline_seed.attentionCount if pipeline_seed and pipeline_seed.seedKnown and pipeline_seed.attentionKnown else '—') | thousands }}</span>
@@ -126,7 +126,7 @@
        {% if stage == 'runtime-config' %}aria-current="page"{% endif %}
        aria-label="Config"
        title="Config"
-       class="shrink-0 p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 aria-[current=page]:bg-gray-200 dark:aria-[current=page]:bg-white/10">
+       class="phaze-tap inline-flex shrink-0 items-center justify-center p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 aria-[current=page]:bg-gray-200 dark:aria-[current=page]:bg-white/10">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5" aria-hidden="true"><path d="M10.343 3.94c.09-.542.56-.94 1.11-.94h1.093c.55 0 1.02.398 1.11.94l.149.894c.07.424.384.764.78.93.398.164.855.142 1.205-.108l.737-.527a1.125 1.125 0 0 1 1.45.12l.774.773c.39.39.44.997.12 1.45l-.527.738c-.25.35-.272.806-.107 1.203.165.397.505.71.93.78l.893.15c.543.09.94.56.94 1.109v1.094c0 .55-.397 1.02-.94 1.11l-.893.149c-.425.07-.765.383-.93.78-.165.398-.143.854.107 1.204l.527.738c.32.452.269 1.06-.12 1.45l-.774.773a1.125 1.125 0 0 1-1.45.12l-.737-.527c-.35-.25-.807-.272-1.205-.108-.396.166-.71.506-.78.93l-.149.894c-.09.542-.56.94-1.11.94h-1.094c-.55 0-1.019-.398-1.11-.94l-.148-.894c-.071-.424-.384-.764-.781-.93-.398-.164-.854-.142-1.204.108l-.738.527a1.125 1.125 0 0 1-1.449-.12l-.774-.773a1.125 1.125 0 0 1-.12-1.45l.527-.737c.25-.35.273-.807.108-1.204-.165-.397-.505-.71-.93-.78l-.893-.15c-.542-.09-.94-.56-.94-1.109v-1.094c0-.55.398-1.02.94-1.11l.893-.149c.425-.07.765-.383.93-.78.165-.398.143-.854-.107-1.204l-.527-.738a1.125 1.125 0 0 1 .12-1.45l.773-.773a1.125 1.125 0 0 1 1.45-.12l.738.527c.35.25.806.272 1.204.108.397-.165.71-.505.78-.93l.15-.894ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>
     </a>
 
@@ -138,7 +138,7 @@
                 const next = modes[(modes.indexOf($store.theme.mode) + 1) % 3];
                 $store.theme.set(next);
             "
-            class="p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            class="phaze-tap inline-flex items-center justify-center p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             :title="'Theme: ' + $store.theme.mode"
             aria-label="Toggle theme"
         >
@@ -163,7 +163,7 @@
     {# nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -- no CSRF token: request_security.py refuses every changing request not from phaze's own origin (test_unsafe_route_origin_inventory.py). #}
     <form method="post" action="/logout" class="shrink-0">
         <button type="submit" id="logout-button" aria-label="Log out" title="Log out"
-                class="p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                class="phaze-tap inline-flex items-center justify-center p-2 rounded-md text-muted hover:bg-gray-100 dark:hover:bg-phaze-panel transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0013.5 3h-6a2.25 2.25 0 00-2.25 2.25v13.5A2.25 2.25 0 007.5 21h6a2.25 2.25 0 002.25-2.25V15m3 0l3-3m0 0l-3-3m3 3H9" />
             </svg>

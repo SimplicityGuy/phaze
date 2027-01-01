@@ -77,11 +77,11 @@
     {# phaze-4hhli: a card for a batch that already exists says so, and carries no sse-swap="dispatch_summary" -- the
        first-connect SSE event would overwrite this with "Dispatched ...", the claim a refused start must not make. #}
     <span data-batch-heading class="text-xl font-semibold text-gray-800 dark:text-gray-200 mb-4 block">
-        Batch in progress: {{ total | thousands }} proposal{{ 's' if total != 1 else '' }} across {{ (agents|length) | thousands }} agent{{ 's' if agents|length != 1 else '' }} ({{ subjobs_expected }} sub-job{{ 's' if subjobs_expected != 1 else '' }})
+        Batch in progress: {{ total | count_noun('proposal') }} across {{ agents|length | count_noun('agent') }}
     </span>
     {% else %}
     <span sse-swap="dispatch_summary" class="text-xl font-semibold text-gray-800 dark:text-gray-200 mb-4 block">
-        Dispatched {{ total | thousands }} proposal{{ 's' if total != 1 else '' }} across {{ (agents|length) | thousands }} agent{{ 's' if agents|length != 1 else '' }} ({{ subjobs_expected }} sub-job{{ 's' if subjobs_expected != 1 else '' }})
+        Dispatched {{ total | count_noun('proposal') }} across {{ agents|length | count_noun('agent') }}
     </span>
     {% endif %}
     {% if started_at is defined and started_at %}

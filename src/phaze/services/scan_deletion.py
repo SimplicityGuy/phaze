@@ -60,6 +60,7 @@ from phaze.services.companion_content import refresh_stamp_groups, stamp_groups_
 from phaze.services.scheduling_ledger import clear_ledger_entry
 from phaze.services.stage_status import cloud_busy_clause
 from phaze.telemetry.pipeline import record_transition
+from phaze.utils.humanize import count_noun
 
 
 if TYPE_CHECKING:
@@ -212,13 +213,60 @@ class RetentionBlockedError(Exception):
         super().__init__(describe_blockers(blockers))
 
 
+# What each blocker reason means, in the words the operator reads after a count of files ("5 files with an applied rename").
+# EVERY reason the code can produce (both vocabularies: the per-file and the scope-wide check) has a label here, so a new
+# reason cannot reach a screen raw; tests/shared/ui/test_operator_wording.py walks them all.
 _BLOCKER_WORDS: dict[str, str] = {
-    "relocated": "already moved by an executed rename",
-    "tag_write": "has a tag write recorded or queued",
-    "cue_write": "has a CUE sheet written, queued or failed mid-write",
-    "dedup_resolution": "has a resolved duplicate group",
-    "reviewed_again": "has a failed rename sent back to review, with its audit log",
+    "relocated": "already moved by an applied rename",
+    "proposal:approved": "with an approved rename waiting to run",
+    "proposal:executing": "with a rename running now",
+    "proposal:executed": "with an applied rename",
+    "proposal:failed": "with a failed rename",
+    "proposal:rejected": "with a rejected rename",
+    "reviewed_again": "with a failed rename sent back to review",
+    "tag_write": "with a tag write recorded or queued",
+    "cue_write": "with a CUE sheet written, queued or failed part-way",
+    "dedup_resolution": "in a resolved duplicate group",
+    "cloud_job:busy": "with a cloud job still running",
+    "tracklist": "with a saved tracklist",
+    "companion_link": "linked to a companion file",
 }
+_UNKNOWN_BLOCKER_WORDS = "holding applied or in-flight work"
+
+# What the operator CAN do about a blocker, only where a way really exists (checked against the code):
+#   * approved / rejected rename: Undo in Changes Review puts it back to pending (proposal TRANSITIONS);
+#   * resolved duplicate group: Undo in Duplicates deletes its marker (dedup.undo_resolve) unless a file changed since;
+#   * running rename / cloud job: wait, the claim ends on its own.
+# Everything else (applied or failed renames, moved files, tag writes, CUE sheets, a failed rename sent back to review) leaves
+# history that no action removes, so there is no step to offer and none is promised.
+_UNDO_IN_CHANGES_REVIEW = frozenset({"proposal:approved", "proposal:rejected"})
+_UNDO_IN_DUPLICATES = frozenset({"dedup_resolution"})
+_WAIT_FOR_IT = frozenset({"proposal:executing", "cloud_job:busy"})
+# Reasons only the per-file check (a re-point or a watcher retirement) produces: a scan or file delete discards those, so they
+# never reach the scan-delete message, and no step is offered for them here.
+_PER_FILE_ONLY = frozenset({"tracklist", "companion_link"})
+_KEPT_AS_HISTORY = frozenset({"relocated", "proposal:executed", "proposal:failed", "reviewed_again", "tag_write", "cue_write"})
+
+
+def describe_blocker_next_steps(blockers: dict[str, int]) -> str:
+    """One or two plain sentences on what the operator can do about ``blockers``, naming only steps that exist."""
+    keys = set(blockers)
+    steps: list[str] = []
+    if keys & _UNDO_IN_CHANGES_REVIEW:
+        steps.append("undo the approved or rejected renames in Changes Review")
+    if keys & _UNDO_IN_DUPLICATES:
+        steps.append("undo the resolved duplicate groups in Duplicates (Undo is refused if a file changed since)")
+    if keys & _WAIT_FOR_IT:
+        steps.append("let the running work finish")
+    sentences: list[str] = []
+    if steps:
+        sentences.append(f"You can {', and '.join(steps)}, then try again.")
+    if keys & _KEPT_AS_HISTORY:
+        sentences.append(
+            "Applied or failed renames, moved files, tag writes and CUE sheets are kept as history, so a scan that holds them cannot be deleted."
+        )
+    return " ".join(sentences)
+
 
 # phaze-gj5rw (review R1 F2): a PENDING proposal normally has no audit rows, so every row a delete could discard
 # belonged to a reviewed (non-pending) proposal, which blocks on its own. Review again is the one way a PENDING row
@@ -236,8 +284,11 @@ def _reviewed_again_proposal() -> ColumnElement[bool]:
 
 
 def describe_blockers(blockers: dict[str, int]) -> str:
-    """Render ``blockers`` as ``"3 files (proposal:executed), 1 file (tag_write)"`` for an operator alert."""
-    parts = [f"{count} file{'s' if count != 1 else ''} ({reason})" for reason, count in sorted(blockers.items())]
+    """Render ``blockers`` in plain words: ``"1 file with an applied rename, 2 files in a resolved duplicate group"``.
+
+    Never prints a raw reason key: one with no label reads as the general "holding applied or in-flight work".
+    """
+    parts = [f"{count_noun(count, 'file')} {_BLOCKER_WORDS.get(reason, _UNKNOWN_BLOCKER_WORDS)}" for reason, count in sorted(blockers.items())]
     return ", ".join(parts)
 
 

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_shell, swap_settles
+from tests.browser.helpers import confirm_bulk_approval, open_shell, swap_settles
 
 
 pytestmark = pytest.mark.browser
@@ -154,8 +154,8 @@ async def test_a_bulk_approval_and_its_batch_undo_keep_the_grouping(page_at: Any
         await page.get_by_role("button", name="Bulk approval", exact=True).click()
         approve = page.get_by_role("button", name="Approve these 2 previewed proposals", exact=True)
         await approve.wait_for()
-        page.once("dialog", lambda dialog: dialog.accept())
         await approve.click()
+        await confirm_bulk_approval(page)
         await page.get_by_text("2 approved, 0 skipped.", exact=True).wait_for()
         assert await page.locator("h3[data-changes-group]").count() == 2
         assert await page.locator("#changes-group").is_checked()

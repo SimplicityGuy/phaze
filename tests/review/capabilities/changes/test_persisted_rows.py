@@ -67,10 +67,10 @@ async def test_changes_review_null_confidence_and_long_values_are_complete(
     assert row["proposed_filename"] == long_name
     assert row["proposed_path"] is None
     assert row["bulk_eligible"] is False
-    assert row["warnings"] == [
-        "Confidence unavailable; individual review required.",
-        "No destination change; the file will be renamed in its current directory.",
-    ]
+    # phaze-jep00: the row no longer carries warning sentences (the template shows the facts instead): no confidence,
+    # and a rename in the file's own folder, which the row's folder line shows as "(same folder)".
+    assert row["confidence"] is None
+    assert row["destination_display"] == f"{row['current_folder']}/{long_name}"
 
 
 @pytest.mark.asyncio

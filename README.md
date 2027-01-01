@@ -213,8 +213,9 @@ just test-browser
 ```
 
 The suite is excluded from default pytest, boots the real app against PostgreSQL and Valkey, and
-requires the compiled Tailwind bundle. CI runs it as a blocking job (promoted 2026-08-21,
-browser acceptance checks) and uploads traces, screenshots, and logs on failure.
+requires the compiled Tailwind bundle. CI runs it as a blocking matrix of parallel jobs (promoted 2026-08-21;
+split over parallel legs, see `docs/gates-and-isolation.md`) and uploads traces, screenshots, and logs on failure.
+`just test-browser` with no argument runs the complete suite locally.
 
 To refresh Repowise with both line coverage and per-test coverage contexts:
 

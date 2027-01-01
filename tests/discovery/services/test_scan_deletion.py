@@ -625,7 +625,7 @@ async def test_scan_and_file_delete_refuse_a_queued_written_or_failed_cue_write(
         await delete_file_cascade(session, record.id)
 
     assert scan_refusal.value.blockers == file_refusal.value.blockers == {"cue_write": 1}
-    assert str(scan_refusal.value) == "1 file (cue_write)"
+    assert str(scan_refusal.value) == "1 file with a CUE sheet written, queued or failed part-way"
     assert await _snapshot(session) == before
 
 

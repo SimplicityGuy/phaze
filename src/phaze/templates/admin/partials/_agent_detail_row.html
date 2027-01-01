@@ -39,7 +39,7 @@
    Kept minimal + extensible (phaze-2u8v.8 fixes the SKIPPED-column clipping on top of this shape): the
    activity swap target (#agent-activity-{{ row.id }}) is a plain child div sized to the table's FULL
    width via colspan, so nothing here reintroduces the old side panel's narrow-column clipping. #}
-<tr id="{{ row.detail_row_id }}"
+<tr id="{{ row.detail_row_id }}" role="row"
     hx-preserve
     x-data="{
         open: true,
@@ -77,7 +77,7 @@
     x-cloak
     @keydown.escape.window="if (open && ![...document.querySelectorAll('[role=&quot;dialog&quot;]')].some(d => d.getClientRects().length > 0)) hide()"
     class="bg-gray-50 dark:bg-phaze-panel/60">
-    <td colspan="8" class="px-4 py-4">
+    <td colspan="8" role="cell" class="px-4 py-4">
         <div class="flex items-center justify-between gap-2">
             <h3 id="agent-detail-heading-{{ row.id }}" tabindex="-1"
                 class="text-xs font-semibold uppercase tracking-wide text-muted ">Detail</h3>

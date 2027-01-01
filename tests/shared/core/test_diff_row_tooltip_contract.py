@@ -26,9 +26,9 @@ facet's path value. The file count is expected to change when propose/execute is
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
+from bs4 import BeautifulSoup
 import pytest
 
 
@@ -42,28 +42,29 @@ if TYPE_CHECKING:
     from phaze.models.proposal import RenameProposal
 
 
-# The one line in _diff_row.html that renders the tooltip, matched as the browser receives it.
-_TOOLTIP_DIV = re.compile(r'<div class="min-w-0 truncate[^"]*" title="([^"]*)">([^<]*)</div>')
-
-
-def _tooltips(body: str) -> list[tuple[str, str]]:
-    """Every (tooltip, visible-text) pair the response actually rendered."""
-    return [(m.group(1), m.group(2).strip()) for m in _TOOLTIP_DIV.finditer(body)]
-
-
 def _assert_tooltip_is_the_filename(body: str, file: FileRecord) -> None:
-    """The rendered tooltip un-truncates the filename and leaks neither path column."""
-    pairs = _tooltips(body)
-    assert pairs, "no _diff_row.html tooltip rendered at all -- the partial did not reach the response"
+    """The rendered row shows the filename whole, and no tooltip leaks either path column.
 
-    assert any(tooltip == file.original_filename for tooltip, _ in pairs), (
-        f"filename {file.original_filename!r} is not the tooltip on any row: {pairs}"
-    )
-
+    phaze-jep00: a tag row's title line is truncated, so its ``title=`` un-truncates it with the filename. A proposal
+    row's old name is no longer truncated at all (it wraps, review R2 F2), so it needs no tooltip: the whole filename
+    is its visible text. Either way the operator's 2026-08-25 rule holds: a tooltip carries the filename, never a path.
+    """
+    soup = BeautifulSoup(body, "html.parser")
+    rows = soup.select("[data-review-row]")
+    assert rows, "no _diff_row.html row rendered at all -- the partial did not reach the response"
+    titles = [str(element["title"]) for row in rows for element in row.select("[title]")]
     # Decisive because make_file seeds these to values that differ from the filename AND each other.
-    rendered = {tooltip for tooltip, _ in pairs}
-    assert file.current_path not in rendered, f"tooltip leaked current_path {file.current_path!r}: {pairs}"
-    assert file.original_path not in rendered, f"tooltip leaked original_path {file.original_path!r}: {pairs}"
+    assert file.current_path not in titles, f"tooltip leaked current_path {file.current_path!r}: {titles}"
+    assert file.original_path not in titles, f"tooltip leaked original_path {file.original_path!r}: {titles}"
+    for row in rows:
+        for truncated in row.select(".truncate"):
+            assert truncated.get("title") == truncated.get_text(strip=True), "a cut-off name carries itself whole as its tooltip"
+    shown_whole = [
+        code.get_text() for row in rows for code in row.select('code[data-diff-side="before"]') if "truncate" not in (code.get("class") or [])
+    ]
+    assert file.original_filename in titles or file.original_filename in shown_whole, (
+        f"filename {file.original_filename!r} is neither a tooltip nor shown whole: {titles} {shown_whole}"
+    )
 
 
 @pytest.mark.asyncio
@@ -174,6 +175,11 @@ async def test_the_destination_facet_still_shows_the_current_path(
 
     body = (await client.get("/s/rename?status=all")).text
 
-    assert "Destination" in body
-    assert file.current_path in body, "the Destination facet lost the current_path it renders as `before`"
-    assert "Artist/Event/After.mp3" in body
+    # phaze-jep00: where the file is now reads as the folder line plus the old name, which together are current_path.
+    row = BeautifulSoup(body, "html.parser").select_one(f"#rename-row-{proposal.id}")
+    assert row is not None
+    folder, name = row.select_one("[data-row-folder]"), row.select_one('code[data-diff-side="before"]')
+    assert folder is not None and name is not None
+    assert f"{folder.get_text()}/{name.get_text()}" == file.current_path, "the row lost where the file is now"
+    destination = row.select_one("[data-row-destination]")
+    assert destination is not None and destination.get_text().endswith("Artist/Event/After.mp3")

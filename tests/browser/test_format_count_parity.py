@@ -42,6 +42,56 @@ async def test_the_js_formatter_matches_the_python_filter_on_every_case(value: o
     assert await page.evaluate("(v) => window.formatCount(v)", value) == expected
 
 
+# phaze-hkbaq: the noun twin. Every row is (value, singular, plural, verbs, expected); the expected text is what
+# ``phaze.utils.humanize.count_noun`` returns, asserted below, so the two can only agree.
+COUNT_NOUN_CASES: list[tuple[object, str, str | None, tuple[str, str] | None]] = [
+    (0, "file", None, None),
+    (1, "file", None, None),
+    (2, "file", None, None),
+    (1000, "file", None, None),
+    ("1", "file", None, None),
+    (None, "file", None, None),
+    (1, "duplicate group", None, None),
+    (2, "approved copy", "approved copies", None),
+    (1, "approved copy", "approved copies", None),
+    (1, "file", None, ("is", "are")),
+    (1000, "file", None, ("is", "are")),
+]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(("value", "singular", "plural", "verbs"), COUNT_NOUN_CASES)
+async def test_the_js_count_noun_matches_the_python_filter(
+    value: object, singular: str, plural: str | None, verbs: tuple[str, str] | None, page: Any
+) -> None:
+    from phaze.utils.humanize import count_noun
+
+    await _open(page, "/s/summary")
+
+    got = await page.evaluate("([v, s, p, vb]) => window.countNoun(v, s, p, vb)", [value, singular, plural, list(verbs) if verbs else None])
+
+    assert got == count_noun(value, singular, plural, verbs=verbs)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(("done", "expected"), [(0, "0 files"), (1, "1 file"), (2, "2 files"), (1000, "1,000 files")])
+async def test_a_live_summary_card_count_keeps_its_plural_after_a_poll(done: int, expected: str, page: Any) -> None:
+    await _open(page, "/s/summary")
+
+    await page.evaluate(
+        """(n) => {
+            const s = Alpine.store('pipeline');
+            s.seedKnown = true;
+            s.summaryFlow = Object.assign({}, s.summaryFlow, {discovered: n});
+        }""",
+        done,
+    )
+    await page.wait_for_timeout(200)
+
+    card = await page.locator('[data-flow-card="Discover"]').first.text_content()
+    assert expected in (card or ""), card
+
+
 @pytest.mark.asyncio(loop_scope="session")
 async def test_live_store_counts_keep_their_separators_after_every_update(page: Any) -> None:
     await _open(page, "/s/summary")
@@ -89,3 +139,27 @@ async def test_summary_recent_activity_tiles_stay_formatted(page: Any) -> None:
 
     for expected in ("1,234", "56,789", "7,654,321"):
         assert expected in (body or ""), expected
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_a_text_link_is_underlined_at_rest_and_on_keyboard_focus_in_both_themes(theme: str, page: Any) -> None:
+    """phaze-hkbaq: a link is visible without a mouse (touch has no hover) and shows focus, in light and dark."""
+    await _open(page, "/s/summary")
+    await page.evaluate("(t) => document.documentElement.classList.toggle('dark', t === 'dark')", theme)
+    await page.evaluate(
+        """() => { const a = document.createElement('a'); a.id = 'probe-link'; a.href = '#'; a.className = 'text-link'; a.textContent = 'Files';
+                  document.body.prepend(a); }"""
+    )
+
+    rest = await page.evaluate("() => getComputedStyle(document.getElementById('probe-link')).textDecorationLine")
+    assert "underline" in rest
+
+    await page.focus("#probe-link")
+    await page.keyboard.press("Tab")
+    await page.keyboard.press("Shift+Tab")
+    focused = await page.evaluate(
+        "() => { const s = getComputedStyle(document.getElementById('probe-link')); return [s.textDecorationLine, s.outlineStyle, s.outlineWidth]; }"
+    )
+    assert "underline" in focused[0]
+    assert focused[1] == "solid" and focused[2] == "2px"

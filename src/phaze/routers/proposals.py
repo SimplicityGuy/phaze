@@ -35,9 +35,21 @@ from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import (
     describe_violations,
     source_name_of,
+    trim_path_parts,
     validate_proposed_destination,
     validate_proposed_filename,
     validate_proposed_path,
+)
+from phaze.services.folder_approval import (
+    MANIFEST_MAX_LENGTH,
+    FolderApprovalRefused,
+    approve_folder,
+    folder_result_sentence,
+    login_session_of,
+    open_manifest,
+    preview_folder,
+    resolve_folder,
+    seal_manifest,
 )
 from phaze.services.proposal_queries import (
     CLEAR_FIELD,
@@ -68,11 +80,13 @@ from phaze.services.proposal_review_again import (
 )
 from phaze.services.review_changes import (
     COLLISION_CONFLICT_MESSAGE,
-    _changes_review_warnings,
     agent_scan_roots,
     attempt_context,
+    current_folder,
     destination_violation_messages,
     extension_change_for,
+    proposal_belongs_to_tab,
+    proposal_evidence,
     proposal_reason,
     scan_root_text,
     set_aside_note,
@@ -123,14 +137,25 @@ async def _guarded_status_update(
     """Call update_proposal_status, translating state-machine errors into 409 responses."""
     try:
         return await update_proposal_status(session, proposal_id, new_status, allowed_from=allowed_from, expected_updated_at=expected_updated_at)
+    # phaze-kh2e6: the operator reads these beside the row, so each names what is true and what to do, never an id or a state-machine arrow.
     except ProposalTransitionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409, detail=f"This proposal is now {exc.current_status}, so this cannot be done. Reload this row to see its current state."
+        ) from exc
     except ProposalPendingConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail="This file already has another proposal waiting for review, so this one cannot go back to pending. Reload this row to see its current state.",
+        ) from exc
     except ProposalStaleWriteError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409, detail="This proposal changed since you reviewed it. Reload this row to see its current name before deciding."
+        ) from exc
     except ProposalSetAsideError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail="This proposal is for a copy that was set aside on the Duplicates page. Undo that group there to review it again.",
+        ) from exc
 
 
 async def _already_in_state(session: AsyncSession, proposal_id: uuid.UUID, state: ProposalStatus) -> RenameProposal | None:
@@ -241,10 +266,7 @@ def _diff_facet_fields(
         # so a row swap names the scan root exactly as the page did.
         destination = display_destination(file_record.current_path, proposal.proposed_path, proposal.proposed_filename, scan_roots)
         extra_context = {
-            "diff_label": "Filename",
-            "secondary_label": "Destination",
-            "secondary_before": file_record.current_path,
-            "secondary_after": destination,
+            "destination": destination,
         }
     return before, after, edit_facet, extra_context
 
@@ -292,22 +314,19 @@ def _diff_row_context(
         "edit_root": scan_root_text(proposal, scan_roots),
         "row_state": row_state,
         "confidence": proposal.confidence,
-        "warnings": _changes_review_warnings(proposal, threshold=threshold),
         "reason": proposal_reason(proposal),
+        # phaze-jep00: the row's facts, its file's record, the folder it is in now and the version token, as the page renders them.
+        "evidence": proposal_evidence(proposal),
+        "file_id": file_record.id,
+        "current_folder": current_folder(proposal),
+        "review_token": f"{pid}|{proposal.updated_at.isoformat()}|{proposal_review_digest(proposal)}",
+        "bulk_threshold": threshold,
+        "bulk_collision": None,
         "extension_change": extension_change_for(proposal),
         # phaze-vecbf: a row breaking a name or folder rule shows why and offers Edit, not Approve.
         "violations": violations,
         "bulk_invalid": bool(violations),
         "show_approve": not violations,
-        "eligibility_reason": (
-            "Excluded: the proposed name or folder breaks a rule; edit it before approving."
-            if violations and ProposalStatus(proposal.status) == ProposalStatus.PENDING
-            else "Eligible for selected bulk approval."
-            if ProposalStatus(proposal.status) == ProposalStatus.PENDING
-            and proposal.confidence is not None
-            and proposal.confidence >= threshold / 100
-            else f"Individual approval only: confidence is below {threshold}% or unavailable, or this decision is already resolved."
-        ),
         # phaze-exivg: the optimistic-concurrency token the APPROVE button round-trips back via
         # hx-vals. Always the row's LIVE updated_at at render time -- after an undo/edit/re-propose
         # the next render of this same partial carries the row's NEW value, so a stale button never
@@ -335,6 +354,7 @@ async def _diff_row_response(
     threshold: int = 90,
     collides: bool | None = None,
     focus_row: bool = False,
+    state_note: str | None = None,
 ) -> HTMLResponse:
     """Render the shared _diff_row.html for a v7 workspace row swap (phaze-3a2j).
 
@@ -368,10 +388,7 @@ async def _diff_row_response(
         context["show_approve"] = False
     template = "pipeline/partials/_diff_row.html"
     if request.headers.get("HX-Target") == f"rename-row-{proposal.id}":
-        context["live_bulk_eligibility"] = True
         context["bulk_collision"] = collides  # None: a swap that gathered no population collision proof.
-        context["bulk_threshold"] = threshold
-        context["warnings"] = _changes_review_warnings(proposal, threshold=threshold, include_confidence=False)
         # phaze-3n885: the row's bulk-selection checkbox sits beside the row, outside this swap, so it comes along out of
         # band with the row's new review token and the page render's own rule for whether it can be selected.
         template = "pipeline/partials/_changes_row_response.html"
@@ -379,6 +396,7 @@ async def _diff_row_response(
         context["select_enabled"] = row_state == "pending" and not context["violations"] and not collides
     # phaze-gj5rw: the button that was pressed is gone with the old row, so the new row takes focus (as Z's undo does).
     context["focus_row"] = focus_row
+    context["state_note"] = state_note
     context["request"] = request
     # phaze-3n885: the decision is announced, and the page re-reads its header, tab and rail counts and its preview once.
     return templates.TemplateResponse(request=request, name=template, context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS)
@@ -449,6 +467,63 @@ async def bulk_undo(
     )
 
 
+# phaze-5wxqa: "Approve this folder" (services/folder_approval.py has the rules). Declared before the /{proposal_id}/...
+# routes, which would otherwise take "folder" for a proposal id.
+@router.get("/folder/preview", response_class=HTMLResponse, description="List every file of one folder for the Approve this folder dialog.")
+async def folder_approval_preview(
+    request: Request,
+    folder: str = Query(default="", max_length=64),
+    session: AsyncSession = Depends(get_session),
+) -> HTMLResponse:
+    """The dialog for one folder heading: every pending file under the list's search, with its full new path. Approves nothing."""
+    view = changes_view(request)
+    try:
+        folder_key = await resolve_folder(session, folder)
+    except FolderApprovalRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.sentence) from refused
+    preview = await preview_folder(session, folder_key, view.q)
+    context = {
+        "preview": preview,
+        "folder_digest": folder,
+        "manifest": seal_manifest(preview, login_session=login_session_of(request.scope.get("state", {}), request.cookies)) if preview.listed else "",
+        "view_query": changes_bulk_query(request, view, selected=request.query_params.get("selected", ""), threshold=90),
+    }
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_folder_approval.html", context=context, headers=DUAL_SHAPE_RESPONSE_HEADERS
+    )
+
+
+@router.patch("/folder/approve", response_class=HTMLResponse, description="Approve exactly the files the Approve this folder dialog listed.")
+async def folder_approve(
+    request: Request,
+    folder: str = Form(default="", max_length=64),
+    manifest: str = Form(default="", max_length=MANIFEST_MAX_LENGTH),
+    session: AsyncSession = Depends(get_session),
+) -> HTMLResponse:
+    """Approve the listed files still exactly as listed, whatever their confidence; queue nothing (Execute moves files).
+
+    A manifest phaze did not sign for this login session, one older than 30 minutes, or one for another folder is
+    refused before anything is read, with a sentence and no row written; so is an approval Postgres aborted in a lock
+    conflict (409, nothing written: press Approve again). The list comes back as after a bulk
+    approval: the result sentence, and one batch undo for exactly the rows this approved.
+    """
+    try:
+        checked = open_manifest(manifest, folder_digest=folder, login_session=login_session_of(request.scope.get("state", {}), request.cookies))
+        result = await approve_folder(session, checked)
+    except FolderApprovalRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.sentence) from refused
+    context = await build_changes_review_context(request, session, threshold=90)
+    context |= {
+        "request": request,
+        "changes_toast": folder_result_sentence(result, checked.folder),
+        "changes_toast_stays": not result.complete,
+        "bulk_undo_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in result.approved],
+    }
+    return templates.TemplateResponse(
+        request=request, name="pipeline/partials/_changes_list.html", context=context, headers=CHANGES_REVIEW_CHANGED_HEADERS
+    )
+
+
 @router.patch("/{proposal_id}/approve", response_class=HTMLResponse, description="Approve a proposal and return the updated row.")
 async def approve_proposal(
     request: Request,
@@ -467,7 +542,7 @@ async def approve_proposal(
     ``store_proposals`` upsert rewrote after the page render -- same id, same PENDING status,
     different ``proposed_filename`` / ``proposed_path`` / ``confidence`` -- fails the guard and
     409s instead of being approved sight-unseen. Absent/blank (no token from the browser, e.g. a
-    bare API PATCH) skips the check -- the pre-existing status-only guard applies on its own.
+    bare API PATCH) is refused with a 400 ("A reviewed proposal version is required"): the check is never skipped.
     """
     parsed_updated_at = _parse_updated_at_token(expected_updated_at)
     if parsed_updated_at is None:
@@ -482,7 +557,7 @@ async def approve_proposal(
         # Status alone does not prove that (another tab can undo, edit and approve again). No digest, or a different one, is refused.
         if not content_digest or content_digest != proposal_review_digest(repeat):
             raise HTTPException(
-                status_code=409, detail="This proposal changed since you reviewed it. Refresh to see its current name before approving."
+                status_code=409, detail="This proposal changed since you reviewed it. Reload this row to see its current name before approving."
             )
         row_id_prefix, facet = _row_target(request, proposal_id)
         return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="approved", threshold=threshold)
@@ -560,6 +635,64 @@ async def undo_proposal(
         threshold=threshold,
         collides=await review_collides(session, proposal_id),
     )
+
+
+@router.get(
+    "/{proposal_id}/state",
+    response_class=HTMLResponse,
+    description="Read one proposal's current state as its row: what 'Reload this row' asks after a result the page could not confirm.",
+)
+async def proposal_state(
+    request: Request,
+    proposal_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session),
+    tab: str = Query(default="all", max_length=32),
+    threshold: int = Query(default=90, ge=90, le=99),
+) -> HTMLResponse:
+    """The row as it stands now, built the way an action's answer is, wherever the open tab is.
+
+    Read only: no write and no lock. A row the open ``tab`` does not list any more carries a sentence saying so, so the
+    operator sees what happened to it (approved, rejected, moved) without the row vanishing from under them.
+    """
+    result = await session.execute(
+        select(RenameProposal).options(selectinload(RenameProposal.file).selectinload(FileRecord.set_profile)).where(RenameProposal.id == proposal_id)
+    )
+    proposal = result.scalar_one_or_none()
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="This proposal was not found. It may have been removed.")
+    row_id_prefix, facet = _row_target(request, proposal_id)
+    row_state = _ROW_STATE_FOR_STATUS[ProposalStatus(proposal.status)]
+    note = None
+    if not await proposal_belongs_to_tab(session, proposal_id, tab):
+        note = await _leaves_list_note(session, proposal, row_state)
+    return await _diff_row_response(
+        request,
+        session,
+        proposal,
+        row_id_prefix,
+        facet,
+        row_state=row_state,
+        threshold=threshold,
+        collides=await review_collides(session, proposal_id) if row_state == "pending" else None,
+        state_note=note,
+        focus_row=True,  # the Reload button that asked is gone with the old row: the new row takes focus
+    )
+
+
+async def _leaves_list_note(session: AsyncSession, proposal: RenameProposal, row_state: str) -> str:
+    """``"Approved. This row leaves this list when you reload it."``: the state's name, then what reloading does."""
+    word = "Set aside" if await set_aside_note(session, proposal) is not None else _STATE_WORD[row_state]
+    return f"{word}. This row leaves this list when you reload it."
+
+
+_STATE_WORD = {
+    "pending": "Waiting for review",
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "executing": "Moving",
+    "executed": "Moved",
+    "failed": "Failed",
+}
 
 
 @router.patch(
@@ -693,7 +826,7 @@ def _normalize_folder(proposed_path: str) -> str | None:
         return None
     if value.startswith(("/", "\\")):
         return value
-    value = value.rstrip("/")
+    value = trim_path_parts(value).rstrip("/")
     while "//" in value:
         value = value.replace("//", "/")
     return value
@@ -807,7 +940,7 @@ async def edit_proposal(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProposalStaleWriteError as exc:
         raise HTTPException(
-            status_code=409, detail="This proposal changed since you loaded it. Refresh to see its current name and folder before editing."
+            status_code=409, detail="This proposal changed since you loaded it. Reload this row to see its current name and folder before editing."
         ) from exc
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")

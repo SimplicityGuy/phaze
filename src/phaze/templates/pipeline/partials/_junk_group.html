@@ -22,8 +22,8 @@
     <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div class="flex min-w-0 items-start gap-3">
             {% if group.open %}
-            <input type="checkbox" id="{{ card_id }}-select" name="review_tokens" value="{{ group.token }}" data-junk-select
-                   class="mt-1 h-4 w-4 shrink-0 accent-emerald-500 focus-visible:ring-2 focus-visible:ring-blue-500">
+            <label class="check-tap -my-1 shrink-0"><input type="checkbox" id="{{ card_id }}-select" name="review_tokens" value="{{ group.token }}" data-junk-select
+                   class="h-4 w-4 accent-emerald-500 focus-visible:ring-2 focus-visible:ring-blue-500"></label>
             {% endif %}
             <div class="min-w-0">
                 <h3 id="{{ card_id }}-title" tabindex="-1"{% if focus_card is defined and focus_card %} autofocus{% endif %}
@@ -104,10 +104,22 @@
         {% set _approved_paths = group.members | selectattr("status", "equalto", "approved") | map(attribute="original_path") | list %}
         {% set _more = group.approved - (_approved_paths | length) %}
         <div data-quarantine-zone class="mt-2 w-full border-t border-gray-200 pt-4 sm:mt-0 sm:w-auto sm:border-t-0 sm:pt-0 dark:border-phaze-border">
-        <button type="button" hx-post="/junk-review/{{ sha }}/quarantine" hx-vals='{{ _vals }}' hx-target="#{{ card_id }}" hx-swap="outerHTML" hx-disabled-elt="this"
-                hx-confirm="Quarantine {{ group.approved | thousands }} approved {{ 'copy' if group.approved == 1 else 'copies' }} of {{ group.signature }}? The agent moves {{ 'this file' if group.approved == 1 else 'these files' }} into the hidden quarantine folder, and this cannot be undone.{% for path in _approved_paths %}&#10;{{ path }}{% endfor %}{% if _more > 0 %}&#10;and {{ _more | thousands }} more.{% endif %}"
+        {# phaze-j5tcp: phaze's own dialog, not the browser's prompt. It lives in this card, so a redraw of the card (every decision)
+           removes it, and it cannot go stale. Cancel posts nothing; focus returns to this button when it closes. #}
+        <button type="button" onclick="document.getElementById('{{ card_id }}-quarantine-confirm').showModal()"
+                aria-haspopup="dialog"
                 aria-label="Quarantine the {{ group.approved | thousands }} approved {{ 'copy' if group.approved == 1 else 'copies' }}: {{ group.signature }}"
                 class="{{ ui.btn('destructive', 'md') }}">Quarantine approved</button>
+        {% call ui.confirmation(id=card_id ~ '-quarantine-confirm', title='Quarantine ' ~ (group.approved | thousands) ~ ' approved ' ~ ('copy' if group.approved == 1 else 'copies') ~ '?',
+                message='The agent moves ' ~ ('this file' if group.approved == 1 else 'these files') ~ ' into the hidden quarantine folder, and this cannot be undone.',
+                action='/junk-review/' ~ sha ~ '/quarantine', target='#' ~ card_id, swap='outerHTML', close_always=true, tone='danger',
+                confirm_label='Quarantine', fields={'review_token': group.token}) %}
+        <p class="mt-2 break-words text-sm font-medium text-gray-900 dark:text-gray-100">{{ group.signature }}</p>
+        <ul data-quarantine-list class="relative mt-2 max-h-60 space-y-1 overflow-y-auto" tabindex="0" aria-label="Files that would be moved">
+            {% for path in _approved_paths %}<li class="break-all font-mono text-[11px] text-gray-700 dark:text-gray-300">{{ path }}</li>{% endfor %}
+            {% if _more > 0 %}<li class="text-xs text-muted">and {{ _more | thousands }} more.</li>{% endif %}
+        </ul>
+        {% endcall %}
         </div>
         {% endif %}
     </div>

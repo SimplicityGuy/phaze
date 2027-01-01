@@ -5,7 +5,7 @@
 {% set _input = "rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-phaze-border dark:bg-phaze-bg dark:text-gray-100" %}
 {% set _card = "rounded-lg border border-gray-200 dark:border-phaze-border p-3 space-y-2" %}
 <section id="remote-provider-settings" class="space-y-4" aria-labelledby="remote-provider-heading">
-<h2 id="remote-provider-heading" class="text-base font-semibold text-gray-900 dark:text-gray-100">Tracklist providers</h2>
+<h2 id="remote-provider-heading" class="font-jura text-xs font-medium uppercase tracking-[0.15em] text-gray-700 dark:text-gray-300">Tracklist providers</h2>
 <p class="text-sm text-muted">Manage remote discovery globally. Live changes apply before the next request on API and workers. Requests already sent finish; quotas, reservations, Retry-After and stops stay in force. Credentials come from deployment secrets and require restart.</p>
 <a href="/api/remote-lookups/providers" class="text-link underline">Provider list as JSON</a>
 {% if message %}<p role="{{ 'alert' if failed else 'status' }}" class="text-sm">{{ message }}</p>{% endif %}

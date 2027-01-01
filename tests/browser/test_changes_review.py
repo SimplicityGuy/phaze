@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from phaze.models.proposal import ProposalStatus
-from tests.browser.helpers import open_bulk_panel, open_shell, settled
+from tests.browser.helpers import cancel_bulk_approval, confirm_bulk_approval, open_bulk_panel, open_shell, settled
 
 
 pytestmark = pytest.mark.browser
@@ -52,11 +52,11 @@ async def test_bulk_preview_requires_confirmation_of_only_reviewed_eligible_rows
         assert await page.locator(f"#rename-row-{eligible.id}").get_by_role("button", name="APPROVE", exact=True).count() == 1
         await preview.scroll_into_view_if_needed()
         await page.screenshot(path=str(tmp_path / f"bulk-preview-{theme}.png"), full_page=True)
-        page.once("dialog", lambda dialog: dialog.dismiss())
         await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+        await cancel_bulk_approval(page)
         assert patches == []
-        page.once("dialog", lambda dialog: dialog.accept())
         await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+        await confirm_bulk_approval(page)
         await page.get_by_text("1 approved, 0 skipped.", exact=True).wait_for()
         assert len(patches) == 1
         assert await page.locator(f"#rename-row-{eligible.id}").count() == 0
@@ -235,11 +235,11 @@ async def test_slider_preview_pairs_changes_posts_exact_tokens_and_counts_stale_
         await seed.session.commit()
         requests: list[Any] = []
         page.on("request", lambda request: requests.append(request) if request.method == "PATCH" and "/proposals/bulk?" in request.url else None)
-        page.once("dialog", lambda dialog: dialog.dismiss())
         await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+        await cancel_bulk_approval(page)
         assert requests == []
-        page.once("dialog", lambda dialog: dialog.accept())
         await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+        await confirm_bulk_approval(page)
         await page.get_by_text("0 approved, 1 skipped.", exact=False).wait_for()
         assert len(requests) == 1
         body = parse_qs(requests[0].post_data)
@@ -368,8 +368,8 @@ async def test_batch_undo_retains_new_active_threshold(page: Page, seed: Seeder)
     await open_bulk_panel(page)
     preview = page.get_by_role("region", name="Bulk approval preview")
     await preview.get_by_text("1 eligible at 90% matching “undo-threshold”", exact=True).wait_for()
-    page.once("dialog", lambda dialog: dialog.accept())
     await preview.get_by_role("button", name="Approve these 1 previewed proposals", exact=True).click()
+    await confirm_bulk_approval(page)
     await page.get_by_text("1 approved, 0 skipped.", exact=True).wait_for()
     await page.locator("[data-action-status]").wait_for(state="detached", timeout=8000)
     assert await page.get_by_role("button", name="Undo this approval batch", exact=True).is_enabled()
@@ -447,9 +447,9 @@ async def test_population_cap_displays_and_confirms_exactly_500_operations(
         assert "/archive-mount/incoming/Reviewed/Event/cap-target-0.mp3" in await rows.first.inner_text()
         await preview.scroll_into_view_if_needed()
         await page.screenshot(path=str(tmp_path / "a5-cap-dark-phone.png"), full_page=True)
-        page.once("dialog", lambda dialog: dialog.accept())
         async with page.expect_request(lambda request: request.method == "PATCH" and "/proposals/bulk?" in request.url) as request_info:
             await preview.get_by_role("button", name="Approve these 500 previewed proposals", exact=True).click()
+            await confirm_bulk_approval(page)
         request = await request_info.value
         assert parse_qs(request.post_data)["review_tokens"] == tokens
         await page.get_by_text("500 approved, 0 skipped.", exact=True).wait_for()
@@ -535,7 +535,7 @@ async def test_live_row_eligibility_and_description_follow_threshold_and_row_swa
     await slider.press("End")
     await settled(page)
     assert "Excluded" in await cue.inner_text() and "99%" in await cue.inner_text()
-    assert "Below the 99%" in await row.locator("[data-live-confidence-warning]").inner_text()
+    assert "below the 99% bulk threshold" in await row.locator("[data-live-confidence-warning]").inner_text()
     await slider.press("Home")
     await settled(page)
     assert "Eligible" in await cue.inner_text() and "90%" in await cue.inner_text()

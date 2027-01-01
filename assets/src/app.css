@@ -152,6 +152,24 @@ body { font-family: 'Inter', sans-serif; }
         @apply inline-flex items-center gap-1 rounded-sm uppercase tracking-[0.2em] hover:text-gray-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:hover:text-gray-300;
     }
 }
+/* phaze-hkbaq (review R2 F21): a link is underlined ALWAYS, not only under a mouse pointer. Colour alone failed the
+ * in-sentence contrast check in dark mode (the link colour sits at 1.34:1 beside its text), and a link that shows
+ * only on hover is invisible to touch and to a keyboard user. Focus thickens the line and draws a ring; both themes
+ * share the rule because the colour comes from the theme variable. */
+a.text-link {
+    text-decoration-line: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.18em;
+}
+a.text-link:hover,
+a.text-link:focus-visible {
+    text-decoration-thickness: 2px;
+}
+a.text-link:focus-visible {
+    outline: 2px solid var(--phaze-text-link);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
 /* phaze-gmh3f: ONE expand glyph for every disclosure. Each <summary> shows a right-pointing triangle that turns
  * down when its <details> is open. It is drawn HERE, once, rather than per template because three different
  * glyphs (a native triangle, a tiny chevron, a right-hand caret) had accumulated, and because a `display:flex`
@@ -171,6 +189,11 @@ details > summary::before {
     transition: transform 150ms;
 }
 details[open] > summary::before { transform: rotate(90deg); }
+/* phaze-1yx8q: the screen loading bar (shell.html #screen-loading). It is a still, full-width bar; it slides only when the
+ * operator has not asked for reduced motion (the app-wide reduced-motion rule below also switches any animation off). */
+.screen-loading-bar { width: 100%; }
+@keyframes screen-loading-slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (prefers-reduced-motion: no-preference) { .screen-loading-bar { width: 33%; animation: screen-loading-slide 1.1s ease-in-out infinite; } }
 .htmx-indicator { opacity: 0; transition: opacity 200ms; }
 .htmx-request .htmx-indicator { opacity: 1; }
 /* Refresh labels use display, not opacity, so only the current message exists
@@ -667,4 +690,39 @@ circle[data-journey-node][tabindex]:focus-visible {
         transition: none !important;
         scroll-behavior: auto !important;
     }
+}
+
+/* phaze-j5tcp (review R2 F17): the main controls are at least 44 px high wherever a finger is the pointer. "Touch" is the
+ * input, not the width: a tablet at 768 px, or a laptop with a touch screen, reports `pointer: coarse` and gets it
+ * too, and a narrow phone window gets it whatever its pointer. A desktop with a mouse and a wide window is untouched
+ * (ui.btn's own h-9 / h-7 stay as they were). `min-height` rather than `height`, so the control grows and the utility
+ * that sets its resting height is not fought. `.phaze-tap` is on every ui.btn and on the header's own controls. */
+@media (max-width: 639.98px), (pointer: coarse) {
+    .phaze-tap { min-height: 44px; }
+    /* A bare checkbox is 13-16 px. Its label (or this wrapper) is the 44 px target; the box itself stays the same size. */
+    .check-tap { display: inline-flex; min-height: 44px; min-width: 44px; align-items: center; justify-content: center; }
+}
+
+/* phaze-j5tcp (review R2 F15): under 640 px a table that would be wider than the screen reads as cards -- one block per row,
+ * each value under its column's name -- instead of being cut off at the right. Above 640 px it is the table it always was.
+ * The roles are written into the markup (role=table/rowgroup/row/columnheader/cell): `display:block` removes a table's
+ * semantics in Chrome and Safari, and the explicit roles put them back, so a screen reader still hears "row, column X, value".
+ * The header row is clipped, not hidden, so it stays in the accessibility tree and the cells keep their column names. The
+ * visible label is generated from data-label with an empty alternative, so it is not read twice. */
+@media (max-width: 639.98px) {
+    .table-stack, .table-stack > tbody, .table-stack > thead, .table-stack tr, .table-stack td, .table-stack th[scope="row"] { display: block; width: auto; }
+    .table-stack > thead {
+        position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
+    .table-stack tr { border-bottom: 1px solid var(--color-gray-200, #e5e7eb); padding: 0.5rem 0; }
+    .dark .table-stack tr { border-bottom-color: var(--color-phaze-border, #2a2f3a); }
+    .table-stack td, .table-stack th[scope="row"] {
+        max-width: none; padding: 0.25rem 1rem; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; text-align: left;
+    }
+    .table-stack td[data-label]::before, .table-stack th[scope="row"][data-label]::before {
+        content: attr(data-label) / "";
+        display: block; margin-bottom: 0.125rem; font-family: 'Jura', sans-serif; font-size: 11px; font-weight: 500;
+        letter-spacing: 0.2em; text-transform: uppercase; color: var(--phaze-text-muted);
+    }
+    .table-stack td:empty { display: none; }
 }

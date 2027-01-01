@@ -37,10 +37,25 @@
            once THIS fetch's response has actually landed -- so the panel shows a skeleton instead
            of a stale, clickable record for the duration of the fetch. #}
         loaded: false,
+        {# phaze-jep00: what to say when GET /record/{file_id} failed (a 5xx, no answer, a timeout). htmx swaps
+           nothing then, so without it the skeleton stayed up for good and the failure said nothing. A 404 is
+           not one: the shell swaps its friendly not-found fragment in (the htmx:beforeSwap handler in shell.html). #}
+        failure: '',
+        recordFailed(event) {
+            const d = event.detail || {};
+            if (!this.open || !d.target || d.target.id !== 'record-body') return;
+            const status = d.xhr ? d.xhr.status : 0;
+            this.failure = status
+                ? 'The file record could not be loaded: phaze answered with error ' + status + '. Close this record and try again.'
+                : 'The file record could not be loaded: phaze did not answer. Close this record and try again.';
+            const dialog = this.$refs.panel;
+            if (dialog) dialog.setAttribute('aria-label', 'File record');
+        },
         show(el) {
             this.opener = el || null;
             this.requestedSection = el && el.dataset ? (el.dataset.recordSection || null) : null;
             this.loaded = false;
+            this.failure = '';
             this.open = true;
             this.takeFocus();
             this.ensureFetch(el);
@@ -221,6 +236,9 @@
      }"
      @record:open.window="if (!window._recordHostFor || window._recordHostFor($event.detail && $event.detail.el) === 'modal') show($event.detail && $event.detail.el)"
      @record:close-all.window="if (open) hide()"
+     @htmx:response-error.camel.window="recordFailed($event)"
+     @htmx:send-error.camel.window="recordFailed($event)"
+     @htmx:timeout.window="recordFailed($event)"
      @keydown.escape.window="if (open && !paletteIsOpen() && !nestedModalOpen()) hide()">
 
     <div x-show="open"
@@ -249,10 +267,17 @@
                panel never displays the previous file's record -- filename, stage pills,
                force-skip dialogs, pending-approval Approve/Skip buttons -- while GET
                /record/{file_id} is still in flight. #}
-            <div x-show="!loaded" x-cloak class="motion-safe:animate-pulse space-y-4 p-2" aria-hidden="true">
-                <div class="h-6 w-2/3 rounded bg-gray-200 dark:bg-phaze-border"></div>
-                <div class="h-4 w-1/2 rounded bg-gray-200 dark:bg-phaze-border"></div>
-                <div class="h-24 w-full rounded bg-gray-200 dark:bg-phaze-border"></div>
+            <div x-show="!loaded" x-cloak>
+                <div x-show="!failure" class="motion-safe:animate-pulse space-y-4 p-2" aria-hidden="true">
+                    <div class="h-6 w-2/3 rounded bg-gray-200 dark:bg-phaze-border"></div>
+                    <div class="h-4 w-1/2 rounded bg-gray-200 dark:bg-phaze-border"></div>
+                    <div class="h-24 w-full rounded bg-gray-200 dark:bg-phaze-border"></div>
+                </div>
+                {# phaze-jep00: the load failed (not a 404), so the skeleton gives way to saying so. #}
+                <div x-show="failure" data-record-failure class="flex flex-col items-start gap-3 px-6 py-10">
+                    <p role="alert" class="text-sm text-danger" x-text="failure"></p>
+                    <button type="button" @click="hide()" class="text-sm text-link underline">Close record</button>
+                </div>
             </div>
 
             {# #record-body — the HTMX innerHTML swap target for GET /record/{file_id}. Hidden

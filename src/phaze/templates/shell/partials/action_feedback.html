@@ -17,7 +17,12 @@
         {# These rows already own guarded refusal/transport feedback and retain original proof. #}
         if (element.hasAttribute('data-tag-approve')) return;
         if (detail.xhr && detail.xhr.status === 409 && detail.target && detail.target.hasAttribute('data-conflict-swap')) return;
-        if (failures.has(element) && failures.get(element).isConnected) return;
+        {# One failure raises several events (a response error, then maybe a target error) on the same request: those keep the first box. A NEW request that fails replaces the old box, so a second press that times out is not left under the earlier "nothing was approved"; the new box is a new role=alert node, so it is read out again. #}
+        const earlier = failures.get(element);
+        if (earlier && earlier.isConnected) {
+            if (detail.xhr && earlier.phazeXhr === detail.xhr) return;
+            earlier.remove();
+        }
         {# phaze-ggrx5: a row that already showed its own specific refusal (Alpine `proposalError`, set by the row's response-error handler before this body listener runs) does not also get the generic box: two boxes for one failure read as two failures. #}
         const reviewRow = element.closest('[data-review-row]');
         if (reviewRow && window.Alpine && window.Alpine.$data(reviewRow).proposalError) return;
@@ -27,16 +32,58 @@
         panel.className = 'mt-2 rounded-md border border-red-300 bg-red-50 p-3 text-sm text-danger dark:border-red-800 dark:bg-red-950';
         const text = document.createElement('p');
         text.textContent = 'Action could not be confirmed. Check the current state before trying again; no successful outcome has been confirmed.';
+        {# phaze-kh2e6: a Changes Review bulk action (approve, reject, undo a batch) that got no answer or a 5xx may have been saved in part or in
+           full, so it says that and offers the list as it is now, and never that nothing happened. Its 4xx refusals keep the server's sentence. #}
+        const bulk = element.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form, [data-folder-approve-form]');
+        let reloadList = false;
+        if (bulk) {
+            const status = detail.xhr ? detail.xhr.status : 0;
+            const unknown = status === 0 || status >= 500;
+            let reason = null;
+            try { reason = JSON.parse(detail.xhr.responseText).detail; } catch (_) { reason = null; }
+            if (unknown) {
+                const what = event.type === 'htmx:timeout' ? 'phaze did not answer in time'
+                    : status >= 500 ? 'phaze hit an error (' + status + ') while handling this' : 'phaze could not be reached';
+                text.textContent = what + ', so it is not known how many of these were saved. Reload the list to see what was decided.';
+                reloadList = true;
+            } else if (status === 401) {
+                text.textContent = 'Your login has ended, so none of this was saved. Log in again; you come back to this list.';
+            } else if (typeof reason === 'string' && reason) {
+                text.textContent = reason;
+                reloadList = status === 409;
+            }
+        }
         const dismiss = document.createElement('button');
         dismiss.type = 'button';
         dismiss.className = 'mt-2 underline focus-visible:ring-2 focus-visible:ring-blue-500';
         dismiss.textContent = 'Dismiss action error';
         dismiss.setAttribute('data-dismiss-action-error', '');
-        panel.append(text, dismiss);
+        panel.append(text);
+        if (reloadList) {
+            const reload = document.createElement('button');
+            reload.type = 'button';
+            reload.className = 'mr-4 mt-2 underline focus-visible:ring-2 focus-visible:ring-blue-500';
+            reload.textContent = 'Reload the list';
+            reload.setAttribute('data-reload-list', '');
+            const listTarget = detail.target;
+            reload.addEventListener('click', function () {
+                if (window.htmx && listTarget && listTarget.isConnected) {
+                    {# A GET never gets the generic box, so a reload that fails says so here, beside its own button, and the list stays as it was. #}
+                    window.htmx.ajax('GET', window.location.pathname + window.location.search, { source: listTarget, target: listTarget, swap: 'outerHTML' })
+                        .catch(function () {
+                            if (!panel.isConnected) return;
+                            text.textContent = 'The list could not be reloaded: phaze could not be reached, so it is still not known how many of these were saved. Try again when you are back online.';
+                        });
+                } else { window.location.reload(); }
+            });
+            panel.append(reload);
+        }
+        panel.append(dismiss);
         const target = detail.target;
         const host = target && target.hasAttribute('data-poll-preserve-response') ? target
             : element.closest('[data-review-row], [data-junk-group], [data-dupe-group], article, form') || element.parentElement;
         if (host) host.appendChild(panel);
+        panel.phazeXhr = detail.xhr || null;
         failures.set(element, panel);
     }
     document.body.addEventListener('click', function (event) {
@@ -51,6 +98,12 @@
        header. htmx does not swap a 4xx/5xx by default, so the click would otherwise do nothing.
        Both conditions are required: row actions, dialogs and polls never get the header, so their
        errors keep htmx's default and the handlers above. #}
+    {# A Changes Review bulk request has no time limit of htmx's own (0: wait for ever), which left a request that never answers silent for ever.
+       A large batch is slow to write, so the limit is long: 120 s. The timeout then reads as "not known how many were saved" (failed(), above). #}
+    document.body.addEventListener('htmx:beforeRequest', function (event) {
+        const d = event.detail || {};
+        if (d.xhr && !d.xhr.timeout && d.elt && d.elt.closest && d.elt.closest('#changes-bulk-form, [data-bulk-undo-form], #changes-approval-preview form, [data-folder-approve-form]')) d.xhr.timeout = 120000;
+    });
     document.body.addEventListener('htmx:beforeSwap', function (event) {
         const d = event.detail || {};
         if (d.xhr && d.xhr.status >= 400 && d.xhr.getResponseHeader('X-Shell-Error-Page')

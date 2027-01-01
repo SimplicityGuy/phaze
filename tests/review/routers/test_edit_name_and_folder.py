@@ -205,7 +205,7 @@ async def test_an_empty_folder_stores_null_and_the_row_shows_a_rename_in_place(c
     assert response.status_code == 200
     assert (await _row(session, proposal_id)).proposed_path is None
     text = BeautifulSoup(response.text, "html.parser").get_text()
-    assert "the file will be renamed in its current directory" in text
+    assert "(same folder)" in text
     assert "/music/in/Artist - Live Set.flac" in text
 
 
@@ -323,13 +323,18 @@ async def test_edit_then_edit_then_approve_uses_the_tokens_each_response_carries
 
     first = await _edit(client, session, proposal_id, "Artist - One.flac", "performances/One")
     first_soup = BeautifulSoup(first.text, "html.parser")
-    save_vals = first_soup.select_one("[data-review-action=save-edit]")["hx-vals"]
+    # phaze-jep00: the row carries its version once (hx-vals on the row root), which SAVE EDIT and every other button inherit.
+    save_vals = first_soup.select_one(f"#rename-row-{proposal_id}")["hx-vals"]
 
     second_token = json.loads(str(save_vals))["expected_updated_at"]
     second = await _edit(client, session, proposal_id, "Artist - Two.flac", "performances/Two", version=second_token)
     assert second.status_code == 200
 
-    approve_vals = json.loads(str(BeautifulSoup(second.text, "html.parser").select_one("[data-review-action=approve]")["hx-vals"]))
+    second_soup = BeautifulSoup(second.text, "html.parser")
+    approve_vals = {
+        **json.loads(str(second_soup.select_one(f"#rename-row-{proposal_id}")["hx-vals"])),
+        **json.loads(str(second_soup.select_one("[data-review-action=approve]")["hx-vals"])),
+    }
     row = await _row(session, proposal_id)
     assert approve_vals["expected_updated_at"] == row.updated_at.isoformat()
     approved = await client.patch(f"/proposals/{proposal_id}/approve", data=approve_vals)
@@ -405,15 +410,15 @@ async def test_the_page_prefills_the_name_and_the_relative_folder_with_the_scan_
     row = soup.select_one(f"#rename-row-{proposal_id}")
     assert row is not None
     x_data = str(row["x-data"])
-    # The attribute is single-quoted: a raw apostrophe anywhere in it (a comment included) cuts it short and Alpine never starts.
-    assert x_data.rstrip().endswith("}"), "the row's x-data was cut short by a raw apostrophe"
-    assert "discardEdit()" in x_data
-    assert '"Artist - Live Set.flac"' in x_data
-    assert '"performances/artists/Artist"' in x_data
-    # soupsieve does not look inside <template>, which is where Alpine keeps the edit state.
-    root_text = row.find(attrs={"data-edit-root": True})
-    assert root_text is not None
-    assert root_text.decode_contents().strip() == "/music/"  # get_text() skips strings inside <template>
+    # The attribute is single-quoted: a raw apostrophe anywhere in it cuts it short and Alpine never starts.
+    assert x_data.startswith("reviewRow(") and x_data.rstrip().endswith("})"), "the row's x-data was cut short by a raw apostrophe"
+    config = json.loads(x_data[len("reviewRow(") : -1])
+    # phaze-jep00: Edit's controls are the list's one copy (<template id="review-row-edit">), cloned into the row; the
+    # row's config says what they open with, and the scan root they show as fixed text.
+    assert (config["name"], config["folder"], config["root"]) == ("Artist - Live Set.flac", "performances/artists/Artist", "/music")
+    controls = soup.select_one("template#review-row-edit")
+    assert controls is not None and "data-edit-root" in str(controls)
+    assert "discardEdit()" in str(controls)
     digest = proposal_review_digest(await _row_with_file(session, proposal_id))
     assert digest in page.text
 

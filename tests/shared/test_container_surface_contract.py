@@ -115,7 +115,7 @@ def test_non_ui_workflows_do_not_install_tailwind() -> None:
     assert "up: build-tailwind" not in JUSTFILE
     assert "rebuild: build-tailwind" not in JUSTFILE
     assert "up-dev: build-tailwind" in JUSTFILE
-    assert "test-browser: build-tailwind" in JUSTFILE
+    assert "test-browser *PATHS: build-tailwind" in JUSTFILE
 
 
 def test_local_image_recipes_delegate_to_one_helper() -> None:
