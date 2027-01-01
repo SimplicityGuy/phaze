@@ -650,7 +650,7 @@ def test_browser_launch_smoke_precedes_the_contract_suite() -> None:
     browser_job = _browser_job()
     steps = browser_job["steps"]
     smoke_step = _find_run_step(browser_job, "playwright.chromium.launch()")
-    suite_steps = [step for step in steps if step.get("run", "").strip() == "just test-browser"]
+    suite_steps = [step for step in steps if step.get("run", "").strip() == "just test-browser ${{ matrix.shard.paths }}"]
     assert len(suite_steps) == 1
     (suite_step,) = suite_steps
     assert "timeout --kill-after=5s 30" in smoke_step["run"]

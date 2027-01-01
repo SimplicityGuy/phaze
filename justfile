@@ -828,10 +828,15 @@ install-test-browser-ci:
 # unstyled document trivially satisfies "does not overflow". The first run of this suite passed the
 # overflow test for exactly that reason. A browser suite with no CSS is worse than none.
 # Needs `just up-test-db` up; the suite is excluded from the default run.
-[doc('Run the real-browser Playwright suite (needs up-test-db)')]
+#
+# PATHS (phaze-68agn.4) narrows the run to one CI matrix leg: `just test-browser tests/browser/test_x.py`
+# or `just test-browser "tests/browser --ignore=tests/browser/test_x.py"`. With no argument the recipe runs
+# the complete suite, exactly as before -- that is what a local run and the matrix's remainder leg rely on.
+# CI passes each leg's `paths` from the `browser` job's matrix in .github/workflows/tests.yml.
+[doc('Run the Playwright suite or one CI leg (needs up-test-db)')]
 [group('test')]
-test-browser: build-tailwind
-    uv run --group browser pytest tests/browser tests/shared/test_tailwind_source_parity.py -m browser -q
+test-browser *PATHS: build-tailwind
+    uv run --group browser pytest {{ if PATHS == "" { "tests/browser tests/shared/test_tailwind_source_parity.py" } else { PATHS } }} -m browser -q
 
 # PHAZE_COVERAGE_GREENLET=greenlet is REQUIRED alongside --cov-context=test (phaze-bein3): without
 # it coverage.py runs on sys.monitoring, which records only the first test per line. See the

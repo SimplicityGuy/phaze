@@ -137,7 +137,10 @@ just test-browser-install    # once per machine — downloads the Chromium build
 just test-browser            # runs the suite (depends on `tailwind`, see below)
 ```
 
-CI runs it as the **`Browser contract`** job in `.github/workflows/tests.yml`. It is
+CI runs it as the **`Browser contract`** job in `.github/workflows/tests.yml`, a matrix of parallel
+legs (`phaze-68agn.4`): each leg runs a named share of `tests/browser` with its own Postgres and
+Valkey, and the last leg runs everything the others do not name. The split and its measured
+durations are in `docs/gates-and-isolation.md` ("The browser contract job is a matrix"). It is
 **blocking** as of 2026-08-21 (`phaze-8p1uq`): a red browser job now fails the build.
 
 It did not start that way, and the reason it did not is the reason to keep it red-means-red now. A
@@ -161,7 +164,7 @@ gutter and made the same arithmetic accidentally correct. That is the load-beari
 reading a red run here: **CI differs from a developer machine in what it renders, not only in how
 fast it does so.** A CI-only browser failure is not presumptively a flake — check the rendering axis
 first, because that class of failure reproduces 10/10 and is a real defect every time. The job
-uploads a Playwright trace on failure (artifact `browser-test-results`, 14-day retention), which is
+uploads a Playwright trace on failure (artifact `browser-test-results-<leg>`, one per matrix leg, 14-day retention), which is
 what makes that check possible without a Linux box.
 
 The evidence and promotion scaffolding lived in `tests/browser/FLAKE_RECORD.md`, which was deleted
@@ -370,9 +373,10 @@ code says about where the gap comes from.
 
 **Correction to the framing `phaze-39eiy` shipped with.** `tests/browser/conftest.py`'s
 `live_server` fixture is `scope="session"` — one uvicorn boot, one migration run, per pytest
-*session*, not per test. CI's `Browser contract` job runs the whole suite as one
-session, so it pays the true boot+migration cost once, for its first test(s), and runs *warm*
-against an already-booted server for the remaining ~170. The fresh-process-per-attempt shape that
+*session*, not per test. CI's `Browser contract` job runs each leg of the suite as one
+session (one session per matrix leg since `phaze-68agn.4`, so the boot+migration cost is paid once per leg), so
+a leg pays the true boot+migration cost once, for its first test(s), and runs *warm*
+against an already-booted server for the rest of its tests. The fresh-process-per-attempt shape that
 found the flake is a **more extreme cold reproduction than CI's own steady state** — a good
 instrument for finding this class of bug (it forces the server-boot and per-code-path
 cache-warming variables to their worst case on every attempt), but its 1-in-14 rate is not a valid
