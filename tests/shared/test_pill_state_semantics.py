@@ -212,7 +212,8 @@ def test_tied_group_does_not_claim_highest_quality_and_states_the_tie_break() ->
     assert card["strictly_better"] is False
     pills = _pills(_render("pipeline/partials/_dupe_group.html", group=card))
     assert "highest quality" not in pills
-    assert any("shortest path" in p for p in pills)
+    assert any("same quality, shorter path" in p for p in pills)
+    assert not any(p.lower().startswith("tie") for p in pills)
 
 
 def test_strictly_better_keeper_claims_highest_quality() -> None:

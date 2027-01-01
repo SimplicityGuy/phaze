@@ -396,6 +396,9 @@ async def approve_folder(session: AsyncSession, manifest: Manifest) -> FolderApp
     return result
 
 
+_APPROVED_AS_LISTED = frozenset({ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value, ProposalStatus.EXECUTED.value})
+
+
 async def _approve_listed(session: AsyncSession, manifest: Manifest) -> FolderApprovalResult:
     """:func:`approve_folder`'s transaction, up to the commit."""
     ids = sorted(manifest.rows)
@@ -433,8 +436,10 @@ async def _approve_listed(session: AsyncSession, manifest: Manifest) -> FolderAp
             and proposal_id in matching
             and hmac.compare_digest(row_seal(proposal, _destination(proposal, roots)).encode("ascii"), seal)
         )
-        if as_listed and proposal.status == ProposalStatus.APPROVED.value:
-            result.already += 1  # a second press of the same Approve, or the row was approved on its own: nothing to do, nothing changed
+        if as_listed and proposal.status in _APPROVED_AS_LISTED:
+            # A second press of the same Approve, or the row was approved on its own, or it was approved as listed and is already moving or
+            # moved (executing, executed): nothing to do, and it is NOT a change after the list was seen.
+            result.already += 1
         elif not as_listed or proposal.status != ProposalStatus.PENDING.value or _version(proposal) != version:
             result.changed.append(name)
         elif set_aside:
@@ -538,7 +543,7 @@ def folder_result_sentence(result: FolderApprovalResult, folder: str) -> str:
         one = result.added_left_out == 1
         parts.append(
             f"{_files(result.added_left_out)} of this folder not on the list {'is' if one else 'are'} left out"
-            f" (a colliding path, set aside, or a rule) and {'was' if one else 'were'} not approved."
+            f" (a colliding path, set aside, no confidence score, or a rule) and {'was' if one else 'were'} not approved."
         )
     if result.changed or result.collides or result.set_aside or result.added or result.added_left_out:
         parts.append("Open the folder again to see them.")

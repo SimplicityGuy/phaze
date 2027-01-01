@@ -299,6 +299,8 @@ def _group_member_dict(file_record: FileRecord, metadata: FileMetadata | None) -
     }
     label, filled, total = tag_completeness(file_dict)
     file_dict["tag_label"] = label
+    # No metadata row at all means the tags were never read; an all-empty row means they were read and none were found.
+    file_dict["tags_read"] = metadata is not None
     file_dict["tag_filled"] = filled
     file_dict["tag_total"] = total
     return file_dict

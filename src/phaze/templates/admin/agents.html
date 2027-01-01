@@ -36,7 +36,7 @@
 {% call ws.workspace(title=page_name('agents'), subcount=worker_counts|forceescape) %}
     <div class="px-4 pt-4 sm:px-6">
         <p class="text-sm text-muted ">
-            Agents report heartbeats; clusters report job activity. Each cluster is a non-local scheduler lane. Refreshes every 5 seconds.
+            Agents report heartbeats; clusters report job activity. Each cluster runs jobs away from this machine. Refreshes every 5 seconds.
         </p>
     </div>
     <div class="p-4 sm:p-6">
@@ -48,7 +48,7 @@
        never dangles as a 404. Low visual weight (muted palette). Opens in a new tab with
        rel="noopener" to prevent reverse-tabnabbing (T-66-05). #}
     <p class="px-6 pb-6 text-xs text-muted ">
-        <a href="/saq" target="_blank" rel="noopener" class="hover:underline">SAQ monitor ↗</a>
+        <a href="/saq" target="_blank" rel="noopener" class="underline underline-offset-2">SAQ monitor ↗</a>
     </p>
     {% endif %}
 {% endcall %}

@@ -33,7 +33,7 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract, 
 from phaze.routers.response_shape import RENDERABLE_ALERT_STATUS
 from phaze.runtime_config import current
 from phaze.services.pipeline import get_agent_reconciliations, get_scan_watcher_counts
-from phaze.services.scan_deletion import RetentionBlockedError, delete_scan_cascade, describe_blockers
+from phaze.services.scan_deletion import RetentionBlockedError, delete_scan_cascade, describe_blocker_next_steps, describe_blockers
 from phaze.web.template_globals import register_page_name_globals, register_set_glyph_globals
 
 
@@ -411,7 +411,14 @@ async def delete_scan(
             counts = await delete_scan_cascade(session, batch_id)
         except RetentionBlockedError as exc:
             await session.rollback()
-            alert_message = f"Cannot delete this scan: {describe_blockers(exc.blockers)} carry applied or in-flight work (renames, tag writes, CUE sheets or resolved duplicates). Nothing was deleted."
+            alert_message = " ".join(
+                part
+                for part in (
+                    f"Cannot delete this scan: {describe_blockers(exc.blockers)}. Nothing was deleted.",
+                    describe_blocker_next_steps(exc.blockers),
+                )
+                if part
+            )
         else:
             await session.commit()
             logger.info("scan deleted", batch_id=str(batch_id), **counts)

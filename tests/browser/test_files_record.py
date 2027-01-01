@@ -671,6 +671,8 @@ async def test_files_density_chips_keep_query_widths_and_history(page: Any, seed
             "scope": ["media"],
             "sort": ["type"],
             "order": ["desc"],
+            # phaze-1yx8q: the name box is part of the filter form, so the form sends it (empty here) and the chip carries it too.
+            "name": [""],
         }
         assert await page.locator("#files-table-view").count() == 1
         assert await page.evaluate("window.__c2DocumentAlive === true")
@@ -867,3 +869,22 @@ async def test_per_row_retry_failure_is_a_persistent_alert_toast_outside_the_row
 
     await alert.get_by_role("button", name="Dismiss action error").click()
     await alert.wait_for(state="detached")
+
+
+async def test_a_density_chip_keeps_a_real_search_text(page: Any, seed: Any) -> None:
+    """phaze-hkbaq: chip == form. With text in the name box, the chip's request carries that text, as the form's does."""
+    failed = await seed.file(filename="needle-failed.mp3")
+    await seed.file(filename="needle-plain.mp3")
+    seed.session.add(FileMetadata(file_id=failed.id, failed_at=datetime.now(UTC)))
+    await seed.session.commit()
+    await open_shell(page, "/s/files?stage=metadata&scope=media&name=needle")
+    async with swap_settles(page):
+        await page.select_option("#filter-bucket", "failed")
+    from_form = parse_qs(urlsplit(page.url).query, keep_blank_values=True)
+    async with swap_settles(page):
+        await page.select_option("#filter-bucket", "")
+    async with swap_settles(page):
+        await page.locator("#files-filter-failed").click()
+    from_chip = parse_qs(urlsplit(page.url).query, keep_blank_values=True)
+    assert from_form["name"] == ["needle"]
+    assert from_chip == from_form

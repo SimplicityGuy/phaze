@@ -68,6 +68,7 @@ def build_dupe_group_card(group: dict[str, Any]) -> dict[str, Any]:
                 "quality": _format_quality(file),
                 "duration": file.get("duration"),
                 "tag_label": file.get("tag_label", "None"),
+                "tags_read": bool(file.get("tags_read", False)),
                 "keeper": file["id"] == canonical_id,
             }
             for file in files

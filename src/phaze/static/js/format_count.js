@@ -32,5 +32,18 @@
         return (number < 0 ? "-" : "") + group(String(Math.abs(number)));
     }
 
+    // The byte-for-byte twin of `phaze.utils.humanize.count_noun` (the `count_noun` Jinja filter): a count with its noun in
+    // the right number. Exactly one (1, 1.0, "1") takes the singular; every other value, 0 and no-data included, takes the
+    // plural (default: singular + "s"). `verbs` is [singularVerb, pluralVerb]. tests/browser/test_format_count_parity.py
+    // runs both over one case table.
+    function countNoun(value, singular, plural, verbs) {
+        var isOne = typeof value !== "boolean" && (value === 1 || (typeof value === "string" && value.trim() === "1"));
+        var word = isOne ? singular : (plural !== undefined && plural !== null ? plural : singular + "s");
+        var text = formatCount(value) + " " + word;
+        if (verbs) text += " " + (isOne ? verbs[0] : verbs[1]);
+        return text;
+    }
+
     window.formatCount = formatCount;
+    window.countNoun = countNoun;
 })();

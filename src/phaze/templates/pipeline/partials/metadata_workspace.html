@@ -29,8 +29,8 @@
             {{ ui.metric('Eligible', eligible_value, 'Exact current Extract All selection', 'neutral') }}
             {{ ui.metric('Extraction queued', queued_value, 'Waiting to start, including paused jobs', 'attention') }}
             {{ ui.metric('Extraction active', active_value, 'Picked up by a worker', 'accent') }}
-            {{ ui.metric('Extraction processed', completed_value, 'Successful extraction stage outcomes; file health is separate', 'success') }}
-            {{ ui.metric('Failed', failed_value, 'Terminal outcomes; selectable retries appear under Eligible', 'danger') }}
+            {{ ui.metric('Extraction processed', completed_value, 'Files whose tags were read. File health is counted separately.', 'success') }}
+            {{ ui.metric('Failed', failed_value, 'Files where reading failed. Those you can retry are listed under Eligible.', 'danger') }}
             {{ ui.metric('Files updated · 24h', recent_value, 'Unique files with a successful metadata write', 'accent') }}
             {{ ui.metric('Latest successful write', latest_value, 'When phaze last read and stored a file\'s tags', 'neutral') }}
         {% endcall %}

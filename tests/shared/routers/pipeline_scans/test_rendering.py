@@ -856,7 +856,8 @@ async def test_delete_scan_with_an_in_flight_proposal_is_refused_with_an_alert_a
 
     assert response.status_code == 200, response.text
     assert 'role="alert"' in response.text
-    assert "Cannot delete this scan: 1 file (proposal:executing)" in response.text
+    assert "Cannot delete this scan: 1 file with a rename running now" in response.text
+    assert "proposal:executing" not in response.text
     assert "Nothing was deleted" in response.text
     assert (await session.execute(select(ScanBatch.id).where(ScanBatch.id == batch_id))).scalar_one() == batch_id
     assert (await session.execute(select(FileRecord.id).where(FileRecord.id == file_id))).scalar_one() == file_id

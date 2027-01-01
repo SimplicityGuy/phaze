@@ -482,7 +482,7 @@ def _upgrade_next_action(agents: Sequence[PreflightUpgradeAgent]) -> str:
         steps.append(f"Start {_names(silent)}: run just up-agent on its host, then come back.")
     if revoked:
         steps.append(f"Re-register {_names(revoked)} in Operations (a revoked agent cannot be started again), then come back.")
-    return " ".join(steps) + " Once it reports in, this exception clears and those operations are sent with the next batch."
+    return " ".join(steps) + " Once it reports in, those operations are sent with the next batch."
 
 
 def _build_work_rows(

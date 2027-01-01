@@ -17,7 +17,12 @@
         {# These rows already own guarded refusal/transport feedback and retain original proof. #}
         if (element.hasAttribute('data-tag-approve')) return;
         if (detail.xhr && detail.xhr.status === 409 && detail.target && detail.target.hasAttribute('data-conflict-swap')) return;
-        if (failures.has(element) && failures.get(element).isConnected) return;
+        {# One failure raises several events (a response error, then maybe a target error) on the same request: those keep the first box. A NEW request that fails replaces the old box, so a second press that times out is not left under the earlier "nothing was approved"; the new box is a new role=alert node, so it is read out again. #}
+        const earlier = failures.get(element);
+        if (earlier && earlier.isConnected) {
+            if (detail.xhr && earlier.phazeXhr === detail.xhr) return;
+            earlier.remove();
+        }
         {# phaze-ggrx5: a row that already showed its own specific refusal (Alpine `proposalError`, set by the row's response-error handler before this body listener runs) does not also get the generic box: two boxes for one failure read as two failures. #}
         const reviewRow = element.closest('[data-review-row]');
         if (reviewRow && window.Alpine && window.Alpine.$data(reviewRow).proposalError) return;
@@ -78,6 +83,7 @@
         const host = target && target.hasAttribute('data-poll-preserve-response') ? target
             : element.closest('[data-review-row], [data-junk-group], [data-dupe-group], article, form') || element.parentElement;
         if (host) host.appendChild(panel);
+        panel.phazeXhr = detail.xhr || null;
         failures.set(element, panel);
     }
     document.body.addEventListener('click', function (event) {

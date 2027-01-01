@@ -129,6 +129,10 @@ async def test_dedupe_workspace_preserves_pagination_and_order(
     # copy by it). Assert it is present, then strip it too.
     assert all("current_path" in file for group in actual for file in group["files"])
     actual = [{**group, "files": [{k: v for k, v in file.items() if k != "current_path"} for file in group["files"]]} for group in actual]
+    # phaze-hkbaq: ``tags_read`` is the same kind of additive key (Duplicates says "tags not read yet" only when no metadata row was read).
+    # These files have no metadata row, so the right value is False on every file; assert that, then strip it.
+    assert all(file["tags_read"] is False for group in actual for file in group["files"])
+    actual = [{**group, "files": [{k: v for k, v in file.items() if k != "tags_read"} for file in group["files"]]} for group in actual]
 
     assert actual == expected
     assert len(actual) == 1

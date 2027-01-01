@@ -542,7 +542,7 @@ async def approve_proposal(
     ``store_proposals`` upsert rewrote after the page render -- same id, same PENDING status,
     different ``proposed_filename`` / ``proposed_path`` / ``confidence`` -- fails the guard and
     409s instead of being approved sight-unseen. Absent/blank (no token from the browser, e.g. a
-    bare API PATCH) skips the check -- the pre-existing status-only guard applies on its own.
+    bare API PATCH) is refused with a 400 ("A reviewed proposal version is required"): the check is never skipped.
     """
     parsed_updated_at = _parse_updated_at_token(expected_updated_at)
     if parsed_updated_at is None:

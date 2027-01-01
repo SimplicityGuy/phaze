@@ -51,7 +51,7 @@
                 </td>
             </tr>
         {% else %}
-            <tr><td class="p-4 text-muted" colspan="4">{{ 'No linked CUE companions on this page.' if inventory_view else 'No stored local-source observations on this page. Open a recording to inspect and import its linked companions.' }}</td></tr>
+            <tr><td class="p-4 text-muted" colspan="4">{{ 'No linked CUE companions on this page.' if inventory_view else 'No linked companion files were found for the recordings on this page. Open a recording to review and import its companion files.' }}</td></tr>
         {% endfor %}
         </tbody>
     </table>

@@ -54,7 +54,7 @@
             message='The agents move these files into the hidden quarantine folder, and this cannot be undone.',
             action='/junk-review/bulk', target='#junk-bulk-result', include='[data-junk-select]', close_always=true, tone='danger',
             confirm_label='Quarantine', fields={'action': 'quarantine'}) %}
-    <p data-quarantine-summary class="mt-2 text-sm font-medium text-gray-900 dark:text-gray-100" x-text="'Quarantine ' + window.formatCount(plan.total) + ' approved ' + (plan.total === 1 ? 'copy' : 'copies') + ' in ' + window.formatCount(plan.groups) + ' selected ' + (plan.groups === 1 ? 'group' : 'groups') + '?'"></p>
+    <p data-quarantine-summary class="mt-2 text-sm font-medium text-gray-900 dark:text-gray-100" x-text="'Quarantine ' + window.countNoun(plan.total, 'approved copy', 'approved copies') + ' in ' + window.countNoun(plan.groups, 'selected group') + '?'"></p>
     <ul data-quarantine-list class="relative mt-2 max-h-60 space-y-1 overflow-y-auto" tabindex="0" aria-label="Files that would be moved">
         <template x-for="(name, index) in plan.shown" x-bind:key="index"><li class="break-all font-mono text-[11px] text-gray-700 dark:text-gray-300" x-text="name"></li></template>
         <li x-show="plan.more > 0" class="text-xs text-muted" x-text="'and ' + window.formatCount(plan.more) + ' more.'"></li>

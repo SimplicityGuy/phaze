@@ -93,10 +93,10 @@ async def test_review_changes_sits_beside_an_incident_action_with_the_rails_coun
         # The rail's Changes Review count is the pending-proposal count; the link must agree with it, not with the header's
         # (which also adds tag decisions).
         await page.wait_for_function(
-            "() => [...document.querySelectorAll('[aria-label$=\"changes awaiting review\"]')].some(e => !e.getAttribute('aria-label').startsWith('0 '))",
+            "() => [...document.querySelectorAll('[aria-label$=\"awaiting review\"]')].some(e => !e.getAttribute('aria-label').startsWith('0 '))",
             timeout=20_000,
         )
-        rail = await page.locator('[aria-label$="changes awaiting review"]').first.get_attribute("aria-label")
+        rail = await page.locator('[aria-label$="awaiting review"]').first.get_attribute("aria-label")
         rail_count = rail.split(" ")[0]
         assert rail_count != "0"
         assert " ".join((await link.inner_text()).split()) == f"Review {rail_count} changes →"
