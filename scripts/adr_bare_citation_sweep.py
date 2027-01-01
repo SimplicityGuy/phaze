@@ -114,8 +114,9 @@ LINE_GRANDFATHER = frozenset(
         # MAX_DOCS_FLOOR_MODULES (2026-09-23); then 624 until phaze-1t3e1 inserted the failure-mode-H
         # selector tests above it (2026-09-25); then 763 until phaze-2al7q.3 inserted the re-measured
         # MAX_DOCS_FLOOR_MODULES comment above it (2026-11-12); then 767 until phaze-64ozp inserted
-        # the next re-measured MAX_DOCS_FLOOR_MODULES comment above it (2026-12-31).
-        ("tests/shared/test_fast_gate.py", 770),
+        # the next re-measured MAX_DOCS_FLOOR_MODULES comment above it (2026-12-31); then 770 until
+        # phaze-dwkiq inserted the next one (2026-12-31).
+        ("tests/shared/test_fast_gate.py", 773),
         # This module's own worked examples, in its module docstring above -- same shapes (a) and
         # (b) it names: line 46 retells the historical 0014/0015 renumber collision (today's number
         # to file mapping would misstate what was cited at the time), line 53 quotes

@@ -271,7 +271,7 @@ PHAZE_CLOUD_SCRATCH_DIR=/scratch                               # MUST match this
 # governs concurrency in lane mode; WORKER_MAX_JOBS alone is only a ceiling).
 MODELS_PATH=/models
 PHAZE_AGENT_CA_FILE=/certs/phaze-ca.crt
-PHAZE_IMAGE_TAG=2026.8.4                                      # pulls 2026.8.4-arm64
+PHAZE_IMAGE_TAG=2027.1.0                                      # pulls 2027.1.0-arm64; the release must be published first
 # NO DATABASE_URL. NO SCAN_PATH / PHAZE_AGENT_SCAN_ROOTS (kind=compute relaxes it).
 ```
 

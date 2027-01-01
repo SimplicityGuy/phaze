@@ -790,7 +790,7 @@ These are consumed by the Compose stack (`docker-compose.yml`, `docker-compose.a
 | `REDIS_PASSWORD`   | **Yes**  | (none)        | Password for `valkey-server --requirepass`. Compose fails at parse time if unset (`${REDIS_PASSWORD:?...}`). `.env.example` ships a `changeme` placeholder for dev. **Also read by `phaze.config`** (see the Core settings table above, Redis password encoding) — the api + worker services now pass it through unchanged instead of pre-assembling it into `REDIS_URL`. |
 | `REDIS_BIND_IP`    | No       | `127.0.0.1`   | Host interface to bind Redis `:6379` on. Production overrides to a LAN IP so off-host agents can connect. |
 | `CA_PATH`          | No       | `./certs`     | Host path bind-mounted read-only to `/certs` in agent containers (operator-distributed CA cert). |
-| `PHAZE_IMAGE_TAG`  | Yes      | none          | GHCR release tag pulled by both agent compose files (e.g., `2026.12.3`); compose refuses to start without it. |
+| `PHAZE_IMAGE_TAG`  | Yes      | none          | GHCR release tag pulled by both agent compose files (e.g., `2027.1.0`, the first release whose agents can run Execute; it must be published before it can be pulled); compose refuses to start without it. |
 
 ## Config file format
 
