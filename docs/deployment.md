@@ -42,7 +42,7 @@ The collector uses Docker Compose's `com.docker.compose.project.working_dir` lab
 
 | Service | Image / build | Command | Ports | Role |
 |---------|---------------|---------|-------|------|
-| `api` | build `Dockerfile` | `uv run python -m phaze.entrypoint` | `${API_PORT:-8000}:8000` | FastAPI + admin UI behind TLS. Mounts `${CA_PATH:-./certs}:/certs:rw` for the cert bootstrap. |
+| `api` | build `Dockerfile` | `uv run python -m phaze.entrypoint` | `${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000` | FastAPI + admin UI behind TLS. Loopback-only by default; set `API_BIND_IP` to the app-server's private LAN IP so agents and other machines' browsers reach it (mirrors `REDIS_BIND_IP`). Answers only to the names in `PHAZE_API_TLS_SANS` (see [The API answers only to its own names](#the-api-answers-only-to-its-own-names)). Mounts `${CA_PATH:-./certs}:/certs:rw` for the cert bootstrap. |
 | `worker` | build `Dockerfile` | `uv run saq phaze.tasks.controller.settings` | — | Control-role SAQ worker (`PHAZE_ROLE=control`). Fileless; no volume mounts. |
 | `postgres` | `postgres:19-alpine` | — | `${POSTGRES_BIND_IP:-127.0.0.1}:5432:5432` | Primary database. Loopback-only by default; set `POSTGRES_BIND_IP` to the app-server's private LAN IP in production so agents reach the SAQ broker (mirrors `REDIS_BIND_IP`). `POSTGRES_PASSWORD` is `${POSTGRES_PASSWORD:?}` — compose parse fails if unset. `shm_size: "256m"`  — Docker's 64 MB `/dev/shm` default starves Postgres's parallel dynamic-shared-memory allocations, which surfaces as failed parallel queries and index builds rather than as an obvious out-of-memory; `justfile:21` mirrors the same value for the test container. Data on the `pgdata` named volume mounted at `/var/lib/postgresql`. |
 | `redis` | `valkey/valkey:9-alpine` | `valkey-server --requirepass ${REDIS_PASSWORD:?...}` | `${REDIS_BIND_IP:-127.0.0.1}:6379:6379` | Cache / rate-limit / counters (no longer the SAQ broker — Postgres is, via `PHAZE_QUEUE_URL`). `--requirepass` fails fast at compose-parse time if `REDIS_PASSWORD` is unset. |
@@ -112,8 +112,10 @@ state (`exec:*`, `execdispatch:active`). Replacing the container mid-batch drops
 sentinel and the batch's progress hash, so cut over only with **no execution batch running**:
 
 ```bash
-# Before: `(nil)` (or empty output without a TTY) means no dispatch holds the sentinel.
-docker compose exec redis redis-cli --no-auth-warning -a "$REDIS_PASSWORD" GET execdispatch:active
+# Before: `None` means no dispatch holds the sentinel. (A `redis-cli -a "$REDIS_PASSWORD"` typed in your
+# own shell runs with an empty password, because .env is not loaded there, and only prints NOAUTH.)
+# Runs inside the api container, which has the Valkey password; your own shell does not need it.
+docker compose exec api uv run python -c 'import redis; from phaze.config import get_settings; print(redis.Redis.from_url(get_settings().redis_url).get("execdispatch:active"))'
 docker compose pull redis && docker compose up -d redis
 # After: the healthcheck only proves the server is up -- valkey-cli, like redis-cli, exits 0 on a
 # NOAUTH reply -- so check authentication from the app's side too.
@@ -340,10 +342,18 @@ Phaze selects its settings class at process boot from the `PHAZE_ROLE` env var (
 The `api` container does **not** start uvicorn directly. It runs `uv run python -m phaze.entrypoint`, which:
 
 1. Runs `phaze.cert_bootstrap.ensure_certs_present(/certs, ...)` to generate (or no-op past) the internal CA + leaf cert **before** uvicorn binds.
-2. `os.execvp`-replaces the process with `uvicorn phaze.main:app --ssl-keyfile /certs/phaze-server.key --ssl-certfile /certs/phaze-server.crt`, so signals and PID 1 propagate cleanly.
+2. `os.execvpe`-replaces the process with `uvicorn phaze.main:app --ssl-keyfile /certs/phaze-server.key --ssl-certfile /certs/phaze-server.crt`, so signals and PID 1 propagate cleanly. uvicorn's environment always carries `PHAZE_API_TLS_SANS` and `PHAZE_API_HOST`, defaults filled in, which is what keeps the Host check on.
 3. A failed application startup ends the container non-zero. uvicorn exits 3 ("Application startup failed. Exiting."), and the entrypoint's exit status is the container's, so `restart: unless-stopped` recovers it once the cause is fixed (for example a rotated database or broker password). The broker pool is closed when its connect fails (`ResilientPostgresQueue.connect`); before that fix, its retrying pool workers kept the process alive, and the container stayed up and unhealthy.
 
-The entrypoint reads three env vars, all with safe defaults so a plain `docker compose up` works in dev: `PHAZE_CERTS_DIR` (default `/certs`), `PHAZE_API_HOST` (default `localhost`, baked into the leaf CN), and `PHAZE_API_TLS_SANS` (default `localhost,127.0.0.1,api`). The bootstrap is idempotent — restarts against a populated `/certs/` skip regeneration.
+The entrypoint reads three env vars, all with safe defaults so a plain `docker compose up` works in dev: `PHAZE_CERTS_DIR` (default `/certs`), `PHAZE_API_HOST` (default `localhost`, baked into the leaf CN), and `PHAZE_API_TLS_SANS` (default `localhost,127.0.0.1,api`). An empty or comma-only value means the default. The bootstrap is idempotent — restarts against a populated `/certs/` skip regeneration, and a changed `PHAZE_API_TLS_SANS` re-issues the leaf from the existing CA on the next restart.
+
+### The API answers only to its own names
+
+Every request must name the server in its `Host` header (port ignored): one of the entries in `PHAZE_API_TLS_SANS`, the `PHAZE_API_HOST` name, or `localhost`, `127.0.0.1`, `[::1]` or `api` (the compose service name agents on the app server use). Anything else gets `400` with a message naming `PHAZE_API_TLS_SANS`, on every method, before the same-origin check and before any route runs. A missing, doubled or malformed `Host` gets `400` too, and `X-Forwarded-Host` / `Forwarded` are never read. `/health` is exempt, so a probe can address the server by any IP.
+
+This closes the gap the same-origin check left: it compares `Origin` with the request's own `Host`, so a page whose name was re-pointed at the server (DNS rebinding) sent a matching pair and could approve and execute. The certificate already stopped that over HTTPS; the Host check also covers `just up-dev`'s plain HTTP. `docker-compose.dev.yml` sets `PHAZE_API_TLS_SANS` itself, because `just up-dev` skips the entrypoint.
+
+The check is switched on by the **presence** of `PHAZE_API_TLS_SANS` in the api process's environment. A bare `uvicorn phaze.main:app` without it (the test suite runs this way) answers to any name, and logs `host check OFF` once at startup; a running api logs `host check on: the api answers only to ...` instead.
 
 ## Internal CA / server TLS and bearer authentication
 
@@ -384,6 +394,10 @@ cp .env.example .env
 #            agents can reach the SAQ broker; at the 127.0.0.1 default they cannot
 # Edit .env: set REDIS_PASSWORD to a strong unique value (>= 32 chars)
 # Edit .env: set REDIS_BIND_IP to the app-server's private LAN IP (e.g., 192.168.1.10)
+# Edit .env: set API_BIND_IP to the same LAN IP so agents and other machines reach the API;
+#            at the 127.0.0.1 default only the app server itself can
+# Edit .env: add the app server's LAN name and IP to PHAZE_API_TLS_SANS (e.g.,
+#            localhost,127.0.0.1,api,phaze.lan,192.168.1.10): the API answers only to these names
 # Edit .env: set PHAZE_QUEUE_URL (raw libpq postgresql:// DSN) — the SAQ Postgres broker.
 #            Defaults to the in-compose `postgres` service; treat as a secret (PHAZE_QUEUE_URL_FILE).
 mkdir -p certs   # bind-mount ownership provisioning: own ./certs as the operator (uid 1000) BEFORE `up`
@@ -556,7 +570,10 @@ Edit `.env` to set the required variables. The agent stack uses `${VAR:?msg}` in
   backs `/models`.
 - `CA_PATH=./certs`
 - `PHAZE_AGENT_SCAN_ROOTS=/data/music,/data/concerts`
-- `PHAZE_IMAGE_TAG=2026.12.3` (required: the compose file has no default and refuses to start without it)
+- `PHAZE_IMAGE_TAG=2027.1.0` (required: the compose file has no default and refuses to start without it). Use the release
+  the server runs. 2027.1.0 is the first release that can run Execute, and it must be published before `up` can pull it:
+  `docker manifest inspect ghcr.io/simplicityguy/phaze:2027.1.0` prints `manifest unknown` until it is. See
+  [Pinning the agent image for production](#pinning-the-agent-image-for-production).
 
 See [docs/configuration.md](configuration.md) for the complete env-var reference and defaults.
 
@@ -588,7 +605,7 @@ You should see (per lane worker; `lane=` varies by service):
 
 After each lane completes startup, its heartbeat — an asyncio background task in **each** of the three lane workers (every 30s, each beat tagged with its own lane; see [agent-queue-lanes.md](agent-queue-lanes.md)) — starts firing against `POST /api/internal/agent/heartbeat`.
 
-> **Run both stacks on one host (dev convenience):** `just up-all` runs `docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d`. This is for development only — production keeps the app-server and file-server stacks on separate hosts to preserve filesystem isolation.
+> **Run both stacks on one host (dev convenience):** `just up-all` runs `docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d`. This is for development only — production keeps the app-server and file-server stacks on separate hosts to preserve filesystem isolation. On one host, set `PHAZE_QUEUE_URL` to the host `phaze-db`, a fixed second name of the `postgres` service on the project's own network: the agents refuse the name `postgres`, which on a separate file server is the unresolvable default. The [Quick Start](quick-start.md) walks through it.
 
 ## Step 6 — Verify on the admin page
 
@@ -661,6 +678,16 @@ This workflow produces **three** GHCR artifacts across three build stages (`push
 
 **Release version scheme (CalVer).** Releases use CalVer `YYYY.M.REVISION` with a **bare** tag (no `v` prefix — the first CalVer tag is `2026.7.0`) and a **no-leading-zero month** (`2026.7.0`, not `2026.07.0`). REVISION is a **per-month zero-based** counter: the Nth release within a given `YYYY.M`, starting at `0` and **resetting each calendar month**, so same-month patch releases just increment REVISION (`2026.7.0` → `2026.7.1`). Milestones are named; versions are dated — the two are decoupled.
 
+**Cutting a release.** The release number is static: it lives in `pyproject.toml` and in the `phaze` entry of `uv.lock`, and the header, the agent heartbeat and `scripts/report-deployments.py` all read it from the installed package. A tag alone changes none of them, so the number is set first and the tag second:
+
+1. `just set-release-version` writes the next number to both files. It takes the highest `YYYY.M.REVISION` tag of the current month, plus one (zero in a new month), so it depends on the date: **run it again on the day you release** if the release slips into another month (a December number such as `2026.12.4` becomes `2027.1.0`; the number in this repository is `2027.1.0` for the January release). `just set-release-version 2027.1.0` sets an explicit number. It runs `uv lock --check` afterwards.
+2. Merge that change.
+3. Tag the merge commit with exactly that number, bare (no `v`), and push the tag. Tagging is the operator's step; no recipe or workflow creates or pushes one.
+
+`docker-publish.yml` starts with a `release-version-guard` job that every image-pushing job waits for. On a tag it runs `scripts/release_version.py check-tag <tag>` and fails the run, before any image is built or pushed, when the tag differs from the number in `pyproject.toml` or when `pyproject.toml` and `uv.lock` disagree. `just check-release-version [tag]` runs the same check locally. The workflow is reachable only through `ci.yml`, so a manual or scheduled run passes through the guard too.
+
+**What the header shows between releases.** An image built from `main` carries the number of the commit's `pyproject.toml`, which is the last release's number until `just set-release-version` is merged, and the next release's number from then until it is tagged. Two different `main` builds can therefore report the same number; the header names a release line, not a build. The commit is not shown in the header. The published image carries it as the `org.opencontainers.image.revision` label (`docker inspect`), and `scripts/report-deployments.py` reports the immutable image ID, which tells builds apart.
+
 **Publish triggers.** The committed CI workflow publishes on pushes to `main` and matching
 three-part version tags. A tag created only locally publishes nothing. The workflow matches
 the pushed ref; it does not require Git's annotated-tag form. Tagged releases produce
@@ -695,6 +722,8 @@ Production-critical variables:
 | `POSTGRES_BIND_IP` | app-server | Interface the published `:5432` binds to. Must be the app-server's private LAN IP so agents can open their `PHAZE_QUEUE_URL` psycopg3 pool to the broker — at the `127.0.0.1` default they cannot reach it. Never `0.0.0.0`, never a public IP. Mirrors `REDIS_BIND_IP`. |
 | `REDIS_PASSWORD` | app-server | `valkey-server --requirepass`; compose parse fails if unset. Use a unique high-entropy value (>= 32 chars). |
 | `REDIS_BIND_IP` | app-server | Must be the app-server's private LAN IP so agents on other hosts can reach Redis. Never `0.0.0.0`, never a public IP. |
+| `API_BIND_IP` | app-server | Interface the published API port binds to. Default `127.0.0.1`: only the app server reaches the API. Set it to the app-server's private LAN IP (the same value as `REDIS_BIND_IP`) so file-server agents, cloud and Kueue agents and browsers on other machines reach it. Never `0.0.0.0`, never a public IP. |
+| `PHAZE_API_TLS_SANS` | app-server | The certificate's names **and** the names the API answers to. Every name or IP that agents (`PHAZE_AGENT_API_URL`) and browsers use for the app server must be in it, or they get `400`. |
 | `PHAZE_QUEUE_URL` | app-server + file-server | The SAQ Postgres broker DSN (**raw libpq** `postgresql://…`, NOT `+asyncpg`). On agents it points at the app-server Postgres LAN IP:5432 — open that firewall edge (relaxes). Carries DB credentials; use the `_FILE` secret form. Keep the per-queue pool budget under Postgres `max_connections`. |
 | `PHAZE_AGENT_ENV=production` | file-server | Activates the `AgentSettings` guards: refuses non-`https://` `agent_api_url`  and passwordless `redis_url`. Note: there is no production credential guard on `PHAZE_QUEUE_URL` yet — protect it via the LAN-scoped firewall + a strong DB password. |
 | `PHAZE_AGENT_TOKEN` | file-server | The plaintext bearer token; must match the `token_hash` row in `agents`. Generate via `secrets.token_urlsafe(32)`. |
@@ -724,6 +753,113 @@ services:
 The same pattern works for the agent's bearer token on a file server — mount the secret and set `PHAZE_AGENT_TOKEN_FILE=/run/secrets/phaze_agent_token`. The file's trailing newline is stripped, so the hashed wire string still matches the `token_hash` row (a stray `\n` would otherwise cause a permanent 401). A `_FILE` path that is missing or unreadable fails fast at startup with a clear error.
 
 ## Upgrading: server first, then agents
+
+### Read first: the API does not start until the operator password is set
+
+After this upgrade every page and action of phaze needs one shared operator password, and the `api`
+service does not start without it: `docker-compose.yml` now runs it with `PHAZE_CONTROL_ENV=production`
+(unless `.env` says otherwise), the api image treats an unset `PHAZE_CONTROL_ENV` as production too
+(`PHAZE_API_DEFAULT_ENV=production`, so `docker run` and a hand-written Compose file are the same), and in
+production a missing `PHAZE_OPERATOR_PASSWORD` stops startup with
+`PHAZE_CONTROL_ENV=production requires PHAZE_OPERATOR_PASSWORD (or PHAZE_OPERATOR_PASSWORD_FILE)`.
+Add this line to the app server's `.env` **before** `just up`, with your own passphrase of at least 12
+characters (for example the output of `openssl rand -base64 24`):
+
+```bash
+PHAZE_OPERATOR_PASSWORD=<your passphrase, at least 12 characters>
+```
+
+Or keep it in a file and set `PHAZE_OPERATOR_PASSWORD_FILE` to its path inside the container (see
+[Secrets via files](#secrets-via-files-docker-secrets)); an empty `PHAZE_OPERATOR_PASSWORD=` line left
+beside it counts as unset, so the file is read. A password of only spaces stops startup; one shorter than 12
+characters starts, with a warning in the api log. Then `just up` and open phaze: it asks for the
+password once per browser, and the session lasts 7 days from that login (fixed; using phaze does not extend
+it). Agents, the deployment reporter and `/health` keep their own tokens and need no login, and a batch
+already running is never stopped by a login ending.
+
+**Scripts** log in once and keep the cookie. Put `{"password": "..."}` in a file only you can read, then:
+
+```bash
+curl --cacert ./certs/phaze-ca.crt -c phaze.cookies -H 'Content-Type: application/json' \
+  --data @login.json https://localhost:8000/login
+curl --cacert ./certs/phaze-ca.crt -b phaze.cookies https://localhost:8000/admin/agents
+```
+
+The login answers `204`; a wrong password `401`; more than 5 tries in 15 minutes from one browser (or,
+for a browser that never logged in, from one address) `429` with `Retry-After`.
+
+**Locked out by the attempt limit** (somebody else typed wrong passwords from your address, before your
+browser ever logged in): wait the 15 minutes the message names, or clear the counters at once on the app
+server:
+
+```bash
+docker compose exec api uv run python -c 'import redis; from phaze.config import get_settings; r = redis.Redis.from_url(get_settings().redis_url); keys = list(r.scan_iter("phaze:login:attempts:*")); print(f"cleared {r.delete(*keys) if keys else 0} attempt counter(s)")'
+```
+
+It runs inside the `api` container, which already has the Valkey password, so nothing has to be loaded into
+your own shell first. It deletes only the attempt counters, never a session. The same command is the fix when
+the login says phaze cannot read its login attempt counter (something other than phaze wrote a value that is not
+a count into Valkey): until it is cleared, phaze refuses logins from that browser or address and checks no password.
+
+The address is the one uvicorn reports. uvicorn takes it from `X-Forwarded-For` when the connection comes
+from `127.0.0.1` or `::1` (its `FORWARDED_ALLOW_IPS` default), so a client on the api container's own
+loopback, or a bare `uvicorn` on a host where every local program is loopback, can pick a new address, and so
+a new budget, per try. Clients reaching the published port arrive from Docker's bridge address and cannot.
+(Accepted as low risk.)
+
+**To end every session** (the log-out button in the header ends only that browser's), from a logged-in
+script: `curl --cacert ./certs/phaze-ca.crt -b phaze.cookies -H 'Content-Type: application/json' --data '{"everywhere": "1"}' https://localhost:8000/logout`.
+Changing `PHAZE_OPERATOR_PASSWORD` and restarting the api also ends every session and every browser's
+remembered login. Sessions live in Valkey, so phaze refuses (never opens) while Valkey is down.
+
+`just up-dev` (`docker-compose.dev.yml`) keeps `PHAZE_CONTROL_ENV=dev`: with no password it runs open, and
+every page says so. (The scrypt check, the Valkey sessions, the 7-day life, the attempt limit and the names
+are implementation choices, not settings.)
+
+### Read first: the API listens on 127.0.0.1, and answers only to its own names
+
+This release changes who can reach the application server's API. Do both steps below **before** you run `just up`
+with it, or agents stop working.
+
+**1. The API port is published on `API_BIND_IP`, default `127.0.0.1`.** Until now `docker-compose.yml` published it
+on every interface. After the upgrade, with `API_BIND_IP` unset, only the app server itself reaches the API. These
+lose access:
+
+- every file server: its watcher and its `worker-analyze`, `worker-meta` and `worker-io` agents (no heartbeats,
+  scans, analysis results, tag writes or Execute);
+- the cloud compute agent and Kueue burst pods (they cannot connect to report their results);
+- the deployment reporter (`scripts/report-deployments.py`) if it runs on another machine;
+- every browser on another machine, including the admin UI on a laptop or phone.
+
+One line in the app server's `.env` restores it. Use the app server's private LAN IP: the address your agents
+already reach Postgres and Redis on (`POSTGRES_BIND_IP`, `REDIS_BIND_IP`):
+
+```bash
+API_BIND_IP=192.168.1.10
+```
+
+Then `just up`. Never `0.0.0.0`, never a public IP. (The name `API_BIND_IP` and the `127.0.0.1` default are the
+implementer's decision, not the operator's.)
+
+**2. The API answers only to the names in `PHAZE_API_TLS_SANS`.** It also accepts the `PHAZE_API_HOST` name and
+`localhost`, `127.0.0.1`, `[::1]` and `api`; any other `Host` gets `400`. Agents already verify the certificate's
+names over HTTPS, so an agent that works today uses a name in that list and keeps working (an agent talking plain
+HTTP to `just up-dev` checked nothing, and needs its name added too). Browsers are the hosts
+that change: if you open phaze by a name or IP that is not in the list, you used to click past a certificate
+warning, and now you get `400 phaze does not answer to the name '...'`. Add every name and IP you open it by to
+the existing `PHAZE_API_TLS_SANS` line in the app server's `.env`, for example:
+
+```bash
+PHAZE_API_TLS_SANS=localhost,127.0.0.1,api,phaze.lan,192.168.1.10
+```
+
+Then `just up`. The certificate has to be made again for the new names, and the entrypoint does that itself on that
+restart: a changed SAN list re-issues the leaf certificate, signed by the **same** CA, so no agent needs a new
+`phaze-ca.crt`. A browser that does not trust `phaze-ca.crt` still warns, now without the name mismatch. If
+`PHAZE_API_TLS_SANS` is absent from `.env`, the default `localhost,127.0.0.1,api` applies, so only the app server
+itself and agents that use the name `api` keep working.
+
+### Server first, then agents
 
 Upgrade the **application server first**, then the file-server agents and any burst (Kueue / cloud) images.
 Never the other way round.
@@ -902,10 +1038,18 @@ published release. Pin the release the server runs:
 
 ```bash
 # On the file-server host's .env:
-PHAZE_IMAGE_TAG=2026.12.3
+PHAZE_IMAGE_TAG=2027.1.0
 ```
 
-Then `just up-agent` pulls exactly that version. The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2026.12.3`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
+Then `just up-agent` pulls exactly that version. **The release must exist first.** Check it before you set it:
+
+```bash
+docker manifest inspect ghcr.io/simplicityguy/phaze:2027.1.0
+```
+
+It prints a JSON manifest when the release is published, and `manifest unknown` (exit 1) when it is not; then `up`
+fails the same way. 2027.1.0 is the first release whose agents can run Execute: an agent on 2026.12.3 or older gets no
+Execute work (see [Execute sends file moves only to agents that re-check each claim](#execute-sends-file-moves-only-to-agents-that-re-check-each-claim)). The `docker-publish.yml` workflow tags both `:latest` and `:<version>` on tagged releases. The pin MUST be a 3-part CalVer `YYYY.M.REVISION` value (for example, `2027.1.0`) matching a published release tag (version tags come from matching three-part tag pushes; `main` also publishes development images).
 
 ## Provisioning models
 
@@ -934,6 +1078,8 @@ Before shipping a file-server host to production:
 - [] `POSTGRES_BIND_IP` set to the app-server's private LAN IP — at the `127.0.0.1` default agents cannot reach the `PHAZE_QUEUE_URL` broker on `:5432` (never `0.0.0.0`, never the public IP)
 - [] `REDIS_PASSWORD` set to a unique high-entropy value (>= 32 chars) — never the default
 - [] `REDIS_BIND_IP` set to the app-server's private LAN IP (never `0.0.0.0`, never the public IP)
+- [] `API_BIND_IP` set to the same LAN IP — at the `127.0.0.1` default no agent and no other machine reaches the API
+- [] `PHAZE_API_TLS_SANS` lists every name and IP agents and browsers use for the app server — any other name gets `400`
 - [] `PHAZE_AGENT_ENV=production` — enables the redis-password-required and https-required guards in `AgentSettings`
 - [] `PHAZE_AGENT_TOKEN` generated via `secrets.token_urlsafe(32)`, not a placeholder
 - [] `phaze-ca.crt` distributed via secure channel (scp over SSH, not email/chat)

@@ -30,6 +30,7 @@ rather than via ``SortState.order_by()`` + ``paged_stmt``.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 from operator import itemgetter
 from pathlib import Path
@@ -58,7 +59,7 @@ from phaze.routers.column_sort import DESCENDING, SortableColumn, SortContract
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS, wants_fragment
 from phaze.services.collision import detect_collisions
 from phaze.services.cue_writer import get_recent_cue_writes
-from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, cancel_batch
+from phaze.services.execution_cancel import TERMINAL_BATCH_STATUSES, CancelOutcome, batch_job_notes, cancel_batch
 from phaze.services.execution_dispatch import (
     claim_listed_selection,
     count_revoked_skipped_proposals,
@@ -305,6 +306,9 @@ _REFUSED_TEXT = {
     "started": "These moves have already been started by another Execute. This request started nothing new.",
 }
 _LISTED_TOTAL_DIGITS = 9
+# phaze-kpvij: where a start that sent work lands the operator. ``push`` is off for the same reason as above: the
+# one-shot values (which batch this press started, how many it skipped) must not come back on a reload.
+_STARTED_LOCATION = {"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML", "push": "false"}
 
 
 def _listed_total(raw: str | None) -> int | None:
@@ -376,6 +380,9 @@ async def start_execution(
          whose job provably never reached the broker -- a refused start, a failed or never-reached
          chunk -- and those go back to APPROVED with ``exec_batch_id`` cleared. A chunk whose
          enqueue was ambiguous stays EXECUTING: its job may exist.
+      6. phaze-kpvij (review R2 F1): an htmx start that sent work answers with ``HX-Location`` to a fresh
+         Apply workspace naming the batch (``started``), so the page reads the selection again and stops
+         offering what was just sent. Any other caller, and every refusal, still gets a body.
     """
     # 1. Pre-check collision -- collision_block short-circuits dispatch. Revoked-agent proposals
     # are excluded here too (phaze-p46n4), so this gate's population matches step 2's exactly.
@@ -440,6 +447,14 @@ async def start_execution(
         if reattached is not None:
             return reattached
 
+    # phaze-kpvij (review R2 F1): a start that sent work lands the operator on a fresh Apply workspace, the way cancel
+    # does, so the header, the Execute button and the move list are read again and show the batch, not the list just sent.
+    if wants_fragment(request) and outcome.kind in (DispatchOutcomeKind.STARTED, DispatchOutcomeKind.PARTIAL):
+        values = {"started": str(outcome.batch_id)}
+        if skipped_revoked:
+            values["skipped_revoked"] = str(skipped_revoked)
+        return HTMLResponse("", headers={"HX-Location": json.dumps({**_STARTED_LOCATION, "values": values})})
+
     # The D-11 dispatch INFO line is NOT emitted here: dispatch logging moved with the protocol
     # (phaze-1i0h6.5), so it comes from ``phaze.services.execution_dispatch_protocol`` and fires
     # for every non-HTTP caller too. See ``_dispatched`` there before reaching for it in this file.
@@ -454,7 +469,28 @@ async def start_execution(
 
 # phaze-o63kv: where a cancel lands the operator -- the Apply workspace, re-rendered fresh, so it shows no
 # running batch, the released proposals back under Approved, and a live EXECUTE APPROVED button.
-_CANCEL_LOCATION = json.dumps({"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML"})
+# phaze-kpvij (review R1 F7): it carries one fixed word saying what the cancel did, read back by the workspace
+# (``routers/shell/stage_context``), and ``push`` is off so a reload does not repeat it.
+_CANCEL_LOCATION = {"path": "/s/apply", "target": "#stage-workspace", "swap": "innerHTML", "push": "false"}
+
+
+def cancel_result(outcome: CancelOutcome) -> str:
+    """What a cancel did, as one of the fixed words the Apply workspace knows (``CANCEL_RESULTS``).
+
+    ``cancelled``: the batch was running and is now cancelled. ``finished``: nothing was marked, nothing
+    returned to Approved and nothing is still moving -- the batch had already ended, so nothing was
+    cancelled. ``released``: nothing was marked (the batch had ended, or its record had expired) but
+    proposals it still held were returned to Approved or are still moving, so something did happen.
+    ``waiting`` (phaze-d3m3b): a running job of the batch cannot be read, so the files it holds go back only once it
+    has not changed for 30 minutes; the operator is told so, whatever else the cancel did.
+    """
+    if outcome.unreadable_running:
+        return "waiting"
+    if outcome.marked:
+        return "cancelled"
+    if outcome.released or outcome.still_moving:
+        return "released"
+    return "finished"
 
 
 @router.post(
@@ -470,16 +506,18 @@ async def cancel_execution_batch(request: Request, batch_id: uuid.UUID, session:
     already begun finishes and is reported as usual; the job's later proposals are refused by the
     agent's claim check. :mod:`phaze.services.execution_cancel` holds the protocol and its reasons.
 
-    Idempotent: cancelling a finished or already-cancelled batch changes nothing. An htmx request is
-    sent back to the Apply workspace (``HX-Location``); the body is the outcome, for anything else.
+    Idempotent: cancelling a finished or already-cancelled batch changes nothing, and says so
+    (:func:`cancel_result`). An htmx request is sent back to the Apply workspace (``HX-Location``, with
+    that one fixed word); the body is the outcome, for anything else.
     The confirm dialog that posts here lives on the batch card (``execution/partials/progress.html``).
     """
     outcome = await cancel_batch(session=session, redis_client=request.app.state.redis, task_router=request.app.state.task_router, batch_id=batch_id)
-    headers = {"HX-Location": _CANCEL_LOCATION} if wants_fragment(request) else None
+    result = cancel_result(outcome)
+    headers = {"HX-Location": json.dumps({**_CANCEL_LOCATION, "values": {"cancel": result}})} if wants_fragment(request) else None
     return templates.TemplateResponse(
         request=request,
         name="execution/partials/batch_cancelled.html",
-        context={"request": request, "outcome": outcome},
+        context={"request": request, "outcome": outcome, "result": result},
         headers=headers,
     )
 
@@ -541,13 +579,32 @@ async def _hgetall_or_empty(redis_client: Redis, key: str) -> dict[str, str]:
     return data
 
 
-async def load_active_batch_context(redis_client: Redis, session: AsyncSession | None = None) -> dict[str, object] | None:
+def _started_at(raw: str | None) -> datetime | None:
+    """The batch hash's ``started_at`` (ISO 8601, written by the dispatch seed) as a datetime, or ``None`` if absent or unreadable."""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+async def load_active_batch_context(
+    redis_client: Redis, session: AsyncSession | None = None, *, batch_id: uuid.UUID | None = None
+) -> dict[str, object] | None:
     """The template context for the CURRENTLY RUNNING batch's card, or ``None`` if there isn't one.
 
     Shared by every surface that shows an in-flight batch: a refused ``POST /execution/start``
     (:func:`_reattach_active_progress`) and the Apply workspace on page load (phaze-4hhli), so the
     two cannot disagree about whether a batch is running. Never raises on a Redis fault or a
     reaped hash: both read as "no batch".
+
+    phaze-kpvij: ``batch_id`` asks for one batch by id, for the Apply workspace right after a start or
+    right after the batch ended. A batch that has ENDED (its hash exists and is terminal) is returned
+    even though it no longer holds the lock, so its final counts stay on the page. Any other id, a
+    reaped one or one that is running but is not the lock holder, is ignored and the running batch,
+    if any, is returned as usual. The id is only ever a key to look up, so an id naming nothing
+    shows nothing.
 
     With a ``session`` the context also names the proposals the batch has claimed
     (``batch_proposals``, capped, with ``batch_proposals_total``).
@@ -559,12 +616,20 @@ async def load_active_batch_context(redis_client: Redis, session: AsyncSession |
     except RedisError:
         logger.warning("execution: could not read %s -- rendering as no active batch", ACTIVE_DISPATCH_KEY)
         return None
+    if batch_id is not None and str(batch_id) != active_batch_id:
+        ended = await _hgetall_or_empty(redis_client, f"{BATCH_KEY_PREFIX}{batch_id}")
+        if ended.get("status") in TERMINAL_BATCH_STATUSES:
+            return await _batch_card_context(str(batch_id), ended, session)
     if not active_batch_id:
         return None
     data = await _hgetall_or_empty(redis_client, f"{BATCH_KEY_PREFIX}{active_batch_id}")
     if not data:
         return None
+    return await _batch_card_context(active_batch_id, data, session)
 
+
+async def _batch_card_context(active_batch_id: str, data: dict[str, str], session: AsyncSession | None) -> dict[str, object]:
+    """Project one batch hash into the context ``active_batch.html`` / ``progress.html`` render from."""
     try:
         dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
     except json.JSONDecodeError:
@@ -585,20 +650,28 @@ async def load_active_batch_context(redis_client: Redis, session: AsyncSession |
         "subjobs_expected": int(data.get("subjobs_expected", 0)),
         "agents": _sort_agents_view(_agents_view_from_hash(data, dispatch_summary), sort_state),
         "sort": sort_state,
-        "status": data.get("status", "running"),
+        # phaze-d3m3b: a hash without a status is not running: unknown never reads as running.
+        "status": data.get("status") or "unknown",
+        "stopped_reason": data.get("stopped_reason", ""),
+        "job_notes": [],
+        # phaze-kpvij (review R2 F13): when the batch began, so one that never finishes does not look like one begun a second ago.
+        "started_at": _started_at(data.get("started_at")),
         # The card is describing a batch that already exists: its heading must not claim a dispatch
         # happened now, and must not be overwritten by the SSE ``dispatch_summary`` event.
         "reattached": True,
         "batch_proposals": [],
         "batch_proposals_total": 0,
     }
-    if session is not None:
-        try:
-            rows, total = await list_batch_proposals(session, uuid.UUID(str(active_batch_id)))
-        except ValueError:
-            rows, total = [], 0
+    try:
+        batch_uuid: uuid.UUID | None = uuid.UUID(str(active_batch_id))
+    except ValueError:
+        batch_uuid = None
+    if session is not None and batch_uuid is not None:
+        rows, total = await list_batch_proposals(session, batch_uuid)
         context["batch_proposals"] = rows
         context["batch_proposals_total"] = total
+        if context["status"] == "running":
+            context["job_notes"] = await batch_job_notes(session, batch_uuid)
     return context
 
 
@@ -716,7 +789,7 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
             total = int(data.get("total", 0))
             completed = int(data.get("completed", 0))
             failed = int(data.get("failed", 0))
-            status = data.get("status", "running")
+            status = data.get("status") or "unknown"  # phaze-d3m3b: unknown never reads as running
             try:
                 dispatch_summary: list[dict[str, object]] = json.loads(data.get("dispatch_summary", "[]"))
             except json.JSONDecodeError:
@@ -770,12 +843,12 @@ async def execution_progress(request: Request, batch_id: uuid.UUID) -> EventSour
             # Terminal status: close on either complete OR complete_with_errors
             # (CONTEXT specifics line 264 widens the existing single-status check).
             if status in TERMINAL_BATCH_STATUSES:
-                if status == "cancelled":
-                    msg = f'Batch cancelled. {completed} completed and {failed} failed before it stopped. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
-                elif failed == 0:
-                    msg = f'Execution complete. All {total} files renamed successfully. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
-                else:
-                    msg = f'Execution complete. {completed} succeeded, {failed} failed. <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>'
+                # phaze-kpvij: the sentence lives in one partial, which a card for an already-ended batch renders too.
+                msg = _render_partial(
+                    request,
+                    "execution/partials/batch_terminal_message.html",
+                    {"status": status, "total": total, "completed": completed, "failed": failed, "stopped_reason": data.get("stopped_reason", "")},
+                )
                 yield {"event": status, "data": msg}
                 # phaze-047gd: see the empty-hash terminal path above for why this second yield is
                 # required -- the sse-close listener lives on the sse-connect element and only ever

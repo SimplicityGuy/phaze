@@ -84,7 +84,7 @@ if TYPE_CHECKING:
 # `tests/integration/test_migrations/conftest.py` already defaults to 5433 for this exact
 # reason; this brings the main harness into line with it.
 DEFAULT_TEST_DB_PORT = os.environ.get("PHAZE_TEST_DB_PORT", "5433")
-DEFAULT_TEST_DATABASE_URL = f"postgresql+asyncpg://phaze:phaze@localhost:{DEFAULT_TEST_DB_PORT}/phaze_test"
+DEFAULT_TEST_DATABASE_URL = f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{DEFAULT_TEST_DB_PORT}/phaze_test"
 
 # A ``test`` segment anywhere in the name: ``phaze_test``, ``phaze_test_m7ya``, ``phaze_m7ya_test``.
 # Rejects ``phaze``, ``phaze_prod``, ``testing``, ``latest``, ``contest``.

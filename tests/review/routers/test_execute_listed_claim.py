@@ -75,6 +75,15 @@ def _refusal(response: Response) -> dict[str, object]:
     return dict(location["values"])
 
 
+async def _landed(client: AsyncClient, response: Response) -> str:
+    """Follow a start that sent work to the Apply workspace its HX-Location names (phaze-kpvij), and return that page's text."""
+    assert response.status_code == 200, response.text
+    location = json.loads(response.headers["HX-Location"])
+    assert (location["path"], location["target"], location["push"]) == ("/s/apply", "#stage-workspace", "false")
+    page = await client.get("/s/apply", params=location["values"], headers=_HTMX)
+    return " ".join(BeautifulSoup(page.text, "html.parser").get_text(" ").split())
+
+
 async def _nothing_claimed(session: AsyncSession, redis_client: redis_async.Redis, enqueue: AsyncMock) -> None:
     session.expire_all()
     claimed = (await session.execute(select(RenameProposal.id).where(RenameProposal.exec_batch_id.is_not(None)))).first()
@@ -139,7 +148,7 @@ async def test_a_row_approved_after_the_dialog_loaded_claims_nothing_and_shows_t
     # The new dialog carries the new version, and confirming it runs.
     again = await _open_dialog(client)
     assert again.version != dialog.version
-    assert "Dispatched 3 proposals" in (await _confirm(client, again)).text
+    assert "Dispatched 3 proposals" in await _landed(client, await _confirm(client, again))
 
 
 async def test_a_row_undone_after_the_dialog_loaded_claims_nothing_and_shows_the_new_count(
@@ -289,8 +298,7 @@ async def test_an_unchanged_list_claims_exactly_the_listed_selection_in_chunks_o
 
     response = await _confirm(client, dialog)
 
-    assert response.status_code == 200, response.text
-    assert f"Dispatched {count} proposals" in response.text
+    assert f"Dispatched {count} proposals" in await _landed(client, response)
     chunks = [call.kwargs["payload"].proposals for call in enqueue.await_args_list]
     assert [len(chunk) for chunk in chunks] == [min(_CHUNK_SIZE, count - start) for start in range(0, count, _CHUNK_SIZE)]
     sent = [(item.proposal_id, item.source_path, item.proposed_path, item.proposed_filename) for chunk in chunks for item in chunk]

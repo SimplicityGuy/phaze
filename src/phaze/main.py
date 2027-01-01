@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 import contextlib
 from contextlib import asynccontextmanager
+import os
 from typing import TYPE_CHECKING, cast
 
 from fastapi import APIRouter, FastAPI
@@ -46,6 +47,7 @@ from phaze.routers import (
     health,
     junk_review,
     local_sources,
+    login,
     pipeline,
     pipeline_scans,
     pipeline_stages,
@@ -63,6 +65,7 @@ from phaze.routers import (
     tags,
     tracklists,
 )
+from phaze.routers.request_guards import allowed_api_hosts
 from phaze.routers.shell.error_pages import install_error_handlers
 from phaze.routers.shell.summary import _build_summary_context
 from phaze.runtime_config import get_runtime_config_store
@@ -81,6 +84,7 @@ from phaze.telemetry.db import instrument_engine
 from phaze.telemetry.http import TelemetryMiddleware
 from phaze.utils import raise_if_cancel_requested
 from phaze.version import APP_VERSION
+from phaze.web.login import LoginMiddleware, build_login_state, require_login_configured
 from phaze.web.request_security import RequestSecurityMiddleware
 from phaze.web.saq_mount import build_saq_app
 from phaze.web.static import STATIC_DIR, STATIC_VERSION, RevalidatingStaticFiles
@@ -143,6 +147,12 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
 
     # Configure logging before migrations so startup failures use the normal pipeline.
     configure_logging(level=settings.log_level, json_logs=settings.log_json)
+
+    # phaze-64ozp: the shared operator password. Production without one refuses to start HERE, in the API's
+    # lifespan only (the controller, the CLI and scripts share these settings and never need it), before
+    # anything else is opened.
+    require_login_configured(settings)
+    _app.state.login = build_login_state(settings)
 
     # phaze-mvq8z.5: the reloadable-config store and its SIGHUP + directory-watch triggers, as
     # early as logging allows. RuntimeConfigStore's constructor VALIDATES the process's start-time
@@ -263,6 +273,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     await _app.state.task_router.close()
     await _app.state.remote_lookup.aclose()
     await _app.state.redis.aclose()
+    await _app.state.login.aclose()
     # WR-01: close the factory-attached cache_redis before the pool — disconnect()
     # closes only the psycopg3 pool, leaving the controller queue's Redis client open.
     controller_cache_redis = getattr(_app.state.controller_queue, "cache_redis", None)
@@ -288,6 +299,8 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
 # redirect -- this tuple preserves the EXACT original registration order.
 _ROUTERS: tuple[APIRouter, ...] = (
     health.router,
+    # phaze-64ozp: GET/POST /login, POST /logout, GET /login/status (phaze.web.login holds the rules).
+    login.router,
     companion.router,
     proposals.router,
     execution.router,
@@ -378,11 +391,18 @@ _ROUTERS: tuple[APIRouter, ...] = (
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     app = FastAPI(title="Phaze", version=APP_VERSION, lifespan=lifespan)
-    # phaze-zfbb0: refuse cross-site state-changing requests before routing, for every route at
-    # once (including the /saq mount added in lifespan), and send frame/sniffing headers on every
-    # response. Added FIRST so it sits INSIDE telemetry: Starlette wraps the last-added middleware
-    # outermost, and the refused 403s must still be counted.
-    app.add_middleware(RequestSecurityMiddleware)
+    # phaze-64ozp: every path needs a live operator session unless phaze.web.login lists it as exempt.
+    # Starlette runs the last-added middleware first, so this one runs AFTER the Host and same-origin
+    # checks and before routing, for every route at once (including the /saq mount added in lifespan).
+    app.add_middleware(LoginMiddleware)
+    #
+    # phaze-zfbb0 + phaze-ggg10: refuse a Host that is not one of phaze's names (every method), then
+    # cross-site state-changing requests, before routing, for every route at once (including the
+    # /saq mount added in lifespan), and send frame/sniffing headers on every response. Added
+    # before telemetry so it sits INSIDE it: the refused 400s and 403s must still be counted. The
+    # names are read from the environment once, here; an absent PHAZE_API_TLS_SANS (the test
+    # clients) switches the Host check off, and the middleware logs that at startup.
+    app.add_middleware(RequestSecurityMiddleware, allowed_hosts=allowed_api_hosts(os.environ))
     # Install before routers so all requests use bounded-cardinality route labels.
     app.add_middleware(TelemetryMiddleware)
     for router in _ROUTERS:

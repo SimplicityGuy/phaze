@@ -99,10 +99,10 @@ UNMAPPED_BODY_FIELDS: dict[type[BaseModel], dict[str, str]] = {
         "original_path": "-> resolves FileRecord.original_path Text, not stored on this model; unbounded (rule 2)",
     },
     ProposalStatePatch: {
-        # This schema patches a proposal but writes these two ACROSS models -- both to Text columns,
-        # so rule 2 applies and neither needs a cap.
+        # This schema patches a proposal but writes these two ACROSS models -- to unbounded columns
+        # (Text, and a JSONB entry), so rule 2 applies and neither needs a cap.
         "current_path": "-> FileRecord.current_path Text (agent_proposals.py:116), unbounded (rule 2)",
-        "error_message": "-> RenameProposal.reason Text (agent_proposals.py:105), unbounded (rule 2)",
+        "error_message": "-> RenameProposal.context_used JSONB, its execution_failure entry (phaze-gj5rw), unbounded (rule 2)",
     },
 }
 
@@ -154,6 +154,7 @@ PARAM_CLASSIFICATIONS: dict[tuple[str, str], str] = {
     # Skip and Undo use the same parsed, predicate-only optimistic-concurrency token.
     ("/proposals/{proposal_id}/reject", "expected_updated_at"): _NOT_STORED,
     ("/proposals/{proposal_id}/undo", "expected_updated_at"): _NOT_STORED,
+    ("/proposals/{proposal_id}/review-again", "expected_updated_at"): _NOT_STORED,
     # phaze-y4s6: ``GET /proposals/`` (status/q/sort/order) and the matching four params on
     # ``PATCH /proposals/bulk`` were removed along with the legacy ``#proposal-list-container``
     # surface (``proposal_list.html``/``proposal_table.html``/``pagination.html``/

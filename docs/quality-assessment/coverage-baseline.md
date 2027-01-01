@@ -29,7 +29,7 @@ No alternate collection, sharding, coverage pipeline or relaxed floor was introd
 
 CI's `-q` hides the pytest database header and skip reasons. Therefore an exclusive-lock header
 cannot be attested from this retained transcript. The per-job container provisioning and DSNs
-are retained as isolation evidence. CI uses localhost:5432 inside its disposable job, under the
+are retained as isolation evidence. CI uses 127.0.0.1:5432 inside its disposable job, under the
 existing CI guard exception; this is not a recommendation to use developer port 5432 locally.
 No shared local container was stopped or replaced.
 

@@ -67,7 +67,9 @@ if TYPE_CHECKING:
 # Real Redis is mandatory here; these tests are about a real Lua interpreter's CAS behaviour.
 pytestmark = pytest.mark.integration
 
-_REDIS_URL = os.environ.get("PHAZE_REDIS_URL", "redis://localhost:6380/0")
+_REDIS_URL = os.environ.get("PHAZE_REDIS_URL", "redis://127.0.0.1:6380/0")
+# The same server by IP literal, whatever spelling the caller exported (old shells and CI still say `localhost`).
+_SEAT_IP_URL = _REDIS_URL.replace("//localhost:", "//127.0.0.1:")
 
 
 @pytest_asyncio.fixture
@@ -197,6 +199,36 @@ async def test_n_concurrent_releases_for_the_same_owner_let_exactly_one_delete(
     assert len(successes) == 1, f"exactly one concurrent release must win the DEL, got {len(successes)} of {n}"
     assert len(noops) == n - 1
     assert await str_mode_redis.get(sentinel_key) is None
+
+
+async def test_concurrent_connections_to_the_seat_address_never_wait_on_a_name_lookup(
+    sentinel_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """phaze-yflu8.3: a busy machine's slow ``getaddrinfo`` must not be able to fail the 8-way race above.
+
+    The race opens 8 connections at once, and each one used to resolve ``localhost`` through the
+    default executor; on a loaded machine that lookup outran redis-py's connect timeout. The seat
+    prints an IP literal now, which asyncio connects to without any lookup. This slows every lookup
+    past the connect timeout and connects to the IP literal of the same port and DB whatever spelling
+    the caller exported (an old ``localhost`` export, CI), so it proves the literal needs no lookup;
+    a hostname under the same slowdown fails it (shown by hand in the bead).
+    """
+    loop = asyncio.get_running_loop()
+    real_getaddrinfo = loop.getaddrinfo
+
+    async def slow_getaddrinfo(*args: object, **kwargs: object) -> object:
+        await asyncio.sleep(2.0)
+        return await real_getaddrinfo(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(loop, "getaddrinfo", slow_getaddrinfo)
+    client: redis_async.Redis = redis_async.Redis.from_url(_SEAT_IP_URL, decode_responses=True, socket_connect_timeout=1.0, max_connections=8)
+    try:
+        replies = await asyncio.gather(*(client.set(f"{sentinel_key}:{i}", "x", ex=60) for i in range(8)))
+        assert all(replies)
+    finally:
+        await client.delete(*(f"{sentinel_key}:{i}" for i in range(8)))
+        await client.aclose()
 
 
 async def test_registering_the_script_twice_reuses_the_cached_asyncscript(

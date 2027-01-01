@@ -33,7 +33,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, cast as typing_cast
 import uuid
 
-from sqlalchemy import CursorResult, String, cast as sql_cast, delete, exists, func, select
+from sqlalchemy import CursorResult, String, and_, cast as sql_cast, delete, exists, func, select
 import structlog
 
 from phaze.enums.cue_write import CueWriteStatus
@@ -217,7 +217,22 @@ _BLOCKER_WORDS: dict[str, str] = {
     "tag_write": "has a tag write recorded or queued",
     "cue_write": "has a CUE sheet written, queued or failed mid-write",
     "dedup_resolution": "has a resolved duplicate group",
+    "reviewed_again": "has a failed rename sent back to review, with its audit log",
 }
+
+# phaze-gj5rw (review R1 F2): a PENDING proposal normally has no audit rows, so every row a delete could discard
+# belonged to a reviewed (non-pending) proposal, which blocks on its own. Review again is the one way a PENDING row
+# gets them: it keeps the failed attempt's audit rows (the error, and any proven move). Such a row blocks exactly as it
+# did while it was FAILED, so a delete never quietly drops them.
+_REVIEWED_AGAIN_REASON = "reviewed_again"
+
+
+def _reviewed_again_proposal() -> ColumnElement[bool]:
+    """A PENDING proposal with audit-log rows: a failed rename sent back to review (correlates to ``RenameProposal``)."""
+    return and_(
+        RenameProposal.status == ProposalStatus.PENDING.value,
+        exists().where(ExecutionLog.proposal_id == RenameProposal.id),
+    )
 
 
 def describe_blockers(blockers: dict[str, int]) -> str:
@@ -253,6 +268,12 @@ async def scope_retention_blockers(session: AsyncSession, file_scope: ColumnElem
     )
     for status, count in proposal_rows:
         blockers[f"proposal:{status}"] = count
+
+    reviewed_again = await session.scalar(
+        select(func.count(func.distinct(RenameProposal.file_id))).where(RenameProposal.file_id.in_(in_scope), _reviewed_again_proposal())
+    )
+    if reviewed_again:
+        blockers[_REVIEWED_AGAIN_REASON] = reviewed_again
 
     tag_writes = await session.scalar(select(func.count(func.distinct(TagWriteLog.file_id))).where(TagWriteLog.file_id.in_(in_scope)))
     if tag_writes:
@@ -451,6 +472,8 @@ async def retention_blockers(session: AsyncSession, file: FileRecord, *, content
       already moved the file. A watcher move of it is most likely that execution being observed,
       and re-pointing ``original_path`` would overwrite the record of where it came from.
     - ``proposal:<status>``: a proposal an operator approved or rejected (or that was executed).
+    - ``reviewed_again`` (phaze-gj5rw): a failed rename sent back to review. It is PENDING, but it keeps the failed
+      attempt's audit rows, so it blocks as it did while it was FAILED.
     - ``tag_write``: phaze wrote tags into this file at an operator's request.
     - ``cue_write``: phaze wrote, queued or failed writing a CUE sheet beside this file at an
       operator's request (every ``cue_write_log`` status but ``noop``).
@@ -476,6 +499,8 @@ async def retention_blockers(session: AsyncSession, file: FileRecord, *, content
         )
     ).scalars()
     reasons.extend(f"proposal:{status}" for status in proposal_statuses)
+    if await session.scalar(select(exists().where(RenameProposal.file_id == file.id, _reviewed_again_proposal()))):
+        reasons.append(_REVIEWED_AGAIN_REASON)
     if await session.scalar(select(exists().where(TagWriteLog.file_id == file.id))):
         reasons.append("tag_write")
     if await session.scalar(select(exists().where(CueWriteLog.file_id == file.id, _cue_write_is_applied_work()))):

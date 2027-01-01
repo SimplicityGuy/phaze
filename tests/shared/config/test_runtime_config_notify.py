@@ -52,23 +52,34 @@ async def real_session_factory(async_engine: AsyncEngine) -> AsyncGenerator[asyn
         await cleanup.commit()
 
 
+@pytest.fixture
+def poll_interval_sec() -> float:
+    """The listener's fallback poll. Fast by default, so the poll-healing test needs no real 30s wait.
+
+    A test that must observe NOTIFY alone overrides this with a value far past its own wait (phaze-yflu8.3).
+    """
+    return 0.2
+
+
 @pytest_asyncio.fixture
 async def store_and_sessions(
+    poll_interval_sec: float,
     real_session_factory: async_sessionmaker[AsyncSession],
 ) -> AsyncGenerator[tuple[RuntimeConfigStore, Callable[[], Awaitable[AsyncSession]]]]:
     """A real ``RuntimeConfigStore`` wired to the DB-override layer, with a live LISTEN connection
-    and a fast (0.2s) fallback poll -- fast so the poll-healing test does not need a real 30s wait.
+    and the ``poll_interval_sec`` fallback poll (fast by default).
     """
     settings = ControlSettings()
     store = RuntimeConfigStore(settings, runtime_toml=None, physical_cores=lambda: 64)
     install_runtime_config_overrides(store, real_session_factory)
-    handle = await start_runtime_config_listener(store=store, database_url=TEST_DATABASE_URL, poll_interval_sec=0.2)
+    handle = await start_runtime_config_listener(store=store, database_url=TEST_DATABASE_URL, poll_interval_sec=poll_interval_sec)
     try:
         yield store, real_session_factory
     finally:
         await handle.stop()
 
 
+@pytest.mark.parametrize("poll_interval_sec", [3600.0])  # far past the 5s wait below: only NOTIFY can deliver the override
 @pytest.mark.asyncio
 async def test_a_committed_override_reaches_the_store_via_notify(
     store_and_sessions: tuple[RuntimeConfigStore, async_sessionmaker[AsyncSession]],

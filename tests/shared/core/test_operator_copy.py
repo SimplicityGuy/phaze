@@ -17,6 +17,7 @@ from phaze.config import AgentSettings, BaseSettings, ControlSettings
 from phaze.main import app
 from phaze.models.file import FileRecord
 from phaze.services.pagination import paged_stmt, split_sentinel
+from phaze.web.template_globals import register_page_name_globals
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -223,6 +224,7 @@ def test_guard_preserves_comments_revision_numbers_and_user_names() -> None:
 def test_representative_empty_and_settings_fragments_render_clean() -> None:
     env = Environment(loader=FileSystemLoader(ROOT / "src/phaze/templates"), autoescape=True)
     env.filters["thousands"] = str
+    register_page_name_globals(env)  # the app registers these on every environment; empty_state.html calls register_file_server_words
     empty = env.get_template("pipeline/partials/empty_state.html").render(agents=[])
     rows = [
         {"key": key, "value": field.default, "source": "default", "description": field.description}

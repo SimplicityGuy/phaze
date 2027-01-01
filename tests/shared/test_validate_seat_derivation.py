@@ -155,9 +155,9 @@ def test_the_provisioning_script_emits_only_exports_on_stdout() -> None:
     unredirected = [line.strip() for line in source.splitlines() if line.strip().startswith("echo ") and ">&2" not in line]
 
     assert unredirected == [
-        'echo "export TEST_DATABASE_URL=\\"postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/${main_db}\\""',
-        'echo "export MIGRATIONS_TEST_DATABASE_URL=\\"postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/${migrations_db}\\""',
-        'echo "export PHAZE_REDIS_URL=\\"redis://localhost:${redis_port}/${redis_db}\\""',
+        'echo "export TEST_DATABASE_URL=\\"postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/${main_db}\\""',
+        'echo "export MIGRATIONS_TEST_DATABASE_URL=\\"postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/${migrations_db}\\""',
+        'echo "export PHAZE_REDIS_URL=\\"redis://127.0.0.1:${redis_port}/${redis_db}\\""',
     ], unredirected
     # The two sub-scripts it drives are chatty on stdout; both must be redirected.
     assert "ensure-pg-database.sh" in source and re.search(r"ensure-pg-database\.sh[^\n]*>&2", source)

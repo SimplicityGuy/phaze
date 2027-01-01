@@ -76,8 +76,10 @@
         </p>
     </div>
     {% if not rows %}
-    {% set _no_agents %}Provision an agent token via psql, then run <code class="font-mono bg-gray-100 dark:bg-phaze-panel px-1 rounded">just up-agent</code> on the file server. Once the worker boots, it will appear here within a few seconds.{% endset %}
-    {{ ui.state('empty', 'No agents registered yet', _no_agents) }}
+    {# phaze-yic78: the register step, in the words Summary and Discover use. The command is the one docs/deployment.md Step 3 gives; nobody inserts a token by hand. #}
+    {% set _words = register_file_server_words() %}
+    {{ ui.state('empty', _words[0], _words[1]) }}
+    {% with command = add_file_server_command %}{% include "admin/partials/_add_file_server_command.html" %}{% endwith %}
     {# phaze-w92dg: the no-rows branch renders no <table>, but the never-auto-collapse invariant
        ("every response carries the open detail row's id while the URL still asks for it" — see the
        carrier comment in the tbody below) must hold here too, or one all-degraded tick would destroy

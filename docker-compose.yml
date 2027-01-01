@@ -22,7 +22,11 @@ services:
       dockerfile: Dockerfile
     command: uv run python -m phaze.entrypoint
     ports:
-      - "${API_PORT:-8000}:8000"
+      # phaze-ggg10: loopback by default, like POSTGRES_BIND_IP and REDIS_BIND_IP below. Set
+      # API_BIND_IP to the app server's private LAN IP so file servers, cloud and Kueue agents and
+      # browsers on other machines can reach the API; at the default only this host can. Never
+      # a public IP. (The name and the default are the implementer's decision, phaze-ggg10.)
+      - "${API_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     env_file: .env
     environment:
       # phaze-hti8: Redis runs with `--requirepass ${REDIS_PASSWORD}` (below), so
@@ -52,6 +56,10 @@ services:
       # tests/agents/deployment/test_api_filesystem_isolation.py::
       # test_compose_authenticated_redis_url_outranks_dotenv_alias.
       - "REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+      # phaze-64ozp: a shipped api is production unless .env says PHAZE_CONTROL_ENV=dev, so it refuses to start
+      # without PHAZE_OPERATOR_PASSWORD (or PHAZE_OPERATOR_PASSWORD_FILE) instead of running with no login. The
+      # setting's only other effect, refusing a passwordless Redis URL, is met by REDIS_PASSWORD above.
+      - "PHAZE_CONTROL_ENV=${PHAZE_CONTROL_ENV:-production}"
       # phaze-bvkah: the api service has NO models volume (DIST-01) but still reads
       # config.py's `models_path` field via `env_file: .env`, and that value is forwarded
       # VERBATIM to the agent as the model-load path in every process_file payload
@@ -169,6 +177,19 @@ services:
       - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
     ports:
       - "${POSTGRES_BIND_IP:-127.0.0.1}:5432:5432"
+    # phaze-dwkiq: a second, fixed name for this service on the project's own network. On one host
+    # (`just up-all`: this file plus docker-compose.agent.yml, one project, one network) the agent
+    # lanes reach Postgres as the SAQ broker, but AgentSettings refuses a PHAZE_QUEUE_URL whose host
+    # is `postgres` -- on a separate file server that name is the unresolvable default, and the guard
+    # stays. `phaze-db` passes it and resolves for api, worker and agents alike, whatever the
+    # folder or project is called. The alias is scoped to this project's `default` network, so two
+    # projects on one Docker host each resolve it to their own Postgres.
+    # (Short on purpose: the operator guides must name it, and their tracking-label guard reads
+    # `phaze-` plus four or more letters as a bead id.)
+    networks:
+      default:
+        aliases:
+          - phaze-db
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-phaze}"]
       interval: 5s

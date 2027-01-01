@@ -1,0 +1,15 @@
+{# phaze-kpvij: the one sentence for a batch that has ended. The SSE stream sends it on the terminal event
+   (routers/execution.execution_progress), and a card rendered for a batch that has already ended shows it from the
+   start (execution/partials/progress.html), so the two cannot word the same end differently.
+
+   Context: status ("complete" · "complete_with_errors" · "cancelled" · "stopped"), total, completed, failed (ints), and
+   stopped_reason (str, for "stopped" only: why the reconciler ended it, phaze-d3m3b). #}
+{%- if status == "cancelled" -%}
+Batch cancelled. {{ completed | thousands }} completed and {{ failed | thousands }} failed before it stopped.
+{%- elif status == "stopped" -%}
+<span data-batch-stopped>Batch stopped. {{ stopped_reason or "No job of this batch is left." }} {{ completed | thousands }} completed and {{ failed | thousands }} failed before it stopped. The files it still held are back in Approved: press Execute to try them again.</span>
+{%- elif failed == 0 -%}
+Execution complete. All {{ total | thousands }} files renamed successfully.
+{%- else -%}
+Execution complete. {{ completed | thousands }} succeeded, {{ failed | thousands }} failed.
+{%- endif %} <a href="/s/audit" class="text-link hover:underline ml-2">View Audit Log</a>{% if failed %} {% include "execution/partials/_review_failed_link.html" %}{% endif %}

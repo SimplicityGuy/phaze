@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from phaze.models.proposal import ProposalStatus
 from tests.browser.helpers import open_shell
 
 
@@ -45,19 +44,27 @@ async def test_a_batch_in_flight_is_on_the_page_when_it_loads(page: Any, seed: A
     assert await page.locator("[data-execute-empty]").count() == 0, "the page still says there is nothing to execute"
 
 
-async def test_a_refused_start_says_nothing_was_dispatched(page: Any, seed: Any) -> None:
-    """A second Execute while the first batch runs is refused, and the page says so above the running batch."""
+async def test_a_refused_start_says_nothing_was_dispatched(open_page: Any, seed: Any) -> None:
+    """An Execute confirmed in a second tab after the first tab's batch started is refused, and says so above the running batch.
+
+    phaze-kpvij: Execute is off on a page that already shows a running batch, so the refusal is reached the way an
+    operator reaches it: a dialog opened before the batch started, in another tab, confirmed after.
+    """
     await seed.approved_proposals(1)
-    await open_shell(page, "/s/apply")
-    await _execute_through_the_dialog(page)
-    await page.wait_for_selector("#apply-execute-response [sse-connect]", timeout=30_000)
+    first = await open_page("desktop")
+    second = await open_page("desktop")
+    await open_shell(second, "/s/apply")
+    await second.locator('button[aria-label^="Review and execute"]').click()
+    await second.locator("#apply-confirm").wait_for(state="visible")
 
-    await seed.proposal(status=ProposalStatus.APPROVED, filename="<set-09>.mp3")
-    await open_shell(page, "/s/apply")
-    await _execute_through_the_dialog(page)
-    await page.wait_for_selector("[data-batch-refused]", timeout=30_000)
+    await open_shell(first, "/s/apply")
+    await _execute_through_the_dialog(first)
+    await first.wait_for_selector("#apply-execute-response [sse-connect]", timeout=30_000)
 
-    text = await page.locator("#apply-execute-response").inner_text()
+    await second.locator("#apply-confirm button:has-text('Execute')").click()
+    await second.wait_for_selector("[data-batch-refused]", timeout=30_000)
+
+    text = await second.locator("#apply-execute-response").inner_text()
     assert _REFUSAL in text
     assert "Dispatched" not in text
     assert text.index(_REFUSAL) < text.index("Batch in progress")

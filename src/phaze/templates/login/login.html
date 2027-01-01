@@ -1,0 +1,48 @@
+{# phaze-64ozp: the login page. Stands alone (no shell, no htmx, no Alpine): it must work with no session, so it loads only
+   files under /static, which need none. One field and one button; the browser's password manager fills it
+   (autocomplete="current-password", with a hidden user name so it has something to file the password under). #}
+{% import "ui/primitives.html" as ui %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>Log in | Phaze</title>
+    <link rel="icon" type="image/x-icon" href="{{ static_url('favicon.ico') }}">
+    <link rel="stylesheet" href="{{ static_url('vendor/fonts/fonts.css') }}">
+    <link rel="stylesheet" href="{{ static_url('css/app.css') }}">
+    {# The shell's theme choice (localStorage 'phaze-theme'), applied before the first paint, as shell.html does. #}
+    <script>
+        (function () {
+            var mode = 'auto';
+            try { mode = localStorage.getItem('phaze-theme') || 'auto'; } catch (e) {}
+            var dark = mode === 'dark' || (mode === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+            document.documentElement.classList.toggle('dark', dark);
+        })();
+    </script>
+</head>
+<body class="bg-white dark:bg-phaze-bg text-gray-900 dark:text-gray-200 min-h-screen flex items-center justify-center px-4">
+    <main class="w-full max-w-sm">
+        <h1 class="text-2xl font-semibold mb-6">Log in to Phaze</h1>
+        {% if message %}
+        <p id="login-message" role="status" class="mb-4 rounded-lg border border-gray-200 dark:border-phaze-border bg-gray-50 dark:bg-phaze-panel p-3 text-sm">{{ message }}</p>
+        {% endif %}
+        {% if error %}
+        <p id="login-error" role="alert" class="mb-4 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950 p-3 text-sm text-red-900 dark:text-red-100">{{ error }}</p>
+        {% endif %}
+        {# nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -- no CSRF token: request_security.py refuses every changing request not from phaze's own origin (test_unsafe_route_origin_inventory.py). #}
+        <form method="post" action="/login" class="flex flex-col gap-4">
+            <input type="hidden" name="next" value="{{ next_target }}">
+            <input type="text" name="username" value="operator" autocomplete="username" hidden>
+            <label for="login-password" class="text-sm font-medium">Operator password</label>
+            <input id="login-password" name="password" type="password" required autofocus maxlength="1024"
+                   autocomplete="current-password"
+                   {% if error %}aria-invalid="true" aria-describedby="login-error"{% endif %}
+                   class="w-full rounded-md border border-gray-300 dark:border-phaze-border bg-white dark:bg-phaze-panel px-3 py-2 text-base focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+            <button type="submit" class="{{ ui.btn('primary', 'md', 'w-full') }}">Log in</button>
+        </form>
+        <p class="mt-6 text-sm text-muted">The password is the one set in the server's .env as PHAZE_OPERATOR_PASSWORD.</p>
+    </main>
+</body>
+</html>

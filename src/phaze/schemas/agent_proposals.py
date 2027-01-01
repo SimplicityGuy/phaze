@@ -33,6 +33,16 @@ class ProposalStatePatch(BaseModel):
     file_state: Literal["moved", "unchanged"] | None = None
     current_path: str | None = None
     error_message: str | None = None
+    batch_id: uuid.UUID | None = None
+    """The Execute batch whose job sends this report (phaze-d3m3b). The controller refuses a ``failed`` report from a
+    batch that no longer holds the row, and lets a late ``executed`` correct a FAILED row only with proof that the move
+    happened (``routers/agent_proposals.patch_proposal_state``). ``None``: an agent older than this field, whose
+    reports are handled as before it existed. Sent only when set (the client dumps with ``exclude_unset``), so such an
+    agent's body is unchanged; a controller older than the field answers 422 to it, so the controller deploys first."""
+    execution_log_id: uuid.UUID | None = None
+    """The audit row of the attempt this report is about (phaze-d3m3b), sent with a ``failed`` report. When the report is
+    refused (a batch that no longer holds the row), the controller ends that row FAILED with the report's error if it
+    is still open, so a lost audit-log report never leaves the attempt IN_PROGRESS."""
 
     @field_validator("current_path", mode="after")
     @classmethod
@@ -124,3 +134,55 @@ class ProposalExecutionClaim(BaseModel):
     batch_id: uuid.UUID
     proposed_path: str
     proposed_filename: str
+
+
+ALREADY_EXECUTED_BY_THIS_BATCH = "proposal is already executed by this batch"
+"""The claim check's 409 detail for a proposal this same batch already moved and reported (phaze-7c4gr, review R1 F4).
+
+A second delivery of a finished job asks again for every proposal. The agent compares the detail with this
+constant and skips such a proposal: nothing moved, nothing counted, no audit row. Any other 409 is a refusal.
+"""
+
+MISSING_SOURCE_PHRASE = "the source is missing"
+"""Words every agent failure for a proposal whose source was already gone carries (``tasks/execution._settle_missing_source``).
+
+The controller reads them (``services.proposal_review_again.attempt_evidence``) to tell the operator, on a row reviewed
+again, that the file may already be at its destination. One constant, so the two sides cannot drift apart.
+"""
+
+RECOVERED_MOVE_OPERATION = "move (recovered)"
+"""``ExecutionLog.operation`` of a row the CONTROLLER wrote from an agent's commit flag (phaze-7c4gr).
+
+The agent writes ``moved:<proposal_id>`` into its job's metadata right after a move commits on disk. When the
+job died before its reports landed, ``services.execution_evidence`` copies that flag into the audit log under
+this operation, so the row is told apart from one the agent reported, without an error message (the audit page
+shows ``error_message`` as a failure).
+"""
+
+
+def destination_display(proposed_path: str, proposed_filename: str) -> str:
+    """The destination as an audit row records it: the relative folder and the file name (``""`` folder: the name alone)."""
+    return f"{proposed_path.rstrip('/')}/{proposed_filename}" if proposed_path else proposed_filename
+
+
+class PriorMove(BaseModel):
+    """A finished move of this proposal from the file's current path, as the controller's audit log records it."""
+
+    # ``extra="ignore"``: a newer controller may say more; the agent reads only these.
+    model_config = ConfigDict(extra="ignore")
+
+    execution_log_id: uuid.UUID
+    destination_path: str  # ``destination_display`` of the destination that move wrote
+    recovered: bool = False  # the row was written by the controller from the job's commit flag
+
+
+class ProposalClaimAnswer(BaseModel):
+    """The claim check's 200 body (phaze-7c4gr): yes, and an earlier attempt of this proposal already finished a move.
+
+    The route answers a bare 204 when there is no such record, exactly as before. An agent built before this
+    bead reads only the status code, so it ignores this body and behaves as it always did.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    prior_move: PriorMove | None = None

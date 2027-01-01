@@ -24,6 +24,7 @@ from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import agent_proposals
+from phaze.schemas.agent_proposals import ALREADY_EXECUTED_BY_THIS_BATCH
 
 
 if TYPE_CHECKING:
@@ -212,7 +213,9 @@ async def test_a_row_not_executing_is_409_whatever_batch_it_names(
     async with _client(session, token) as ac:
         response = await ac.post(f"/api/internal/agent/proposals/{proposal.id}/claim", json=_body(batch_id))
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == f"proposal is {status.value}, not executing"
+    # phaze-7c4gr (review R1 F4): a row this same batch already executed has its own detail, which the agent skips.
+    expected = ALREADY_EXECUTED_BY_THIS_BATCH if status is ProposalStatus.EXECUTED else f"proposal is {status.value}, not executing"
+    assert response.json()["detail"] == expected
 
 
 async def test_a_missing_proposal_is_409_not_404(session: AsyncSession, seed_test_agent: tuple[Agent, str]) -> None:

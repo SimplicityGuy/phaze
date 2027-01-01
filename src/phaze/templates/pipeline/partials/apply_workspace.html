@@ -33,20 +33,31 @@
    different next actions. Neither is a tooltip; `title=` alone is unreachable by keyboard and touch.
 
    Response sink: `#apply-execute-response` is a SIBLING of the trigger, never its ancestor
-   (phaze-thd6) -- POST /execution/start answers with progress.html, collision_block.html or
-   dispatch_in_progress.html, none of which re-renders the button. NO second poll (R-2): the progress
-   card that lands here opens its own SSE stream, and the workspace itself starts no timer. #}
+   (phaze-thd6) -- POST /execution/start answers a refusal with collision_block.html, active_batch.html or
+   dispatch_in_progress.html, none of which re-renders the button. phaze-kpvij (review R2 F1): a start that SENT work
+   answers with HX-Location instead, so this whole workspace is rendered again (`started=<batch id>`) and the header,
+   the button and the list stop offering what was just sent. NO second poll (R-2): the progress card opens its own SSE
+   stream, the workspace itself starts no timer, and the card asks for this workspace once, when its batch ends. #}
 {% import "pipeline/partials/_workspace_scaffold.html" as ws %}
 {% import "ui/primitives.html" as ui %}
 {# phaze-tzy6s.17 / ADR-0008 (changes review approval boundary) operator vocabulary: "needing review", not "pending review". #}
+{# phaze-kpvij (review R2 F1): while a batch runs, the header names it, and approved rows wait for it rather than being "ready". #}
+{% if batch_running %}
+{% set subcount = "'Batch running: " ~ (active_batch.total | count_noun("proposal")) ~ " · " ~ (preflight.total | thousands) ~ " approved, waiting · " ~ (stats.pending | thousands) ~ " still needing review'" %}
+{% else %}
 {% set subcount = "'" ~ (preflight.total | thousands) ~ " ready to execute · " ~ (stats.pending | thousands) ~ " still needing review'" %}
+{% endif %}
 {% set _apply_btn = ui.btn('primary', 'md') %}
 {% set _eyebrow = 'font-jura text-[11px] uppercase tracking-[0.2em] text-muted ' %}
 {% set actions %}
     {# R-4 mass-action guard. The button no longer dispatches directly: it opens the shared
        confirmation dialog, which owns the hx-post. hx-disabled-elt/controllerBusy still gate it. #}
+    {# phaze-kpvij: off while a batch runs, with the reason on the page; the card's end refresh turns it back on. #}
     <button type="button"
-            {% if preflight.can_execute %}
+            {% if batch_running %}
+            disabled
+            aria-describedby="apply-batch-running-reason"
+            {% elif preflight.can_execute %}
             onclick="document.getElementById('apply-confirm').showModal()"
             :disabled="$store.pipeline.controllerBusy > 0"
             {% else %}
@@ -61,7 +72,26 @@
        empty:hidden until it fires. #}
     {# NOTE the sink must stay byte-empty when no batch runs (whitespace defeats empty:hidden). phaze-4hhli (review R1 F2): a batch already in flight is rendered here on page load, the same card a
        refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch. #}
-    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, reattached = true %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
+    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, skipped_revoked = skipped_revoked, started_at = active_batch.started_at, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, stopped_reason = active_batch.stopped_reason, job_notes = active_batch.job_notes, reattached = not started_now %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
+
+    {% if batch_running %}
+    <p id="apply-batch-running-reason" data-batch-running-reason class="px-6 pt-2 text-xs text-muted">Execute is off while this batch runs. It comes back on by itself when the batch ends.</p>
+    {% endif %}
+
+    {# phaze-kpvij (review R1 F7): what the last cancel did, from one fixed word (routers/execution.cancel_result). #}
+    {% if cancel_result %}
+    <div class="px-6 pt-4">
+        {% if cancel_result == "finished" %}
+        {{ ui.actionable_alert(title="Already finished", message="This batch had already finished. Nothing was cancelled.", tone="info", id="apply-cancel-result") }}
+        {% elif cancel_result == "waiting" %}
+        {{ ui.actionable_alert(title="Batch cancelled, one job cannot be read", message="No new file will be started. A job of this batch cannot be read, so its files stay held until it has not changed for about 30 minutes. Then they go back to Approved by themselves.", tone="attention", id="apply-cancel-result") }}
+        {% elif cancel_result == "released" %}
+        {{ ui.actionable_alert(title="The batch had already ended", message="Nothing was running to cancel, but the batch still held proposals. Those it had not started went back to Approved; a file already moving finishes and is recorded.", tone="info", id="apply-cancel-result") }}
+        {% else %}
+        {{ ui.actionable_alert(title="Batch cancelled", message="No new file will be started. Proposals it had not started went back to Approved; a file already moving finishes and is recorded.", tone="info", id="apply-cancel-result") }}
+        {% endif %}
+    </div>
+    {% endif %}
 
     {# phaze-np6nr: a refused Execute lands here with the reason. `was` is the count its button showed; `now` is this render's. #}
     {% if execute_refused %}
@@ -84,7 +114,7 @@
     </div>
     {% endif %}
 
-    {% if not preflight.total and not preflight.conflicts and not preflight.exclusions and not active_batch %}
+    {% if not preflight.total and not preflight.conflicts and not preflight.exclusions and not batch_running %}
     <div class="px-6 pt-4">
         <section id="apply-blocked-reason" data-execute-empty class="rounded-xl border border-gray-200 p-4 dark:border-phaze-border">
             <h2 class="text-sm font-semibold">No approved operations ready to execute</h2>
@@ -93,7 +123,8 @@
                class="{{ ui.btn('secondary', 'md', 'mt-3') }}">Open Review</a>
         </section>
     </div>
-    {% elif preflight.blocked_reason %}
+    {# phaze-kpvij (review R2 F13): "nothing approved" is not a fault while a batch runs; its card already says what is happening. #}
+    {% elif preflight.blocked_reason and not (batch_running and not preflight.total and not preflight.conflicts and not preflight.exclusions) %}
     <div class="px-6 pt-4">
         {{ ui.actionable_alert(
             title="Execution unavailable",
@@ -130,7 +161,7 @@
 
     {% if preflight.operations %}
     <div class="px-6 pt-4">
-        <p class="{{ _eyebrow }} mb-2">Will run — {{ preflight.total | thousands }} operation{{ '' if preflight.total == 1 else 's' }}</p>
+        <p class="{{ _eyebrow }} mb-2">{% if batch_running %}Waiting for the running batch{% else %}Will run{% endif %} — {{ preflight.total | thousands }} operation{{ '' if preflight.total == 1 else 's' }}</p>
         <ul class="space-y-2">
             {% for op in preflight.operations %}
             <li class="rounded-lg border border-gray-200 p-3 dark:border-phaze-border">
@@ -152,7 +183,7 @@
        confirmed after such a change claims nothing and comes back here with the new list (phaze-np6nr). #}
     {% if preflight.files %}
     <div data-execute-moves class="px-6 pt-4">
-        {% if active_batch %}{% set _moves_heading = "Approved, waiting for the running batch" %}{% elif preflight.conflicts %}{% set _moves_heading = "Approved, blocked by destination conflicts" %}{% elif not preflight.can_execute %}{% set _moves_heading = "Approved, not moving" %}{% else %}{% set _moves_heading = "Will move" %}{% endif %}
+        {% if batch_running %}{% set _moves_heading = "Approved, waiting for the running batch" %}{% elif preflight.conflicts %}{% set _moves_heading = "Approved, blocked by destination conflicts" %}{% elif not preflight.can_execute %}{% set _moves_heading = "Approved, not moving" %}{% else %}{% set _moves_heading = "Will move" %}{% endif %}
         <p data-execute-moves-total class="{{ _eyebrow }} mb-2">{{ _moves_heading }} — {{ preflight.total | count_noun("file") }}{% if preflight.files_more %} · first {{ preflight.files | length }} of {{ preflight.total | thousands }} listed{% endif %}</p>
         <ul class="space-y-1.5 text-[11px]">
             {% for f in preflight.files[:20] %}
@@ -282,7 +313,7 @@
         {% endcall %}
     </div>
 
-    {% if preflight.can_execute %}
+    {% if preflight.can_execute and not batch_running %}
     {% call ui.confirmation(
         id="apply-confirm",
         title="Execute " ~ (preflight.total | thousands) ~ " approved operation" ~ ("" if preflight.total == 1 else "s") ~ "?",
@@ -296,13 +327,16 @@
         confirm_label="Execute " ~ (preflight.total | thousands),
         cancel_label="Cancel",
         tone="attention",
+        size="wide",
         fields={"selection_version": preflight.selection_version, "listed_total": preflight.total}) %}
         {# phaze-np6nr: `selection_version` is the version of the list below, from the same preflight, so the claim runs exactly this
            list or nothing. Nothing re-renders this dialog except a full workspace render, which re-renders the list with it. #}
         {# phaze-1o8sm: the files the dispatch will move, from the SAME selection the claim uses. #}
+        {# phaze-kpvij (review R3 F5): after a move the old path exists only in Postgres (docs/runbook.md), so the dialog says to back it up first. #}
+        <p data-execute-backup class="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-warn dark:border-amber-700 dark:bg-amber-950"><span class="font-semibold">Back up first:</span> run <code class="font-mono">just backup-db</code>. After the move, the old paths are kept only in the database.</p>
         <div data-execute-file-list class="mt-3">
             <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">Will move{% if preflight.files_more %} — first {{ preflight.files | length }} of {{ preflight.total | thousands }}{% endif %}:</p>
-            <ul class="relative mt-1 max-h-48 space-y-1.5 overflow-y-auto text-[11px]">
+            <ul data-execute-file-scroll class="relative mt-1 max-h-[40dvh] space-y-1.5 overflow-y-auto text-[11px]">
                 {% for f in preflight.files %}
                 <li data-execute-file class="rounded-md bg-gray-50 px-2 py-1 dark:bg-phaze-bg">
                     <span class="block break-all font-mono text-gray-700 dark:text-gray-300">{{ f.source_path }}</span>

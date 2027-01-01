@@ -61,6 +61,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal, allowed_from
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 from phaze.services.agent_capabilities import execute_capable_agent_ids
 from phaze.services.destination_validation import DestinationViolation, source_name_of, validate_proposed_destination
+from phaze.services.execution_evidence import save_proofs_before_unstarted_release
 from phaze.services.stage_status import dedup_resolved_clause
 
 
@@ -490,6 +491,7 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
     late = {row.proposal_id: violations for row in rows if (violations := _row_violations(row))}
     if late:
         _log_refused(batch_id, late)
+        # No release rule here (phaze-yflu8.4): these rows were claimed in this transaction under a batch id minted for it, so no job exists yet.
         await session.execute(
             update(RenameProposal)
             .where(RenameProposal.id.in_(list(late)), RenameProposal.exec_batch_id == batch_id)
@@ -594,6 +596,12 @@ async def release_unsent_proposals(session: AsyncSession, batch_id: uuid.UUID, p
     """
     await session.rollback()
     ids = list(proposal_ids)
+    if not ids:
+        return 0
+    # phaze-yflu8.4, the release rule: these rows never started (no job of theirs reached the broker), so it is the
+    # unstarted-release form, which saves whatever the batch's job rows prove and never blocks the release. The UPDATE
+    # itself says ``exec_started_at IS NULL``: a row a claim stamped after all (its job did land) is the job's to report.
+    await save_proofs_before_unstarted_release(session, batch_id, set(ids))
     released = 0
     for start in range(0, len(ids), _RELEASE_PAGE):
         result = await session.execute(
@@ -602,6 +610,7 @@ async def release_unsent_proposals(session: AsyncSession, batch_id: uuid.UUID, p
                 RenameProposal.id.in_(ids[start : start + _RELEASE_PAGE]),
                 RenameProposal.status == ProposalStatus.EXECUTING.value,
                 RenameProposal.exec_batch_id == batch_id,
+                RenameProposal.exec_started_at.is_(None),
             )
             .values(status=ProposalStatus.APPROVED.value, exec_batch_id=None, updated_at=func.now())
         )

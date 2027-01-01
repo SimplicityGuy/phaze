@@ -17,6 +17,7 @@ import pytest
 from saq.job import Status
 
 from phaze.services import execution_cancel
+from phaze.tasks._shared import queue_defaults
 
 
 if TYPE_CHECKING:
@@ -72,12 +73,15 @@ async def test_only_a_queued_job_is_aborted_and_an_active_one_is_left_running(
 
 async def test_a_queued_retry_whose_first_attempt_ran_is_never_aborted(
     stage_env: tuple[PostgresQueue, async_sessionmaker[AsyncSession]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A committed move whose report failed: the attempt died, SAQ re-queued the job, and cancel must leave it.
 
     The job is driven through SAQ's own worker bookkeeping (``attempts += 1`` and ACTIVE at start, as
     ``Worker.process`` does) and SAQ's own ``Queue.retry``, so the row is the one a real retry leaves.
     """
+    # The 120 s wait before a retry (phaze-d3m3b) is not what this test is about: the replay is dequeued at once.
+    monkeypatch.setitem(queue_defaults._FUNCTION_RETRY_DELAY_POLICY, "execute_approved_batch", 0)
     queue, session_factory = stage_env
     batch_id = uuid.uuid4()
     job = await queue.enqueue(
@@ -144,6 +148,8 @@ async def test_a_job_that_runs_dies_and_is_requeued_between_the_read_and_the_loc
     stage_env: tuple[PostgresQueue, async_sessionmaker[AsyncSession]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The locked status read still says QUEUED, so only the re-read under the lock sees ``attempts == 1``: a retry."""
+    # The 120 s wait before a retry (phaze-d3m3b) is not what this test is about: the replay is dequeued at once.
+    monkeypatch.setitem(queue_defaults._FUNCTION_RETRY_DELAY_POLICY, "execute_approved_batch", 0)
     queue, session_factory = stage_env
     batch_id = uuid.uuid4()
     job = await queue.enqueue(

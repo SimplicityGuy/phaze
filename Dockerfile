@@ -133,6 +133,11 @@ RUN uv sync --frozen --no-dev
 # Runtime commands must use the immutable environment assembled above.
 ENV UV_NO_SYNC=1
 
+# phaze-64ozp: an api started from this image with no PHAZE_CONTROL_ENV (docker run, a hand-written Compose file)
+# is production for the login, so it refuses to start without PHAZE_OPERATOR_PASSWORD. Only an explicit
+# PHAZE_CONTROL_ENV=dev (docker-compose.dev.yml) runs it open. The worker and the CLI do not read it.
+ENV PHAZE_API_DEFAULT_ENV=production
+
 # phaze-u5k0d: put the project venv's console scripts (phaze, alembic, uvicorn, ...) on
 # PATH so a bare `docker compose exec api phaze <subcommand>` works exactly as documented
 # in docs/runbook.md / docs/deployment.md / docs/k8s-burst.md. Without this, CMD's `uv run`

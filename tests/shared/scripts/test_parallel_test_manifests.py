@@ -155,6 +155,7 @@ _R4_TRANSFERS = (
     ("tests/shared/core", "integration-shared-services", "shared-telemetry"),
     ("tests/shared/routers", "integration-shared-services", "analyze-rest"),
     ("tests/shared/test_historical_evidence_audit.py", "shared-root", "shared-registry"),
+    ("tests/shared/ui", "integration-shared-services", "analyze-rest"),
 )
 
 

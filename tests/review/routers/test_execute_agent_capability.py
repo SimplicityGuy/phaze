@@ -25,7 +25,8 @@ from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus
 from phaze.services.agent_capabilities import agent_versions, capability_is_current, execute_lane, has_execute_claim, lane_status
 from phaze.services.execution_dispatch import ReadyCandidates, count_ready, get_approved_dispatch_selection, read_ready_candidates
-from phaze.services.execution_preflight import get_execution_preflight
+from phaze.services.execution_preflight import PreflightUpgradeAgent, _upgrade_next_action, _upgrade_reason, get_execution_preflight
+from phaze.version import APP_VERSION
 from tests._execute_capability import execute_capable_status
 from tests._execute_start import post_execute_start
 from tests._same_origin import SAME_ORIGIN_HEADERS
@@ -82,8 +83,19 @@ _CAPABLE: dict[str, Callable[[], dict[str, Any]]] = {
 }
 
 
-async def _agent_with(session: AsyncSession, agent_id: str, last_status: Any) -> None:
-    session.add(Agent(id=agent_id, name=agent_id, scan_roots=["/music"], last_status=last_status))
+async def _agent_with(session: AsyncSession, agent_id: str, last_status: Any, *, seen_ago: float | None = 0, revoked: bool = False) -> None:
+    """``seen_ago`` is seconds since the last heartbeat; ``None`` is an agent that never reported."""
+    last_seen = None if seen_ago is None else datetime.now(UTC) - timedelta(seconds=seen_ago)
+    session.add(
+        Agent(
+            id=agent_id,
+            name=agent_id,
+            scan_roots=["/music"],
+            last_status=last_status,
+            last_seen_at=last_seen,
+            revoked_at=datetime.now(UTC) if revoked else None,
+        )
+    )
     await session.commit()
 
 
@@ -174,14 +186,16 @@ async def test_the_execute_page_names_the_agent_to_upgrade(app_client: tuple[Asy
     assert "old-nas (running 2026.10.1 and 2026.11.0)" in body
     assert f"the {execute_lane()} worker re-checks each proposal before moving its file" in body
     assert "These operations stay Approved and are not sent." in body
-    assert "Upgrade old-nas: set PHAZE_IMAGE_TAG" in body
+    assert f"Upgrade old-nas: set PHAZE_IMAGE_TAG={APP_VERSION} in that host" in body
+    assert ".env, then run just up-agent there." in body
+    assert "image tag this server runs" not in body
     assert "Will run — 1 operation" in body
 
 
 async def test_every_approved_row_on_agents_to_upgrade_is_a_named_block(session: AsyncSession) -> None:
     """Zero runnable rows because of the gate is a block that names the agents, never "nothing approved"."""
     await _agent_with(session, "old-nas", {"agent_version": "2026.11.0"})
-    await _agent_with(session, "silent-nas", None)
+    await _agent_with(session, "silent-nas", None, seen_ago=None)
     await _proposal(session, agent_id="old-nas")
     await _proposal(session, agent_id="old-nas")
     await _proposal(session, agent_id="silent-nas")
@@ -189,8 +203,8 @@ async def test_every_approved_row_on_agents_to_upgrade_is_a_named_block(session:
     preflight = await get_execution_preflight(session, pending=0, rejected=0)
 
     assert (preflight.total, preflight.can_execute) == (0, False)
-    assert preflight.blocked_reason == "Every approved operation belongs to an agent that must be upgraded first: old-nas, silent-nas."
-    assert preflight.blocked_next_action is not None and preflight.blocked_next_action.startswith("Upgrade old-nas, silent-nas:")
+    assert preflight.blocked_reason == "Every approved operation belongs to an agent that is not ready: old-nas, silent-nas."
+    assert preflight.blocked_next_action is not None and preflight.blocked_next_action.startswith("Upgrade old-nas:")
     assert [agent.described for agent in preflight.awaiting_upgrade] == ["old-nas (running 2026.11.0)", "silent-nas (no version reported)"]
 
 
@@ -359,3 +373,106 @@ async def test_the_agents_page_shows_each_agents_package_version(client: AsyncCl
     assert _cell("nas-a") == "2026.12.3"
     assert _cell("nas-b") == "2026.11.0 2026.12.3"
     assert _cell("nas-c") == "—"
+
+
+async def _blocked(session: AsyncSession, agent_id: str) -> Any:
+    await _proposal(session, agent_id=agent_id)
+    preflight = await get_execution_preflight(session, pending=0, rejected=0)
+    assert (preflight.total, preflight.can_execute) == (0, False)
+    return preflight
+
+
+@pytest.mark.parametrize("seen_ago", [AGENT_LIVENESS_ALIVE_SECONDS + 30, 8 * 60])
+async def test_a_silent_agent_is_reported_as_stopped_with_its_last_seen_time_and_the_start_command(session: AsyncSession, seen_ago: int) -> None:
+    """A silent agent loses its capability with its heartbeat; the page says it is not reporting, never that it is too old."""
+    await _agent_with(session, "store-a", {"agent_version": "2026.11.0"}, seen_ago=seen_ago)
+
+    preflight = await _blocked(session, "store-a")
+    (row,) = preflight.exclusions
+
+    assert preflight.blocked_reason == "Every approved operation belongs to an agent that is not reporting: store-a."
+    assert row.label == "Agent is not reporting"
+    assert f"store-a is not reporting (last seen {seen_ago // 60}m ago)." in row.reason
+    assert preflight.blocked_next_action is not None
+    assert preflight.blocked_next_action.startswith("Start store-a: run just up-agent on its host, then come back.")
+    assert "upgrade" not in (row.reason + preflight.blocked_next_action).lower()
+    assert "PHAZE_IMAGE_TAG" not in preflight.blocked_next_action
+
+
+async def test_a_never_seen_agent_is_told_how_to_start_not_to_upgrade(session: AsyncSession) -> None:
+    await _agent_with(session, "new-nas", None, seen_ago=None)
+
+    preflight = await _blocked(session, "new-nas")
+
+    assert preflight.exclusions[0].reason.startswith("new-nas has never reported.")
+    assert preflight.blocked_next_action is not None and preflight.blocked_next_action.startswith("Start new-nas: run just up-agent")
+    assert "PHAZE_IMAGE_TAG" not in preflight.blocked_next_action
+
+
+async def test_a_live_old_agent_is_told_the_version_to_install(session: AsyncSession) -> None:
+    await _agent_with(session, "old-nas", {"agent_version": "2026.11.0"}, seen_ago=5)
+
+    preflight = await _blocked(session, "old-nas")
+
+    assert preflight.blocked_reason == "Every approved operation belongs to an agent that must be upgraded first: old-nas."
+    assert preflight.exclusions[0].label == "Agent must be upgraded"
+    assert preflight.blocked_next_action is not None
+    assert preflight.blocked_next_action.startswith(
+        f"Upgrade old-nas: set PHAZE_IMAGE_TAG={APP_VERSION} in that host's .env, then run just up-agent there."
+    )
+
+
+async def test_a_silent_agent_does_not_receive_work_and_the_gate_is_unchanged(
+    app_client: tuple[AsyncClient, AsyncMock], session: AsyncSession
+) -> None:
+    """The wording changed, the dispatch gate did not: a silent agent is still sent nothing and its row stays Approved."""
+    client, enqueue = app_client
+    await _agent_with(session, "store-a", execute_capable_status(received_at=datetime.now(UTC) - timedelta(seconds=600)), seen_ago=600)
+    stuck = await _proposal(session, agent_id="store-a")
+
+    await _start(client, session)
+
+    assert enqueue.await_args_list == []
+    assert (await _row(session, stuck.id)).status == ProposalStatus.APPROVED
+
+
+async def test_two_agents_in_different_states_each_get_their_own_words(session: AsyncSession) -> None:
+    await _agent_with(session, "old-nas", {"agent_version": "2026.11.0"}, seen_ago=5)
+    await _agent_with(session, "store-a", None, seen_ago=480)
+    await _agent_with(session, "new-nas", None, seen_ago=None)
+    for agent_id in ("old-nas", "store-a", "new-nas"):
+        await _proposal(session, agent_id=agent_id)
+
+    preflight = await get_execution_preflight(session, pending=0, rejected=0)
+    (row,) = preflight.exclusions
+
+    assert row.key == "upgrade" and row.count == 3
+    assert row.label == "Agent is not ready"
+    assert "old-nas (running 2026.11.0) has not reported" in row.reason
+    assert "store-a is not reporting (last seen 8m ago)." in row.reason
+    assert "new-nas has never reported." in row.reason
+    assert f"Upgrade old-nas: set PHAZE_IMAGE_TAG={APP_VERSION}" in row.next_action
+    assert "Start new-nas, store-a: run just up-agent on its host, then come back." in row.next_action
+
+
+async def test_a_revoked_agent_is_told_it_was_revoked_not_to_start_or_upgrade(session: AsyncSession) -> None:
+    """Revoked is not stopped: starting it would not help. The row names the revocation and Operations, never an image tag."""
+    await _agent_with(session, "gone", execute_capable_status(), seen_ago=600, revoked=True)
+
+    preflight = await _blocked(session, "gone")
+    (row,) = preflight.exclusions
+
+    assert row.key == "revoked"
+    assert "revoked" in row.reason
+    assert row.next_action.startswith("Re-register the agent in Operations")
+    for words in (row.reason, row.next_action, preflight.blocked_reason or "", preflight.blocked_next_action or ""):
+        assert "up-agent" not in words and "PHAZE_IMAGE_TAG" not in words and "upgrade" not in words.lower()
+
+
+async def test_a_revoked_agent_in_the_upgrade_list_is_never_told_to_start_it() -> None:
+    """The dispatch never puts a revoked agent there, but the wording is total over every liveness state."""
+    agent = PreflightUpgradeAgent("gone", "gone", 1, (), "revoked", "8m ago")
+
+    assert "access was revoked" in _upgrade_reason([agent])
+    assert _upgrade_next_action([agent]).startswith("Re-register gone in Operations")
+    assert "up-agent" not in _upgrade_next_action([agent])

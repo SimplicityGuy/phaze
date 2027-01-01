@@ -34,7 +34,10 @@ capped to the policy's maximum (each retry can run a full analysis, so extra ret
 ``execute_approved_batch`` (phaze-3me4j) is in both tables: ``timeout=0`` plus a fixed silence
 ``heartbeat`` (``constants.EXECUTE_JOB_HEARTBEAT_SEC``), retries at the role default. Its
 producer passes no bounds, so this hook is the only place the policy is set, for a fresh
-dispatch and a ledger replay alike.
+dispatch and a ledger replay alike. Since phaze-d3m3b it also has a third table,
+:data:`_FUNCTION_RETRY_DELAY_POLICY`: a fixed ``retry_delay``
+(``constants.EXECUTE_JOB_RETRY_DELAY_SEC``), so a short controller outage no longer uses up every
+retry in the same few seconds.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from phaze import config as _config, runtime_config as _runtime_config
-from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC
+from phaze.constants import EXECUTE_JOB_HEARTBEAT_SEC, EXECUTE_JOB_RETRY_DELAY_SEC
 
 
 if TYPE_CHECKING:
@@ -112,6 +115,13 @@ _FUNCTION_HEARTBEAT_POLICY: dict[str, str | int] = {
     "execute_approved_batch": EXECUTE_JOB_HEARTBEAT_SEC,
 }
 
+# phaze-d3m3b: functions whose ``retry_delay`` this hook pins (seconds; ``retry_backoff`` is forced off, see
+# ``constants.EXECUTE_JOB_RETRY_DELAY_SEC`` for why a fixed delay). Pinned, not filled-if-absent, for the reason the
+# heartbeat is: the ``scheduling_ledger`` does not capture it, so a replayed row arrives without one.
+_FUNCTION_RETRY_DELAY_POLICY: dict[str, int] = {
+    "execute_approved_batch": EXECUTE_JOB_RETRY_DELAY_SEC,
+}
+
 
 async def apply_project_job_defaults(job: Job) -> None:
     """SAQ ``before_enqueue`` hook -- apply Phaze's policy defaults to ``job``.
@@ -168,6 +178,11 @@ async def apply_project_job_defaults(job: Job) -> None:
         # start-time read would leave it below the watchdog after a live raise. The agent re-stamps
         # it at dispatch from ITS snapshot (`tasks/functions.py`), which is the value that binds.
         job.heartbeat = getattr(_runtime_config.current(), heartbeat_field)
+
+    retry_delay = _FUNCTION_RETRY_DELAY_POLICY.get(job.function)
+    if retry_delay is not None:
+        job.retry_delay = float(retry_delay)
+        job.retry_backoff = False
 
 
 __all__ = ["apply_project_job_defaults"]

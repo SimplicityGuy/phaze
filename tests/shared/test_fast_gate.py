@@ -139,7 +139,13 @@ REQUIRED_IN_DOCS_FLOOR: frozenset[str] = frozenset(
 # readonly-archive runbook, and test_doc_symbol_links.py, which reads every tracked Markdown file, joined the floor):
 # 30 modules, 447 passed + the cap test itself failing as expected, 113.47 s pytest / 126 s wall (seat `phaze-2al7q-3`,
 # direct pytest, other seats' work on the machine).
-MAX_DOCS_FLOOR_MODULES = 30
+# phaze-64ozp (test_login_documented_clear.py, which runs the attempt-counter clear command from docs/deployment.md
+# as written, joined the floor): 31 modules, 455 passed + the cap test itself failing as expected, 153.34 s pytest /
+# 162 s wall (seat `phaze-64ozp`, direct pytest, 5-min load ~45 from other work on the machine).
+# phaze-dwkiq (test_quick_start_steps.py, which reads tracked docs/quick-start.md and README.md, joined the floor):
+# 32 modules, 466 passed + the cap test itself failing as expected, 187.39 s pytest / 196 s wall (seat `phaze-dwkiq`,
+# direct pytest, 5-min load ~27 from other work on the machine; the new module itself runs in well under a second).
+MAX_DOCS_FLOOR_MODULES = 32
 
 # What "reads tracked prose" looks like in a test module. Deliberately BROAD: a false positive
 # costs milliseconds in the floor, a false negative is a guard that never runs on the local docs

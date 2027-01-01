@@ -11,6 +11,7 @@ both outcomes are IN the version. A revoked agent's rows stay out of it, as np6n
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 import uuid
 
@@ -68,7 +69,9 @@ async def _statuses(session: AsyncSession, *proposals: SimpleNamespace) -> list[
 async def _three_outcomes(session: AsyncSession) -> tuple[SimpleNamespace, SimpleNamespace, SimpleNamespace]:
     """A claimable row and a set-aside copy on a capable agent, and a row on an agent that has not reported the claim check."""
     await _agent(session)
-    session.add(Agent(id="old-nas", name="old-nas", scan_roots=["/music"], last_status={"agent_version": "2026.11.0"}))
+    session.add(
+        Agent(id="old-nas", name="old-nas", scan_roots=["/music"], last_status={"agent_version": "2026.11.0"}, last_seen_at=datetime.now(UTC))
+    )
     await session.commit()
     keeper = await _keeper(session)
     moves = await _proposal(session, name="moves")
@@ -103,7 +106,7 @@ async def test_execute_sends_only_the_listed_row_and_names_the_set_aside_and_awa
 
     response = await _confirm(client, dialog)
     assert response.status_code == 200, response.text
-    assert "HX-Location" not in response.headers, "the listed version still holds, so the click runs"
+    assert "execute_refused" not in response.headers["HX-Location"], "the listed version still holds, so the click runs"
     sent = [item.proposal_id for call in enqueue.await_args_list for item in call.kwargs["payload"].proposals]
     assert sent == [moves.id], "only the listed row is dispatched"
     assert [call.kwargs["agent_id"] for call in enqueue.await_args_list] == ["agent-a"]

@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from phaze.schemas.agent_junk_quarantine import JunkQuarantineResultPayload, JunkQuarantineResultResponse
     from phaze.schemas.agent_metadata import MetadataFailurePayload, MetadataFailureResponse, MetadataWriteRequest, MetadataWriteResponse
     from phaze.schemas.agent_proposals import (
+        ProposalClaimAnswer,
         ProposalExecutionClaim,
         ProposalStatePatch,
         ProposalStateResponse,
@@ -732,7 +733,7 @@ class PhazeAgentClient:
             )
         return result
 
-    async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: ProposalExecutionClaim) -> None:
+    async def claim_execution_proposal(self, proposal_id: uuid.UUID, payload: ProposalExecutionClaim) -> ProposalClaimAnswer:
         """POST /api/internal/agent/proposals/{id}/claim -- is this proposal still claimed for this batch? (phaze-hbfms).
 
         Asked by ``tasks/execution._execute_one`` immediately before it touches the proposal's file.
@@ -740,12 +741,25 @@ class PhazeAgentClient:
         reads :attr:`AgentApiClientError.status_code` to decide: 409 is that one proposal's outcome
         (released, re-reviewed, or claimed by another batch), anything else -- a 404 from a
         controller older than this route above all -- fails the job closed with nothing moved.
+
+        phaze-7c4gr: a 200 carries a :class:`ProposalClaimAnswer` naming an earlier finished move of this
+        proposal. A 204, or a body this agent cannot read, is the empty answer: no evidence, so a missing
+        source can only end FAILED, never adopted.
         """
-        await self._request(
+        from phaze.schemas.agent_proposals import ProposalClaimAnswer  # noqa: PLC0415
+
+        response = await self._request(
             "POST",
             f"/api/internal/agent/proposals/{proposal_id}/claim",
             json=payload.model_dump(mode="json"),
         )
+        if response.status_code == 204 or not response.content:
+            return ProposalClaimAnswer()
+        try:
+            return ProposalClaimAnswer.model_validate(response.json())
+        except ValueError:
+            logger.warning("agent_api claim answer for %s was unreadable; treated as no earlier move", proposal_id)
+            return ProposalClaimAnswer()
 
     async def patch_scan_batch(
         self,

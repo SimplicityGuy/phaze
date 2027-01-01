@@ -33,6 +33,15 @@ import uuid
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+BATCH_NOT_FOUND_DETAIL = "batch not found"
+"""The progress route's 404 detail for a batch whose ``exec:`` hash does not exist (``routers/agent_exec_batches``).
+
+The agent reads it (``tasks/execution._report_progress_failure``, phaze-d3m3b): only this 404 means "nothing counts this
+batch any more", so only it makes a lost completion event final. Any other 404 (a route that is not there, a proxy)
+still fails the job for replay. One constant, so the two sides cannot drift apart.
+"""
+
+
 class ExecBatchProgressPayload(BaseModel):
     """Per-proposal terminal-state progress event."""
 
@@ -62,7 +71,9 @@ class ExecBatchProgressPayload(BaseModel):
     agent_id: str
     sub_batch_index: int
     proposal_id: uuid.UUID
-    terminal_step: Literal["copied", "verified", "deleted", "failed"]
+    # "skipped" (phaze-7c4gr, review R1 F4): a second delivery of a job found the proposal already executed by this
+    # batch. It counts nothing; it exists so a skipped LAST item can still carry ``sub_batch_terminal``.
+    terminal_step: Literal["copied", "verified", "deleted", "failed", "skipped"]
     # "claim" (phaze-hbfms): the controller refused the pre-move claim check, so nothing was copied.
     # ``_compute_increments`` counts it as failed and adds no implied prior step, which is the truth.
     failed_at_step: Literal["claim", "copy", "verify", "delete"] | None = None

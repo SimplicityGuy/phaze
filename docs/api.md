@@ -1,5 +1,7 @@
 # API Reference
 
+Every route that changes something (`POST`, `PUT`, `PATCH`, `DELETE`) has one row below: method, path, and what it changes. Request and response bodies are not documented here; the app's own OpenAPI (`/docs`) has them. `just check-docs` compares this page with the app's routes both ways and fails on a changing route with no row or a row with no route; the `/saq` mount is one row and is not compared.
+
 ## Console shell
 
 The responsive console shell. `shell.py` owns the application root (`GET /`) and the rail workspaces; `record.py` serves the per-file full-record fragment.
@@ -28,6 +30,22 @@ the existing internal analysis callback, and the three record presentations are 
 
 A direct/bookmark navigation to `/` or `/s/{stage}` renders the full shell chrome; an `HX-Request` rail swap returns a bare content fragment. `stage` is never interpolated into a template path — the partial name always comes from the static `STAGE_PARTIALS` dict (template-path-injection mitigation).
 
+## Sign-in (`/login`, `/logout`)
+
+One shared operator password protects every page and action (`web/login.py`). A request
+without a live session is refused before routing: a page `GET` gets `303` to `/login?next=<page>`, an HTMX
+request gets `401` with `HX-Redirect`, anything else gets `401` JSON. Exempt: `/health`, `/static/...`,
+`/login`, `/login/status`, `/api/internal/agent/...` and `/api/internal/deployments` (the last two keep
+their own bearer tokens). This page lists those exempt routes like any other; a route it does not name as
+exempt needs the session.
+
+| Method | Path            | Description                                                   |
+|--------|-----------------|---------------------------------------------------------------|
+| GET    | `/login`        | The sign-in page (`next` is a same-site path to return to)    |
+| POST   | `/login`        | Check the password and start a session (form: `303` to `next`; JSON: `204` and the cookies) |
+| POST   | `/logout`       | End this session (`everywhere=1`: every session of the current password) |
+| GET    | `/login/status` | `{"logged_in": true\|false}`, asked by the shell after an event stream fails |
+
 ## Health
 
 | Method | Path      | Description     |
@@ -48,6 +66,9 @@ A direct/bookmark navigation to `/` or `/s/{stage}` renders the full shell chrom
 | POST   | `/pipeline/proposals`          | HTMX trigger for proposal generation     |
 | POST   | `/pipeline/match-tracklists`   | HTMX trigger for bulk Discogs matching over the pending set  |
 | POST   | `/pipeline/recover`            | HTMX trigger for manual restart/queue-loss recovery across all stages  |
+| POST   | `/pipeline/cue-link-review/decide` | Approve or reject every checked CUE link candidate through the audited single-review path, all or none |
+| POST   | `/pipeline/cue-conflicts/resolve`  | Use the checked CUE for a recording and reject its other CUE files, in one audited step |
+| POST   | `/pipeline/remote-lookup-queue`    | Save a batch of remote lookups and enqueue its expansion; nothing is selected automatically |
 | GET    | `/pipeline/recover/status`     | Poll the outcome of the most recent `/pipeline/recover` run (`{running, result, failed}`; process-local, non-durable) |
 
 Each stage has a JSON trigger (`/api/v1/*`) and an HTMX twin (`/pipeline/*`) that wraps the same enqueue logic and returns a `trigger_response.html` fragment. Both forms enqueue work in a fire-and-forget background task and return immediately with the expected job count, so a large backlog never blocks the HTTP response.
@@ -183,12 +204,15 @@ Only **terminal** scans (`completed` / `failed`) are deletable; the delete runs 
 | Method | Path                          | Description                        |
 |--------|-------------------------------|------------------------------------|
 | GET    | `/proposals/`                 | Legacy route: 302-redirects into the v7.0 shell's Propose workspace (`/s/propose`) |
-| PATCH  | `/proposals/{id}/approve`     | Approve a proposal                 |
-| PATCH  | `/proposals/{id}/reject`      | Reject a proposal                  |
-| PATCH  | `/proposals/{id}/undo`        | Revert to pending                  |
-| GET    | `/proposals/{id}/detail`      | Expanded detail panel              |
-| GET    | `/proposals/{id}/timeline`    | Windowed multi-lane analysis timeline |
-| PATCH  | `/proposals/{id}/edit`        | Save a pending proposal's new filename and destination folder in one write (`proposed_filename`, `proposed_path` relative to the scan root, empty = rename in place, and the loaded `expected_updated_at`; a row changed since is refused) |
+| PATCH  | `/proposals/{proposal_id}/approve`     | Approve a proposal                 |
+| PATCH  | `/proposals/{proposal_id}/reject`      | Reject a proposal                  |
+| PATCH  | `/proposals/{proposal_id}/undo`        | Revert to pending                  |
+| PATCH  | `/proposals/{proposal_id}/review-again` | Send a failed rename back to review as pending, never approved |
+| GET    | `/proposals/{proposal_id}/detail`      | Expanded detail panel              |
+| GET    | `/proposals/{proposal_id}/timeline`    | Windowed multi-lane analysis timeline |
+| PATCH  | `/proposals/{proposal_id}/edit`        | Save a pending proposal's new filename and destination folder in one write (`proposed_filename`, `proposed_path` relative to the scan root, empty = rename in place, and the loaded `expected_updated_at`; a row changed since is refused) |
+| POST   | `/proposals/bulk/preview`     | Show the exact eligible selection; changes nothing and dispatches nothing |
+| PATCH  | `/proposals/bulk/undo`        | Undo only unchanged approved versions; executed or edited rows stay as they are |
 | PATCH  | `/proposals/bulk`             | Bulk approve/reject — the live Changes Review bulk path (`action=approve_eligible\|reject` over selected `review_tokens`) |
 
 > **Removed:** `PATCH /proposals/bulk-approve-high-confidence`. The
@@ -267,10 +291,7 @@ The page is the shell workspace `/s/junk`; these routes are its excerpt fragment
 | Method | Path                               | Description                        |
 |--------|------------------------------------|------------------------------------|
 | GET    | `/junk-review/{sha256_hash}/excerpt` | Bounded, escaped content excerpt of one copy, read on its owning agent (read-only) |
-| POST   | `/junk-review/{sha256_hash}/approve` | Mark every pending copy of one content group approved; nothing moves yet, and Undo still applies |
-| POST   | `/junk-review/{sha256_hash}/reject`  | Reject the group: every identical copy, on every agent, is kept and not proposed again |
-| POST   | `/junk-review/{sha256_hash}/undo`    | Return the group's approved-but-not-run and rejected copies to pending |
-| POST   | `/junk-review/{sha256_hash}/quarantine` | The run step: queue quarantine for the group's approved copies; shows the enqueued count |
+| POST   | `/junk-review/{sha256_hash}/{action}` | One route for one group, `action` one of `approve` (mark every pending copy approved; nothing moves, Undo still applies), `reject` (keep every identical copy, never propose it again), `undo` (approved-but-not-run and rejected copies back to pending) or `quarantine` (the run step: queue quarantine for the approved copies) |
 | POST   | `/junk-review/bulk`                | `approve`, `reject` or `quarantine` (`action`) every selected group (`review_tokens`), all or nothing |
 
 **Approve, then run.** Approving only marks a group approved; the separate `quarantine` action is the
@@ -316,7 +337,7 @@ The interactive tracklists UI was removed with the v7.0 shell cutover; the track
 | Method | Path                          | Description                        |
 |--------|-------------------------------|------------------------------------|
 | GET    | `/cue/`                       | Legacy route: 302-redirects into the v7.0 shell's CUE workspace (`/s/cue`) |
-| POST   | `/cue/{tracklist_id}/generate`| **Enqueues** CUE generation: renders the CUE text in-process (pure string work over rows the api already holds) and dispatches the **bytes** as a `write_cue_sheet` task to the owning agent's **meta lane**, which writes the file. The api container has no media mount  |
+| POST   | `/cue/files/{media_id}/generate` | **Enqueues** CUE generation for one recording's selected CUE source: checks the reviewed source binding, then dispatches the write to the owning agent's **meta lane**, which writes the file. The api container has no media mount |
 
 ## Search (`/search`)
 
@@ -348,6 +369,33 @@ Operator-facing liveness page for registered worker agents. Read-only; these end
 | GET    | `/admin/agents/{agent_id}/_activity`| Agent-activity detail-pane fragment (per-agent stage counts, lane depths, recent scans) |
 | GET    | `/admin/agents/compute-lanes/{backend_id}` | Compute-lane detail fragment for a non-local backend lane |
 
+## Runtime config and remote providers (`/admin`)
+
+| Method | Path                                        | Description                                  |
+|--------|---------------------------------------------|----------------------------------------------|
+| POST   | `/admin/runtime-config/{key}`               | Set a reloadable key's database override     |
+| DELETE | `/admin/runtime-config/{key}`               | Clear the override: the key falls back to the file, environment or default layer |
+| POST   | `/admin/remote-providers/{provider_id}/policy` | Save one remote provider's request policy |
+| POST   | `/admin/remote-providers/{provider_id}/clear-stop` | Lift the provider's persistent stop (from the provider settings page) |
+
+## Remote lookups, local sources and Discogs review
+
+| Method | Path                                                | Description                                   |
+|--------|-----------------------------------------------------|-----------------------------------------------|
+| POST   | `/files/{file_id}/remote-lookup/lookup`             | Ask one provider for candidates for a file; held for review, never selected |
+| POST   | `/files/{file_id}/remote-lookup/load`               | Load one held candidate as a pending version; selection is separate |
+| POST   | `/files/{file_id}/remote-lookup/decision`           | Select, reject or reopen a loaded candidate  |
+| POST   | `/api/remote-lookups/lookup`                        | Same as the file route above, for one recording and provider |
+| POST   | `/api/remote-lookups/load`                          | Load one discovered candidate and import it as a pending version |
+| POST   | `/api/remote-lookups/decision`                      | Select or reject a loaded remote candidate   |
+| POST   | `/api/remote-lookups/providers/{provider_id}/clear-stop` | Lift a provider's persistent stop; records who and why |
+| POST   | `/api/local-sources/import`                         | Import local sources as pending versions; review is a separate decision |
+| POST   | `/api/local-sources/reimport`                       | Re-import local sources; they stay pending until decided |
+| POST   | `/api/local-sources/decision`                       | Record the operator's decision on a local source (checks revisions and tokens) |
+| POST   | `/files/{file_id}/companions/{companion_id}/refresh` | Explicit read of one companion file on its agent; rendering never dispatches work |
+| POST   | `/recording-discogs/{media_id}/match`               | Queue Discogs matching for a recording's reviewed source |
+| POST   | `/recording-discogs/{media_id}/links/{link_id}`     | Save the operator's decision on one Discogs link |
+
 ## SAQ Monitoring UI (`/saq`)
 
 SAQ's built-in queue-monitoring dashboard is mounted in the API at `/saq`, with no separate
@@ -360,11 +408,11 @@ configured psycopg pool; cached handles are disconnected at application shutdown
 
 The mount is gated by `PHAZE_ENABLE_SAQ_UI` (default on; see [configuration.md](configuration.md)). When disabled, no `/saq` route is registered.
 
-**Authentication:** intentionally none at the app layer. Like `/admin/agents`, `/saq` is only reachable behind the reverse proxy that terminates TLS and enforces internal-realm auth.
+**Authentication:** the operator session (see Sign-in above) covers `/saq` like every other page, because the login middleware runs before routing for the mount too. The reverse proxy still terminates TLS.
 
 | Method | Path    | Description                                       |
 |--------|---------|---------------------------------------------------|
-| GET    | `/saq/` | SAQ monitoring dashboard (queues, workers, jobs)  |
+| GET    | `/saq/` | SAQ monitoring dashboard (queues, workers, jobs). The mount is ONE row: SAQ's own routes under it (retry, abort and so on) are not listed and not checked, because the lifespan adds the mount and `scripts/check_documentation_integrity.py` does not start it |
 
 ## Distributed Agent API (`/api/internal/agent`)
 
@@ -398,6 +446,13 @@ The server stores only `sha256(token)` (in `agents.token_hash`) and verifies eac
 | POST   | `/api/internal/agent/scratch/live`                    | Compute-scratch janitor liveness probe — answers "is a durable job still claiming this scratch entry?" off `saq_jobs`  |
 | PATCH  | `/api/internal/agent/tag-writes/{log_id}/before-snapshot` | Durably record the pre-write on-disk tag snapshot, first-write-wins; accepted only while the row is still `queued`  |
 | PATCH  | `/api/internal/agent/tag-writes/{log_id}`             | Terminal outcome of an on-agent tag write — **the only endpoint that resolves a queued `TagWriteLog`**  |
+| POST   | `/api/internal/agent/files/move`                      | Record a settled file that arrived by an in-tree move: one row, at its new path |
+| POST   | `/api/internal/agent/scan-batches/{batch_id}/orphan-companions` | Store a retry-safe chunk of orphan-companion diagnostics for the caller's running scan batch |
+| POST   | `/api/internal/agent/companion-captures`              | Store a companion capture read by the agent |
+| POST   | `/api/internal/agent/companion-features`              | Upsert a chunk of companion content features |
+| POST   | `/api/internal/agent/cue-source-check`                | Pre-write check that a CUE write's source binding is still current (204, else 403 or 409) |
+| PATCH  | `/api/internal/agent/cue-writes/{log_id}`             | Outcome of an on-agent CUE write: moves a `queued` `CueWriteLog` row |
+| POST   | `/api/internal/deployments`                           | Replace one host's running-container inventory (its own bearer token, not the agent's) |
 | PATCH  | `/api/internal/agent/junk-quarantine/{review_id}`     | Outcome of an on-agent junk quarantine move: `quarantined` marks the `executing` review row and retires the moved file's `files` row, `failed` records the agent's reason; only the owning agent's rows, idempotent  |
 
 Long-lived workers poll the config endpoint with their heartbeat cadence; heartbeat-disabled

@@ -204,6 +204,28 @@ def _trace_path(request: pytest.FixtureRequest, *, call_index: int, context_inde
     return _TRACE_DIR / f"{node}__call{call_index}__ctx{context_index}.zip"
 
 
+BROWSER_OPERATOR_PASSWORD = "browser-test-only-password"
+"""The live app's operator password (phaze-64ozp). Test-only; never a real password."""
+
+_SESSIONS: dict[str, str] = {}
+
+
+def operator_session(base_url: str) -> str:
+    """A session id for the live app at ``base_url``, logged in once per server and shared by every context.
+
+    THE one login fixture for the browser suite: ``_browser_pages`` adds this cookie to every context it opens, unless
+    the test asks for ``logged_in=False`` (the login tests, which log in -- and out -- with their own session, so a
+    logout there never ends this shared one). A direct HTTP client sends it as the ``phaze_session`` cookie.
+    """
+    if base_url not in _SESSIONS:
+        import httpx
+
+        response = httpx.post(f"{base_url}/login", json={"password": BROWSER_OPERATOR_PASSWORD}, timeout=30.0)
+        response.raise_for_status()
+        _SESSIONS[base_url] = response.cookies["phaze_session"]
+    return _SESSIONS[base_url]
+
+
 def _seat_dsn() -> str:
     """The worktree's isolated test DSN, defaulting to the documented single-agent target."""
     return os.environ.get("TEST_DATABASE_URL", "postgresql+asyncpg://phaze:phaze@localhost:5433/phaze_test")
@@ -318,6 +340,9 @@ def serve_live_app() -> Iterator[str]:
         "PHAZE_QUEUE_URL": _sync_dsn(dsn),
         "PHAZE_REDIS_URL": os.environ.get("PHAZE_REDIS_URL", "redis://localhost:6380/0"),
         "PHAZE_ENABLE_SAQ_UI": "false",
+        # phaze-64ozp: the live app runs with the login ON, as a deployment does; `_browser_pages` logs every
+        # context in (see `operator_session`). Test-only value.
+        "PHAZE_OPERATOR_PASSWORD": BROWSER_OPERATOR_PASSWORD,
     }
     # The server's output goes to a FILE, never an undrained PIPE. A pipe holds ~64 KiB; nothing reads
     # it after boot, so once the app has logged that much (warnings accumulate across hundreds of
@@ -456,7 +481,9 @@ async def _browser_pages(chromium_browser: Any, live_server: str, request: pytes
     raised = False
     try:
 
-        async def _open(viewport: str | dict[str, Any] = "desktop", *, theme: str | None = None, **context_kwargs: Any) -> Any:
+        async def _open(
+            viewport: str | dict[str, Any] = "desktop", *, theme: str | None = None, logged_in: bool = True, **context_kwargs: Any
+        ) -> Any:
             if not chromium_browser.is_connected():
                 pytest.fail("the session-scoped Chromium process exited unexpectedly before a fresh context could be created", pytrace=False)
             kwargs = _viewport_context_kwargs(viewport, theme) | context_kwargs
@@ -469,6 +496,8 @@ async def _browser_pages(chromium_browser: Any, live_server: str, request: pytes
             contexts.append(context)
             await context.tracing.start(screenshots=True, snapshots=True, sources=True)
             await _pin_theme(context, theme)
+            if logged_in:
+                await context.add_cookies([{"name": "phaze_session", "value": operator_session(live_server), "url": live_server}])
             await block_foreign_requests(context, live_server)
             return await context.new_page()
 
@@ -635,14 +664,14 @@ async def seed(live_server: str, redis_url: str) -> AsyncGenerator[Any]:
     then still there for inspection, and the next test is protected regardless of how the previous
     one exited -- an ``after`` teardown protects nobody from a killed run.
     """
-    from tests.browser.seed import Seeder, reset, sessionmaker_for
+    from tests.browser.seed import Seeder, execute_heartbeat, reset, sessionmaker_for
 
     await _reset_dispatch_keys(redis_url)
     engine, make_session = sessionmaker_for(_browser_dsn())
     try:
-        async with make_session() as session:
+        async with make_session() as session, execute_heartbeat(_browser_dsn()) as beat:
             await reset(session)
-            yield Seeder(session)
+            yield Seeder(session, heartbeat=beat)
     finally:
         await engine.dispose()
 

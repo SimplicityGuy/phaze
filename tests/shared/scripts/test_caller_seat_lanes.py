@@ -51,7 +51,7 @@ from tests._child_process_budget import CHILD_PROCESS_HANG_GUARD_SEC
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from pytest import MonkeyPatch
 
@@ -73,11 +73,11 @@ _REDIS_PORT = harness_valkey_setting(os.environ, "PORT", "6380")
 _REDIS_CONTAINER = harness_valkey_setting(os.environ, "CONTAINER", "phaze-test-valkey")
 _SEAT = "phaze_qov36_48f37603"
 _MINTED = {
-    "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_{_SEAT}_test",
-    "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_{_SEAT}_migrations_test",
+    "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_{_SEAT}_test",
+    "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_{_SEAT}_migrations_test",
     # Parsed by the classifier, never connected to -- and built from the port so
     # tests/shared/test_redis_worktree_isolation.py's literal-DSN guard is not tripped by a fixture.
-    "PHAZE_REDIS_URL": f"redis://localhost:{_REDIS_PORT}/7",
+    "PHAZE_REDIS_URL": f"redis://127.0.0.1:{_REDIS_PORT}/7",
 }
 
 
@@ -109,20 +109,60 @@ def test_a_minted_registered_seat_is_accepted_under_its_registry_identifier() ->
     assert registry.probes == [_SEAT]
 
 
+def _in_localhost_form(environ: Mapping[str, str]) -> dict[str, str]:
+    """The same triplet spelled the way seats printed it before phaze-yflu8.3: exports in open shells still say `localhost`."""
+    return {key: value.replace("127.0.0.1", "localhost") for key, value in environ.items()}
+
+
+@pytest.mark.parametrize("form", [dict, _in_localhost_form], ids=["127.0.0.1", "localhost"])
+def test_a_seat_is_accepted_in_both_address_spellings(form: Callable[[Mapping[str, str]], dict[str, str]]) -> None:
+    registry = RecordingRegistry()
+
+    verdict = _verdict(form(_MINTED), registry)
+
+    assert (verdict.seat_id, verdict.fatal) == (_SEAT, False)
+    assert registry.probes == [_SEAT]
+
+
+@pytest.mark.parametrize("form", [dict, _in_localhost_form], ids=["127.0.0.1", "localhost"])
+def test_a_stale_seat_is_fatal_in_both_address_spellings(form: Callable[[Mapping[str, str]], dict[str, str]]) -> None:
+    verdict = _verdict(form(_MINTED), RecordingRegistry(index=None))
+
+    assert (verdict.seat_id, verdict.fatal) == (None, True)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_test"},
+        {"TEST_DATABASE_URL": _in_localhost_form(_MINTED)["TEST_DATABASE_URL"]},  # migrations URL keeps the other spelling
+        {"PHAZE_REDIS_URL": f"redis://localhost:{_REDIS_PORT}/0"},
+        {"PHAZE_REDIS_URL": f"redis://127.0.0.1:{_REDIS_PORT}/0"},
+    ],
+)
+def test_a_refused_seat_stays_refused_in_both_address_spellings(override: dict[str, str]) -> None:
+    registry = RecordingRegistry()
+
+    verdict = _verdict({**_MINTED, **override}, registry)
+
+    assert verdict.seat_id is None
+    assert registry.probes == []
+
+
 @pytest.mark.parametrize(
     ("override", "reason"),
     [
         ({"CI": "true"}, "CI is set"),
         ({"PHAZE_REDIS_URL": ""}, "incomplete (PHAZE_REDIS_URL unset)"),
-        ({"TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_test"}, "TEST_DATABASE_URL is not"),
+        ({"TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_test"}, "TEST_DATABASE_URL is not"),
         (
             {"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace(f":{_PG_PORT}/", ":1/" if _PG_PORT != "1" else ":2/")},
             "TEST_DATABASE_URL is not",
         ),
-        ({"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace("localhost", "db.example")}, "TEST_DATABASE_URL is not"),
-        ({"MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_other_migrations_test"}, "MIGRATIONS_TEST"),
-        ({"PHAZE_REDIS_URL": f"redis://localhost:{_REDIS_PORT}/0"}, "PHAZE_REDIS_URL is not"),
-        ({"PHAZE_REDIS_URL": "redis://localhost:6379/7"}, "PHAZE_REDIS_URL is not"),
+        ({"TEST_DATABASE_URL": _MINTED["TEST_DATABASE_URL"].replace("127.0.0.1", "db.example")}, "TEST_DATABASE_URL is not"),
+        ({"MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_other_migrations_test"}, "MIGRATIONS_TEST"),
+        ({"PHAZE_REDIS_URL": f"redis://127.0.0.1:{_REDIS_PORT}/0"}, "PHAZE_REDIS_URL is not"),
+        ({"PHAZE_REDIS_URL": "redis://127.0.0.1:6379/7"}, "PHAZE_REDIS_URL is not"),
     ],
 )
 def test_every_non_seat_shape_is_declined_by_name_without_probing_the_registry(override: dict[str, str], reason: str) -> None:
@@ -386,8 +426,8 @@ def test_the_real_cli_fails_loudly_on_a_stale_or_unreadable_seat(probe_caller: t
     index = caller["PHAZE_REDIS_URL"].rsplit("/", 1)[1]
     other = str(int(index) + 1)
     never_registered = {
-        "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_qprobe_never_0000_test",
-        "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@localhost:{_PG_PORT}/phaze_qprobe_never_0000_migrations_test",
+        "TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_qprobe_never_0000_test",
+        "MIGRATIONS_TEST_DATABASE_URL": f"postgresql+asyncpg://phaze:phaze@127.0.0.1:{_PG_PORT}/phaze_qprobe_never_0000_migrations_test",
         "PHAZE_REDIS_URL": caller["PHAZE_REDIS_URL"],
     }
     cases = {

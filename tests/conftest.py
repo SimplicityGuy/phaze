@@ -59,6 +59,12 @@ if _real_models_home is not None:
     _apply_real_models_default(os.environ, _real_models_home)
 
 
+# phaze-64ozp: the suite runs the API in dev, and says so here rather than leaning on a default. In dev with no
+# PHAZE_OPERATOR_PASSWORD the login is off (every page shows a notice); tests that check the login set the password
+# or production themselves. A shell's own PHAZE_CONTROL_ENV (CI, a seat) still wins.
+os.environ.setdefault("PHAZE_CONTROL_ENV", "dev")
+
+
 # Re-exported under its historical private name: `tests/shared/test_conftest_dsn_coercion.py`
 # imports `_coerce_async_dsn` from here. The implementation now lives in `tests.db_guard`, the
 # single place that resolves and validates the test target.

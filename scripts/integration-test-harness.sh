@@ -192,10 +192,10 @@ run_suite() {
   wait_for_valkey "$valkey_container"
   bash scripts/ensure-pg-database.sh "$db_container" phaze_migrations_test
 
-  export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/phaze_test"
-  export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@localhost:${pg_port}/phaze_migrations_test"
+  export TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/phaze_test"
+  export MIGRATIONS_TEST_DATABASE_URL="postgresql+asyncpg://phaze:phaze@127.0.0.1:${pg_port}/phaze_migrations_test"
   # DB 0 is safe here because every run owns a separate Valkey container and host port.
-  export PHAZE_REDIS_URL="redis://localhost:${valkey_port}/0"
+  export PHAZE_REDIS_URL="redis://127.0.0.1:${valkey_port}/0"
   echo "🧪 Dedicated run ${run_id}: Postgres ${pg_port}, Valkey ${valkey_port}; running the validation-grade coverage suite."
   "$just_bin" test-cov &
   suite_pid=$!

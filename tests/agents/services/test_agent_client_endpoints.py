@@ -439,18 +439,48 @@ async def test_scratch_liveness_accepts_empty_file_ids(client):  # type: ignore[
 
 @respx.mock
 async def test_claim_execution_proposal_posts_the_job_values_and_returns_on_204(client):  # type: ignore[no-untyped-def]
-    """claim_execution_proposal -> POST /api/internal/agent/proposals/{id}/claim with the job's batch and destination (phaze-hbfms)."""
-    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+    """claim_execution_proposal -> POST /api/internal/agent/proposals/{id}/claim with the job's batch and destination (phaze-hbfms).
+
+    A 204 is the empty answer: no earlier finished move (phaze-7c4gr).
+    """
+    from phaze.schemas.agent_proposals import ProposalClaimAnswer, ProposalExecutionClaim
 
     proposal_id = uuid.uuid4()
     batch_id = uuid.uuid4()
     route = respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=httpx.Response(204))
     claim = ProposalExecutionClaim(batch_id=batch_id, proposed_path="", proposed_filename="Artist - Set.mp3")
 
-    assert await client.claim_execution_proposal(proposal_id, claim) is None
+    assert await client.claim_execution_proposal(proposal_id, claim) == ProposalClaimAnswer()
 
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content) == {"batch_id": str(batch_id), "proposed_path": "", "proposed_filename": "Artist - Set.mp3"}
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            {"prior_move": {"execution_log_id": "6f1f6c3e-6d2b-4a8e-9a57-7c4a1d3f0e21", "destination_path": "Clean/a.mp3", "recovered": True}},
+            "Clean/a.mp3",
+        ),
+        ({"prior_move": None, "newer_field": 1}, None),
+        ({"prior_move": {"destination_path": 5}}, None),
+        ("not an object", None),
+    ],
+    ids=["prior-move", "none", "malformed", "not-an-object"],
+)
+@respx.mock
+async def test_claim_execution_proposal_reads_a_200_answer_and_treats_an_unreadable_one_as_empty(client, body, expected):  # type: ignore[no-untyped-def]
+    """phaze-7c4gr: a 200 names an earlier finished move; a body this agent cannot read is no evidence at all."""
+    from phaze.schemas.agent_proposals import ProposalExecutionClaim
+
+    proposal_id = uuid.uuid4()
+    respx.post(f"{_BASE_URL}/api/internal/agent/proposals/{proposal_id}/claim").mock(return_value=httpx.Response(200, json=body))
+    answer = await client.claim_execution_proposal(
+        proposal_id, ProposalExecutionClaim(batch_id=uuid.uuid4(), proposed_path="", proposed_filename="a.mp3")
+    )
+
+    assert (answer.prior_move.destination_path if answer.prior_move else None) == expected
 
 
 @pytest.mark.parametrize(

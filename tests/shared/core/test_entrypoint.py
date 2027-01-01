@@ -3,14 +3,18 @@
 Three LOCKED cases:
 1. Defaults: with no env vars set, `main()` calls `ensure_certs_present`
    with `Path("/certs"), cn="localhost", sans_csv="localhost,127.0.0.1,api"`
-   and then `execvp`s uvicorn with the expected argv (host 0.0.0.0, port 8000,
+   and then `execvpe`s uvicorn with the expected argv (host 0.0.0.0, port 8000,
    ssl-keyfile `/certs/phaze-server.key`, ssl-certfile `/certs/phaze-server.crt`).
 2. Overrides: PHAZE_CERTS_DIR / PHAZE_API_HOST / PHAZE_API_TLS_SANS values
    are threaded through `ensure_certs_present` and the `--ssl-*` flags.
-3. Sequencing: `ensure_certs_present` MUST run BEFORE `os.execvp`
+3. Sequencing: `ensure_certs_present` MUST run BEFORE `os.execvpe`
    (RESEARCH Pattern 2 invariant — cert files must exist when uvicorn boots).
+4. Host check (phaze-ggg10): uvicorn's environment always carries
+   PHAZE_API_TLS_SANS / PHAZE_API_HOST, defaults filled in, so the Host check
+   is on in the container; an empty or comma-only value means the default;
+   the test process's own `os.environ` is never modified.
 
-`os.execvp` is monkeypatched to a recording stub so the test process is not
+`os.execvpe` is monkeypatched to a recording stub so the test process is not
 replaced. `ensure_certs_present` is monkeypatched to a recording stub so
 the test does not depend on `cryptography` round-trip behavior — that is
 already covered by `tests/test_cert_bootstrap.py`.
@@ -18,30 +22,30 @@ already covered by `tests/test_cert_bootstrap.py`.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import pytest
 
 import phaze.entrypoint as entrypoint
 
 
-if TYPE_CHECKING:
-    import pytest
-
-
 def _install_recorder(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Stub `ensure_certs_present` and `os.execvp`; return the recorder dict."""
-    calls: dict[str, Any] = {"ensure": None, "execvp": None, "order": []}
+    """Stub `ensure_certs_present` and `os.execvpe`; return the recorder dict."""
+    calls: dict[str, Any] = {"ensure": None, "execvp": None, "env": None, "order": []}
 
     def fake_ensure(certs_dir: Path, cn: str, sans_csv: str) -> None:
         calls["ensure"] = (certs_dir, cn, sans_csv)
         calls["order"].append("ensure")
 
-    def fake_execvp(file: str, args: list[str]) -> None:
+    def fake_execvpe(file: str, args: list[str], env: dict[str, str]) -> None:
         calls["execvp"] = (file, args)
+        calls["env"] = env
         calls["order"].append("execvp")
 
     monkeypatch.setattr(entrypoint, "ensure_certs_present", fake_ensure)
-    monkeypatch.setattr(entrypoint.os, "execvp", fake_execvp)
+    monkeypatch.setattr(entrypoint.os, "execvpe", fake_execvpe)
     return calls
 
 
@@ -98,3 +102,43 @@ def test_main_runs_ensure_before_execvp(monkeypatch: pytest.MonkeyPatch) -> None
     entrypoint.main()
 
     assert calls["order"] == ["ensure", "execvp"]
+
+
+def test_uvicorn_always_gets_the_names_so_the_host_check_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test 4 (phaze-ggg10): with nothing set, uvicorn still starts with the default names."""
+    monkeypatch.delenv("PHAZE_API_HOST", raising=False)
+    monkeypatch.delenv("PHAZE_API_TLS_SANS", raising=False)
+    monkeypatch.setenv("PHAZE_UNRELATED_SETTING", "kept")
+    calls = _install_recorder(monkeypatch)
+
+    entrypoint.main()
+
+    assert calls["env"]["PHAZE_API_TLS_SANS"] == "localhost,127.0.0.1,api"
+    assert calls["env"]["PHAZE_API_HOST"] == "localhost"
+    assert calls["env"]["PHAZE_UNRELATED_SETTING"] == "kept"
+    # The test process itself is untouched, so no later test runs with the Host check on.
+    assert "PHAZE_API_TLS_SANS" not in os.environ
+    assert "PHAZE_API_HOST" not in os.environ
+
+
+def test_configured_names_reach_uvicorn_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PHAZE_API_HOST", "phaze.lan")
+    monkeypatch.setenv("PHAZE_API_TLS_SANS", "phaze.lan,10.0.0.5")
+    calls = _install_recorder(monkeypatch)
+
+    entrypoint.main()
+
+    assert (calls["env"]["PHAZE_API_HOST"], calls["env"]["PHAZE_API_TLS_SANS"]) == ("phaze.lan", "phaze.lan,10.0.0.5")
+
+
+@pytest.mark.parametrize("value", ["", " ", ",", " , ,"])
+def test_an_empty_or_comma_only_value_means_the_default(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """Never "no names": the certificate and the Host check both get the default list."""
+    monkeypatch.setenv("PHAZE_API_HOST", value)
+    monkeypatch.setenv("PHAZE_API_TLS_SANS", value)
+    calls = _install_recorder(monkeypatch)
+
+    entrypoint.main()
+
+    assert calls["ensure"][1:] == ("localhost", "localhost,127.0.0.1,api")
+    assert (calls["env"]["PHAZE_API_HOST"], calls["env"]["PHAZE_API_TLS_SANS"]) == ("localhost", "localhost,127.0.0.1,api")

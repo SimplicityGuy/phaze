@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
 
 _REDIS_URL = os.environ.get("PHAZE_REDIS_URL", "redis://localhost:6380/0")
-_EXEC_KEY_PATTERNS = ("exec:*", "exec_progress_req:*", "execdispatch:*")
+_EXEC_KEY_PATTERNS = ("exec:*", "exec_progress_req:*", "execdispatch:*", "exec_unreadable_wait:*")
 
 
 @pytest_asyncio.fixture
@@ -346,10 +346,33 @@ async def test_release_touches_only_its_own_batch_and_rows_still_executing(sessi
 async def test_the_agent_callback_accepts_executing_and_approved_and_refuses_every_other_transition(
     session: AsyncSession, seed_test_agent: tuple[Agent, str], current: ProposalStatus, reported: ProposalStatus
 ) -> None:
+    """An APPROVED row's report needs evidence its move started (phaze-7c4gr, review R1 F5), which this row has.
+
+    Without that evidence the same report is a 409: ``test_agent_proposal_late_report.py``.
+    """
     from fastapi import FastAPI
+
+    from phaze.models.execution import ExecutionLog
 
     agent, token = seed_test_agent
     proposal = await _proposal(session, agent_id=agent.id, status=current)
+    source = (
+        await session.execute(
+            select(FileRecord.current_path).join(RenameProposal, RenameProposal.file_id == FileRecord.id).where(RenameProposal.id == proposal.id)
+        )
+    ).scalar_one()
+    session.add(
+        ExecutionLog(
+            proposal_id=proposal.id,
+            operation="move",
+            source_path=source,
+            destination_path="d",
+            sha256_verified=True,
+            status="completed" if reported == ProposalStatus.EXECUTED else "failed",
+            error_message=None if reported == ProposalStatus.EXECUTED else "copy: no space left",
+        )
+    )
+    await session.commit()
     app = FastAPI()
     app.include_router(agent_proposals.router)
     app.dependency_overrides[get_session] = lambda: session
@@ -432,6 +455,7 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
         confidence=0.95,
         status=status.value,
         reason=None,
+        context_used=None,
         updated_at=SimpleNamespace(isoformat=lambda: "2026-12-15T00:00:00+00:00"),
     )
     row = _build_changes_review_row(proposal, set(), lambda _p: "digest")  # type: ignore[arg-type]

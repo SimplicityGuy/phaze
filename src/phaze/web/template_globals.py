@@ -137,6 +137,35 @@ def register_set_glyph_globals(env: Environment) -> None:
     register_format_filters(env)
 
 
+ADD_FILE_SERVER_COMMAND = 'docker compose exec api uv run phaze agents add --id fileserver-1 --name "File Server 1" --scan-roots /data/music'
+"""The command that registers a file server (phaze-yic78), run on the app-server host (docs/deployment.md, Step 3).
+
+Copy-paste safe once the three values are the operator's own: the id matches ``^[a-z0-9]+(-[a-z0-9]+)*$`` and the scan root is
+absolute, so the CLI's own checks accept it as written. ``tests/shared/core/test_register_file_server_step.py`` parses it with the real CLI.
+"""
+
+ADD_FILE_SERVER_NEXT = (
+    "It prints the agent's token once, and its queue name. Put them in the file server's .env as PHAZE_AGENT_TOKEN and PHAZE_AGENT_QUEUE, "
+    "then run just up-agent on that host (docs/deployment.md, Step 3)."
+)
+
+
+def register_file_server_words(*, revoked: int = 0) -> tuple[str, str]:
+    """``(title, detail)`` of the one step on an install with no usable file server, as Summary, Discover and Agents all say it.
+
+    The command itself is :data:`ADD_FILE_SERVER_COMMAND`, shown beside this text in a block the operator can copy.
+
+    Zero REGISTERED, not zero online: a registered file server that is merely stopped is started, not registered again. When
+    every one that exists was revoked, say so: a revoked agent cannot be started again, so the step is still to register one.
+    """
+    lead = (
+        "Every file server that was registered has been revoked, and a revoked one cannot be started again. Register a new one."
+        if revoked
+        else "No file server is registered yet, and Phaze reads and moves files through one."
+    )
+    return "Register a file server", f"{lead} On the host that runs the API, run the command below. {ADD_FILE_SERVER_NEXT}"
+
+
 def register_page_name_globals(env: Environment) -> None:
     """Register ``page_name(stage)`` and ``palette_pages()`` on ``env`` (phaze-yyfax).
 
@@ -148,6 +177,10 @@ def register_page_name_globals(env: Environment) -> None:
     # phaze-8p487: the Duplicates page's words for what resolving does, from one place.
     env.globals["dedupe_words"] = DEDUPE_WORDS
     env.globals["dedupe_effect_sentences"] = dedupe_effect_sentences
+    # phaze-yic78: the register-a-file-server step, so no template spells the command (or says "psql") itself.
+    env.globals["add_file_server_command"] = ADD_FILE_SERVER_COMMAND
+    env.globals["add_file_server_next"] = ADD_FILE_SERVER_NEXT
+    env.globals["register_file_server_words"] = register_file_server_words
     register_format_filters(env)
 
 
@@ -188,11 +221,14 @@ def register_format_filters(env: Environment) -> None:
 
 
 __all__ = [
+    "ADD_FILE_SERVER_COMMAND",
+    "ADD_FILE_SERVER_NEXT",
     "PAGE_NAMES",
     "PALETTE_PAGE_KEYS",
     "open_label",
     "page_name",
     "palette_pages",
+    "register_file_server_words",
     "register_format_filters",
     "register_page_name_globals",
     "register_set_glyph_globals",

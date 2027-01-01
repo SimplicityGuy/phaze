@@ -28,6 +28,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.agent_client import PhazeAgentClient
 from phaze.services.execution_cancel import cancel_batch, reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
+from phaze.services.proposal_review_again import last_failure_text
 from phaze.tasks import execution, execution_filesystem
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._saq_jobs_seed import create_saq_jobs
@@ -275,7 +276,7 @@ async def test_a_move_killed_between_publish_and_marker_ends_failed_with_both_co
     assert result["status"] == "completed_with_errors"
     rows = await _rows(session)
     assert rows[first].status == ProposalStatus.FAILED.value
-    assert "destination already exists, refusing to overwrite" in (rows[first].reason or "")
+    assert "destination already exists, refusing to overwrite" in (last_failure_text(rows[first]) or "")
     assert sorted(row.status for row in rows.values()) == ["executed", "executed", "failed"]
     letter = rows[first].proposed_filename.removeprefix("clean_").removesuffix(".mp3")
     source, published = tmp_path / "incoming" / f"messy_{letter}.mp3", tmp_path / "Clean" / f"clean_{letter}.mp3"
@@ -285,29 +286,11 @@ async def test_a_move_killed_between_publish_and_marker_ends_failed_with_both_co
     assert statuses == ["failed", "in_progress"]
 
 
-async def test_a_retried_move_whose_source_is_already_gone_ends_failed_visibly(
-    session: AsyncSession, seed_test_agent: tuple[Agent, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valkey: redis_async.Redis
-) -> None:
-    """The file was fully moved but never reported. The retry finds no source: FAILED with the reason on the row and the audit log."""
-    agent, token = seed_test_agent
-    _patch_settings(monkeypatch, [str(tmp_path)])
-    await _seed_three_approved(session, agent.id, tmp_path)
-
-    first, result = await _die_reconcile_and_redispatch(session, valkey, token, agent.id, "after_the_move_before_the_report", monkeypatch)
-
-    assert result["status"] == "completed_with_errors"
-    rows = await _rows(session)
-    assert rows[first].status == ProposalStatus.FAILED.value
-    assert rows[first].reason, "the failure names its cause"
-    letter = rows[first].proposed_filename.removeprefix("clean_").removesuffix(".mp3")
-    # Nothing lost: the one copy sits at its destination, byte-identical.
-    assert (tmp_path / "Clean" / f"clean_{letter}.mp3").read_bytes() == f"synthetic audio {letter}".encode()
-    assert not (tmp_path / "incoming" / f"messy_{letter}.mp3").exists()
-    assert _tree(tmp_path) == ["Clean/clean_a.mp3", "Clean/clean_b.mp3", "Clean/clean_c.mp3"]
-    failed_logs = (
-        (await session.execute(select(ExecutionLog).where(ExecutionLog.proposal_id == first, ExecutionLog.status == "failed"))).scalars().all()
-    )
-    assert failed_logs, "the failure is on the audit log"
+# phaze-7c4gr: ``test_a_retried_move_whose_source_is_already_gone_ends_failed_visibly`` pinned review R1 F1's defect (a
+# finished move whose report was lost ended FAILED). It is replaced by test_execution_lost_report_recovery.py:
+# ``test_a_move_whose_reports_were_lost_ends_executed_at_its_real_destination`` (same- and cross-filesystem, the lost
+# report and the full outage), and its own kill point with no surviving proof by
+# ``test_another_file_with_the_same_bytes_at_the_destination_is_never_adopted_without_proof[in_progress_only]``.
 
 
 def test_the_seeded_files_are_hashed_as_the_dispatch_expects(tmp_path: Path) -> None:

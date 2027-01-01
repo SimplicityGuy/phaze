@@ -29,6 +29,28 @@ THE RULE
   ``Referrer-Policy: same-origin``. A full CSP is out of scope (Alpine's evaluator and the inline
   scripts need ``unsafe-eval``/``unsafe-inline`` first). A header a handler already set is kept.
 
+THE HOST CHECK (phaze-ggg10)
+----------------------------
+The origin check compares ``Origin`` with the request's own ``Host``, so on its own it trusts any
+Host: a page served from ``evil.example`` whose name is re-pointed (DNS rebinding) at this server
+sends ``Host: evil.example`` and ``Origin: http://evil.example``, and the two match. The 2026-12-26
+re-judge (round 3, F7) approved a proposal exactly that way. So before the origin check, every
+request -- ``GET`` included -- must name phaze itself in its one ``Host`` header:
+
+* The names are ``PHAZE_API_TLS_SANS`` (the certificate's names), ``PHAZE_API_HOST``, and always
+  ``localhost``, ``127.0.0.1``, ``[::1]`` and ``api``; see
+  :func:`phaze.routers.request_guards.allowed_api_hosts`. The port is ignored.
+* A missing, doubled or malformed ``Host`` gets the same ``400``. ``X-Forwarded-Host`` and
+  ``Forwarded`` are never read.
+* ``/health`` is exempt, so a probe that addresses the server by its IP keeps working.
+* The check is on whenever ``PHAZE_API_TLS_SANS`` is present in the environment. The container
+  entrypoint always sets it and ``docker-compose.dev.yml`` sets it for ``just up-dev``; the test
+  clients (``http://test``) leave it absent, and the middleware logs one warning at startup when
+  it is off.
+
+The login check (phaze-64ozp) belongs after both checks and before routing: add its middleware
+BEFORE this one in ``phaze.main.create_app`` (Starlette runs the last-added middleware first).
+
 Pure ASGI, like ``TelemetryMiddleware``, so a refused request never reads its body and an allowed
 one is not buffered.
 """
@@ -39,12 +61,25 @@ from typing import Any
 from fastapi import HTTPException
 from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
+import structlog
 
-from phaze.routers.request_guards import require_companion_command_origin
+from phaze.routers.request_guards import API_NAMES_SETTING, host_is_allowed, parse_host_header, require_companion_command_origin
 
 
-__all__ = ["EXEMPT_PATHS", "EXEMPT_PREFIXES", "SAFE_METHODS", "SECURITY_HEADERS", "RequestSecurityMiddleware", "is_exempt"]
+__all__ = [
+    "EXEMPT_PATHS",
+    "EXEMPT_PREFIXES",
+    "HOST_CHECK_EXEMPT_PATHS",
+    "SAFE_METHODS",
+    "SECURITY_HEADERS",
+    "RequestSecurityMiddleware",
+    "is_exempt",
+    "unknown_host_message",
+]
+
+
+logger = structlog.get_logger(__name__)
 
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -65,18 +100,76 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 """Header-only hardening sent on every response: no framing, no MIME sniffing, no cross-site referrer."""
 
 
+HOST_CHECK_EXEMPT_PATHS = frozenset({"/health"})
+"""Paths that skip the Host check: the liveness probe, which may address the server by any IP."""
+
+_BAD_HOST_HEADER = "phaze needs exactly one valid Host header. The request had none, more than one, or one it could not read.\n"
+
+
+def unknown_host_message(host: str) -> str:
+    """The 400 body for a Host phaze does not answer to: it names the name and the setting that adds it."""
+    shown = host if len(host) <= 100 else f"{host[:100]}..."
+    return (
+        f"phaze does not answer to the name {shown!r}. It answers to the names in {API_NAMES_SETTING} and PHAZE_API_HOST, "
+        f"and to localhost, 127.0.0.1, [::1] and api. To open phaze by this name, add it to {API_NAMES_SETTING} in .env "
+        "and restart the api service (the certificate is re-issued with the new name).\n"
+    )
+
+
+def _host_refusal(scope: dict[str, Any], allowed: frozenset[str]) -> str | None:
+    """The 400 body when the request's one ``Host`` header does not name phaze, else ``None``."""
+    values = [value for name, value in scope.get("headers", ()) if name.lower() == b"host"]
+    if len(values) != 1:
+        return _BAD_HOST_HEADER
+    host = parse_host_header(values[0].decode("latin-1"))
+    if host is None:
+        return _BAD_HOST_HEADER
+    return None if host_is_allowed(host, allowed) else unknown_host_message(host)
+
+
 def is_exempt(path: str) -> bool:
     """Whether ``path`` is a non-browser endpoint the origin check deliberately skips."""
     return path in EXEMPT_PATHS or path.startswith(EXEMPT_PREFIXES)
 
 
 class RequestSecurityMiddleware:
-    """Refuse cross-site state-changing requests before routing; add the hardening headers to every response."""
+    """Refuse requests to a name phaze does not own and cross-site state-changing requests; add the hardening headers.
 
-    def __init__(self, app: Callable[..., Awaitable[None]]) -> None:
+    ``allowed_hosts`` is :func:`phaze.routers.request_guards.allowed_api_hosts`: ``None`` switches
+    the Host check off (the setting is absent), a set switches it on.
+    """
+
+    def __init__(self, app: Callable[..., Awaitable[None]], allowed_hosts: frozenset[str] | None = None) -> None:
         self.app = app
+        self.allowed_hosts = allowed_hosts
+
+    def _log_host_check(self) -> None:
+        """One line at startup saying whether the Host check is on, so nobody runs without it unknowingly."""
+        if self.allowed_hosts is None:
+            logger.warning(
+                f"host check OFF: {API_NAMES_SETTING} is not set, so the api answers to any Host name. "
+                "The container entrypoint and docker-compose.dev.yml set it; a bare uvicorn does not."
+            )
+        else:
+            logger.info(f"host check on: the api answers only to {', '.join(sorted(self.allowed_hosts))}")
+
+    async def _lifespan(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        """Pass the lifespan through, logging the Host check's state once the app reports startup complete.
+
+        Logged then, not at construction, because the app configures logging during its own startup.
+        """
+
+        async def _send(message: MutableMapping[str, Any]) -> None:
+            if message.get("type") == "lifespan.startup.complete":
+                self._log_host_check()
+            await send(message)
+
+        await self.app(scope, receive, _send)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "lifespan":
+            await self._lifespan(scope, receive, send)
+            return
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
@@ -89,7 +182,14 @@ class RequestSecurityMiddleware:
                         headers.append(name, value)
             await send(message)
 
-        if str(scope.get("method", "")).upper() not in SAFE_METHODS and not is_exempt(str(scope.get("path", ""))):
+        path = str(scope.get("path", ""))
+        if self.allowed_hosts is not None and path not in HOST_CHECK_EXEMPT_PATHS:
+            refusal = _host_refusal(scope, self.allowed_hosts)
+            if refusal is not None:
+                await PlainTextResponse(refusal, status_code=400)(scope, receive, _send)
+                return
+
+        if str(scope.get("method", "")).upper() not in SAFE_METHODS and not is_exempt(path):
             try:
                 require_companion_command_origin(Request(scope))
             except HTTPException as denied:

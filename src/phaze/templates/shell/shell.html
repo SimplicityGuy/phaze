@@ -322,6 +322,13 @@
         <button type="button" onclick="window.location.reload()" class="rounded border border-red-400 px-3 py-1 font-semibold hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900">Reload</button>
     </div>
 
+    {# phaze-64ozp: no operator password is set (dev only; production refuses to start without one), so say so on every page. #}
+    {% if request is defined and request.state.phaze_login_off is defined %}
+    <div id="no-password-notice" role="status" class="border-b border-orange-200 bg-orange-50 px-4 py-2 text-sm text-orange-900 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300">
+        No operator password is set, so anyone who can reach this server can approve changes and start Execute. Set PHAZE_OPERATOR_PASSWORD in .env and restart the api.
+    </div>
+    {% endif %}
+
     {# Header (h-14): wave logo · ⌘K affordance · D-05 agent status strip · theme toggle. #}
     {% include "shell/partials/header.html" %}
 
@@ -634,6 +641,29 @@
     </script>
 
     {% include "shell/partials/hx_guard_release.html" %}
+
+    {# phaze-64ozp: an event stream that fails (the server ended it because the session ended, or a reconnect was refused)
+       asks /login/status once; if the session is gone, the whole page goes to the login page with the one "session ended"
+       message, instead of the stream going quiet. A network blip finds the session alive and changes nothing. An HTMX poll
+       or click needs none of this: its 401 carries HX-Redirect, which htmx follows on its own. #}
+    <script>
+    (function () {
+        var checking = false;
+        document.addEventListener('htmx:sseError', function () {
+            if (checking) return;
+            checking = true;
+            fetch('/login/status', { credentials: 'same-origin', cache: 'no-store' })
+                .then(function (response) { return response.ok ? response.json() : null; })
+                .then(function (body) {
+                    if (body && body.logged_in === false) {
+                        window.location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search) + '&reason=ended';
+                    }
+                })
+                .catch(function () {})
+                .then(function () { setTimeout(function () { checking = false; }, 5000); });
+        });
+    })();
+    </script>
 
 </body>
 </html>

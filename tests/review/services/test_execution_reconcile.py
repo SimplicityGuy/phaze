@@ -19,6 +19,7 @@ from sqlalchemy import func, text, update
 
 from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY
 from phaze.services import execution_cancel
 from phaze.services.execution_cancel import BatchJob, reconcile_stranded_batches
 from phaze.services.execution_dispatch import claim_approved_proposals
@@ -55,7 +56,7 @@ async def _job(session: AsyncSession, batch_id: uuid.UUID, status: str, *, agent
     key = f"saq:job:{uuid.uuid4()}"
     await seed_job(
         session,
-        f"phaze-agent-{agent_id}-io",
+        f"phaze-agent-{agent_id}-meta",  # the execute lane's queue, the only one an execute job is ever routed to
         key=key,
         status=status,
         blob={"function": "execute_approved_batch", "kwargs": {"batch_id": str(batch_id), "agent_id": agent_id}, **blob},
@@ -178,15 +179,30 @@ async def test_liveness_is_saqs_job_stuck_plus_retryable(
     assert await _statuses(session, ids) == (["executing"] * 2 if live else ["approved"] * 2)
 
 
-async def test_a_batch_whose_hash_is_still_running_is_left_alone_even_with_no_job(session: AsyncSession, redis_client: redis_async.Redis) -> None:
+async def test_a_batch_whose_hash_still_says_running_but_has_no_job_is_released_and_stopped(
+    session: AsyncSession, redis_client: redis_async.Redis
+) -> None:
+    """phaze-d3m3b (review R1 F3): this test used to pin the opposite, which was the bug.
+
+    A job that dies leaves its hash at ``running``, and the old rule waited for the hash to end, so the rows and the
+    sentinel stayed held for the hash's whole 24 h TTL. Now the rows go back, the hash ends ``stopped`` with the reason,
+    and the sentinel is freed.
+    """
     batch_id, ids = await _stranded(session)
-    await redis_client.hset(f"exec:{batch_id}", mapping={"status": "running"})
+    key = f"exec:{batch_id}"
+    await redis_client.hset(key, mapping={"status": "running"})
+    await redis_client.set(ACTIVE_DISPATCH_KEY, str(batch_id))
+    try:
+        assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 2
+        assert await _statuses(session, ids) == ["approved", "approved"]
+        assert await redis_client.hget(key, "status") == "stopped"
+        assert await redis_client.hget(key, "stopped_reason") == "No job of this batch is left."
+        assert await redis_client.get(ACTIVE_DISPATCH_KEY) is None
+    finally:
+        await redis_client.delete(key, ACTIVE_DISPATCH_KEY)
 
-    assert (await reconcile_stranded_batches(session, redis_client, grace_seconds=0))["released"] == 0
-    assert await _statuses(session, ids) == ["executing", "executing"]
 
-
-@pytest.mark.parametrize("status", ["cancelled", "complete", "complete_with_errors"])
+@pytest.mark.parametrize("status", ["cancelled", "complete", "complete_with_errors", "stopped"])
 async def test_a_terminal_hash_counts_as_over(session: AsyncSession, redis_client: redis_async.Redis, status: str) -> None:
     """A cancelled batch whose running job then died has started rows left; they need not wait out the 24 h TTL."""
     batch_id, ids = await _stranded(session, started=True)
@@ -401,14 +417,16 @@ async def test_an_orphan_a_worker_wrote_to_since_the_read_is_left_alone_and_so_a
     first = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
     second = await _seed_waiting_job(session, batch_id, "active", _STUCK_RETRYABLE)
     await _set_agent(session, "dead")
-    real_find = execution_cancel.find_batch_jobs
+    # phaze-yflu8.4: the reconciler reads the jobs under a row lock now (``lock_batch_jobs``), so no OTHER connection can
+    # write between the read and the delete; the compare-and-swap still guards the read itself.
+    real_lock = execution_cancel.lock_batch_jobs
 
-    async def _read_then_a_worker_touches_the_second(s: AsyncSession, b: uuid.UUID) -> list[BatchJob]:
-        jobs = await real_find(s, b)
+    async def _read_then_a_worker_touches_the_second(s: AsyncSession, b: uuid.UUID) -> list[Any]:
+        jobs = await real_lock(s, b)
         await s.execute(text("UPDATE saq_jobs SET job = convert_to(convert_from(job, 'UTF8') || ' ', 'UTF8') WHERE key = :key"), {"key": second})
         return jobs
 
-    monkeypatch.setattr(execution_cancel, "find_batch_jobs", _read_then_a_worker_touches_the_second)
+    monkeypatch.setattr(execution_cancel, "lock_batch_jobs", _read_then_a_worker_touches_the_second)
 
     assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 0, "released": 0, "started": 0}
     assert await _statuses(session, ids) == ["executing", "executing"]

@@ -956,8 +956,12 @@ the backup is on disk but not in the database. Before you execute anything:
 5. **Check that no Execute dispatch is still held in Valkey**, which a restore does not touch. Valkey
    must be running: [Restore a backup](#restore-a-backup) step 1 leaves it up, and after `just down`
    start it as shown there:
-   `docker compose exec redis redis-cli --no-auth-warning -a "$REDIS_PASSWORD" GET execdispatch:active`
-   should print `(nil)`, as in [deployment.md → The `redis` service runs Valkey](deployment.md#the-redis-service-runs-valkey).
+   `docker compose -f docker-compose.yml run --rm --no-deps -T api uv run python -c 'import redis; from phaze.config import get_settings; print(redis.Redis.from_url(get_settings().redis_url).get("execdispatch:active"))'`
+   should print `None`. It runs in a one-off api container, which gets the Valkey password from
+   `.env`, so your own shell needs nothing loaded, and it starts no api server while the stack is
+   stopped. (A `redis-cli -a "$REDIS_PASSWORD"` typed in your own shell sends an empty password and
+   only prints `NOAUTH`.) The same check for a running stack is in
+   [deployment.md → The `redis` service runs Valkey](deployment.md#the-redis-service-runs-valkey).
 6. **Check the agents and roles** in what restore printed, before you start the stack.
    - An agent registered after the backup is not in the restored database: register it again
      ([deployment.md → Step 3](deployment.md#step-3--register-an-agent-and-mint-a-token)) and give
