@@ -126,6 +126,7 @@ from phaze.services.pipeline.failures import (
 from phaze.services.pipeline.files import (
     _FILES_PAGE_STAGES,
     _ORPHAN_DETAIL_STAGES,
+    MAX_NAME_FILTER_LENGTH,
     FilesPage,
     FilesPageRow,
     _files_page_stmt,
@@ -133,6 +134,7 @@ from phaze.services.pipeline.files import (
     get_file_orphan_details,
     get_file_stage_buckets,
     get_files_page,
+    normalize_name_filter,
 )
 from phaze.services.pipeline.jobs import (
     _INFLIGHT_COUNT_SQL,
@@ -212,6 +214,7 @@ __all__ = [
     "ANALYZE_FILTER_FAILED",
     "ANALYZE_FILTER_IN_FLIGHT",
     "CLOUD_BANDS",
+    "MAX_NAME_FILTER_LENGTH",
     "MUSIC_VIDEO_TYPES",
     "ORPHANED_BUCKET",
     "_ACTIVE_CLOUD_STATUSES",
@@ -318,6 +321,7 @@ __all__ = [
     "get_stage_progress",
     "get_tracklist_sets_page",
     "get_untracked_files",
+    "normalize_name_filter",
     "queue_progress_percent",
     "refresh_stage_orphan_counts",
     "stage_orphan_counts_known",

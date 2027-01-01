@@ -1711,17 +1711,17 @@
       [
         "a",
         "files-filter-failed",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=failed&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=failed&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "a",
         "files-filter-in_flight",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=in_flight&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=in_flight&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "a",
         "files-filter-skipped",
-        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=skipped&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
+        "{\"hx-get\": \"/s/files?page_size=50&stage=&bucket=skipped&name=&sort=file&order=asc\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\"}"
       ],
       [
         "button",
@@ -1736,12 +1736,17 @@
       [
         "form",
         "status-filter-bar",
-        "{\"hx-get\": \"/s/files\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"change\"}"
+        "{\"hx-get\": \"/s/files\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"change[target.name!='name'], submit\"}"
       ],
       [
         "input",
         "",
         "{\"hx-get\": \"/search/\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#cmdk-results\", \"hx-trigger\": \"load, input changed delay:200ms\"}"
+      ],
+      [
+        "input",
+        "files-name-filter",
+        "{\"hx-get\": \"/s/files\", \"hx-include\": \"closest form\", \"hx-push-url\": \"true\", \"hx-swap\": \"innerHTML\", \"hx-target\": \"#files-table-view\", \"hx-trigger\": \"input[!isComposing] changed delay:300ms, compositionend changed delay:300ms, search\"}"
       ]
     ],
     "GET /s/junk": [

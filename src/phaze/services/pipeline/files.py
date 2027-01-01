@@ -23,6 +23,7 @@ from phaze.models.proposal import RenameProposal
 from phaze.models.scan_batch import ScanBatch
 from phaze.models.scheduling_ledger import SchedulingLedger
 from phaze.models.tracklist import Tracklist
+from phaze.services.like_escape import LIKE_ESCAPE_CHAR, like_wildcard
 from phaze.services.pagination import DEFAULT_PAGE_SIZE, clamp_page, clamp_page_size, paged_stmt, split_sentinel
 from phaze.services.pipeline.buckets import ORPHANED_BUCKET
 from phaze.services.pipeline.common import MUSIC_VIDEO_TYPES
@@ -169,6 +170,40 @@ def _orphan_row_clause(stage: Stage) -> ColumnElement[bool]:
     return and_(stage_status_case(stage) == Status.IN_FLIGHT.value, orphaned_clause(stage))
 
 
+# phaze-1yx8q: the longest name filter the Files page accepts. A filename is at most 255 bytes on every
+# filesystem phaze scans, so a longer needle can never match one name; the cap bounds the LIKE pattern.
+MAX_NAME_FILTER_LENGTH = 255
+
+
+def normalize_name_filter(raw: str | None) -> str | None:
+    """Trim a typed name filter; an empty or whitespace-only one means "no filter".
+
+    Over-long input is truncated, never rejected: a 422 on the Files page would replace the table with an
+    error for what is only a long search.
+    """
+    if raw is None:
+        return None
+    text = raw.strip()[:MAX_NAME_FILTER_LENGTH].strip()
+    return text or None
+
+
+def _current_name_expr() -> ColumnElement[str]:
+    """The name the File cell shows: the last segment of ``current_path`` (no folder part)."""
+    return func.regexp_replace(FileRecord.current_path, "^.*/", "")
+
+
+def _name_clause(name: str) -> ColumnElement[bool]:
+    """Match the name the row shows OR the name the file had when it was found; never a folder name.
+
+    Percent, underscore and backslash are plain text (``like_wildcard`` escapes them).
+    """
+    pattern = like_wildcard(name)
+    return or_(
+        _current_name_expr().ilike(pattern, escape=LIKE_ESCAPE_CHAR),
+        FileRecord.original_filename.ilike(pattern, escape=LIKE_ESCAPE_CHAR),
+    )
+
+
 @dataclass
 class FilesPageRow:
     """One rendered file row: the ORM record + its DERIVED per-stage buckets (keyed by Stage value)."""
@@ -180,6 +215,9 @@ class FilesPageRow:
     # phaze-1cbyn: the first line of each failed stage's stored error, keyed by Stage value. A key is
     # present only when the stage has a failure row; an empty string means no text was recorded.
     failure_reasons: dict[str, str] = field(default_factory=dict)
+    # phaze-1yx8q: set only when a name filter matched this row by its OLD name alone (the shown name
+    # does not contain the text), so the row can say why it is listed.
+    matched_old_name: str | None = None
 
     @property
     def stage_applicability(self) -> dict[str, bool]:
@@ -223,7 +261,14 @@ def _scan_root(path: str, roots: list[str], batch_root: str | None) -> str:
 
 
 def _files_page_stmt(
-    *, page: int, page_size: int, stage: Stage | None, bucket: str | None, sort: SortState | None = None, media_only: bool = False
+    *,
+    page: int,
+    page_size: int,
+    stage: Stage | None,
+    bucket: str | None,
+    sort: SortState | None = None,
+    media_only: bool = False,
+    name: str | None = None,
 ) -> Select[*tuple[Any, ...]]:
     """Build the bounded per-page derivation SELECT (extracted so the EXPLAIN test can probe it directly).
 
@@ -262,6 +307,8 @@ def _files_page_stmt(
     # Summary stage counts cover music/video, while the general Files history includes every category.
     if media_only:
         stmt = stmt.where(FileRecord.file_type.in_(MUSIC_VIDEO_TYPES))
+    if name:
+        stmt = stmt.where(_name_clause(name))
     # phaze-7sdwt: `bucket is not None` is the WHOLE gate -- `stage` alone ("any status") stays a
     # deliberate no-op, matching the caller contract stated above.
     if bucket is not None:
@@ -315,6 +362,7 @@ async def get_files_page(
     bucket: str | None = None,
     sort: SortState | None = None,
     media_only: bool = False,
+    name: str | None = None,
 ) -> FilesPage:
     """Return one bounded, per-row-derived page of files -- SAVEPOINT degrade-safe, never a whole-corpus scan.
 
@@ -341,15 +389,17 @@ async def get_files_page(
     page_size = clamp_page_size(page_size)
     try:
         async with session.begin_nested():
-            stmt = _files_page_stmt(page=page, page_size=page_size, stage=stage, bucket=bucket, sort=sort, media_only=media_only)
+            stmt = _files_page_stmt(page=page, page_size=page_size, stage=stage, bucket=bucket, sort=sort, media_only=media_only, name=name)
             result = (await session.execute(stmt)).all()
             page_rows, has_next = split_sentinel(result, page_size)
     except Exception:
         logger.warning("files_page_degraded", page=page, page_size=page_size, exc_info=True)
         return FilesPage(rows=[], page=page, page_size=page_size, has_next=False)
+    needle = name.casefold() if name else None
     rows = [
         FilesPageRow(
             file=row[0],
+            matched_old_name=(row[0].original_filename if needle and needle not in PurePosixPath(row[0].current_path).name.casefold() else None),
             buckets={stage_member.value: row[idx + 1] for idx, stage_member in enumerate(_FILES_PAGE_STAGES)},
             scan_root=_scan_root(row[0].original_path, row[-2] or [], row[-1]),
             stage_history={key: bool(row[len(_FILES_PAGE_STAGES) + idx + 1]) for idx, key in enumerate(("metadata", "analyze", "tracklist"))},
