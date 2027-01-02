@@ -11,6 +11,7 @@ second press after a lost answer writes nothing twice.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -361,20 +362,33 @@ async def test_a_bulk_request_has_a_long_time_limit_and_a_timeout_reads_as_not_k
     )
     await page.get_by_role("checkbox", name="Select bulk-slow.mp3", exact=True).check()
     held: list[Any] = []
+    arrived = asyncio.Event()
     is_bulk = lambda url: urlsplit(url).path == "/proposals/bulk"  # noqa: E731
-    await page.route(is_bulk, lambda route: held.append(route))
+
+    async def hold(route: Any) -> None:
+        held.append(route)
+        arrived.set()
+
+    await page.route(is_bulk, hold)
     await page.get_by_role("button", name="Reject selected pending", exact=True).click()
     await page.wait_for_function("window.__bulkTimeouts.includes(120000)")
-    # Shorten the limit the way htmx's own setting would, so the timeout itself can be seen without a two-minute wait.
+    # htmx:beforeRequest fires before the route handler runs: wait for the request to be HELD before aborting it.
+    await asyncio.wait_for(arrived.wait(), timeout=15)
+    box = page.locator("[data-action-failure]")
     for route in held:
         await route.abort()
-    await page.unroute(is_bulk)
+    # The abort's own failure box arrives after the abort, not with it: wait for it, say what it is, and only then remove it,
+    # so it cannot appear after the removal and be mistaken for the timeout box below.
+    await box.wait_for(state="visible")
+    assert "phaze could not be reached" in await box.inner_text()
     await page.evaluate("document.querySelectorAll('[data-action-failure]').forEach(el => el.remove())")
+    await box.wait_for(state="hidden")
+    await page.unroute(is_bulk)
+    held.clear()
     await page.evaluate(
         "() => { const f = document.getElementById('changes-bulk-form'); f.addEventListener('htmx:beforeRequest', e => { e.detail.xhr.timeout = 400; }, true); }"
     )
     await page.route(is_bulk, lambda route: held.append(route))
     await page.get_by_role("button", name="Reject selected pending", exact=True).click()
-    box = page.locator("[data-action-failure]")
     await box.wait_for(state="visible")
     assert "phaze did not answer in time, so it is not known how many of these were saved" in await box.inner_text()
