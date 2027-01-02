@@ -21,6 +21,7 @@ import pytest
 
 from phaze.models.agent import Agent
 from phaze.services.review_diff import changed_segments, extension_change
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -90,7 +91,7 @@ async def test_reason_survives_a_row_swap_as_the_models(
     await session.refresh(proposal)
     response = await client.patch(
         f"/proposals/{proposal.id}/approve",
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
         headers={"HX-Target": f"rename-row-{proposal.id}"},
     )
     assert response.status_code == 200
@@ -178,7 +179,7 @@ async def test_the_destination_names_its_scan_root_after_a_row_swap(
     await session.refresh(proposal)
     response = await client.patch(
         f"/proposals/{proposal.id}/approve",
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
         headers={"HX-Target": f"rename-row-{proposal.id}"},
     )
     assert response.status_code == 200

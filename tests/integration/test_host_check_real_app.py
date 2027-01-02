@@ -20,6 +20,7 @@ from phaze.main import create_app
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from tests._queue_fakes import install_fake_queues
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -81,7 +82,7 @@ async def test_the_round_3_f7_approve_is_refused_and_nothing_is_written(named_cl
     response = await named_client.patch(
         f"/proposals/{proposal.id}/approve",
         headers={"Host": "evil.example:8765", "Origin": "http://evil.example:8765"},
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
     )
     assert response.status_code == 400
     assert await _status(session, proposal.id) == ProposalStatus.PENDING
@@ -98,7 +99,7 @@ async def test_an_allowed_name_with_its_own_origin_still_approves(named_client: 
     response = await named_client.patch(
         f"/proposals/{proposal.id}/approve",
         headers={"Host": "api:8000", "Origin": "http://api:8000"},
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
     )
     assert response.status_code == 200, response.text
     assert await _status(session, proposal.id) == ProposalStatus.APPROVED

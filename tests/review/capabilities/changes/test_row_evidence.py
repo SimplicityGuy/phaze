@@ -26,6 +26,7 @@ import pytest
 from phaze.models.agent import Agent
 from phaze.models.proposal import ProposalStatus
 from phaze.services.review_changes import proposal_evidence
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -209,7 +210,7 @@ async def test_a_row_swap_keeps_the_evidence_and_the_record_link(
     proposal = await _proposal(session, seed_pending_proposal, context={"input_context": _INPUT})
     response = await client.patch(
         f"/proposals/{proposal.id}/approve",
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
         headers={"HX-Target": f"rename-row-{proposal.id}"},
     )
     assert response.status_code == 200
