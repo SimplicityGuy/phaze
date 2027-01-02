@@ -26,6 +26,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import APPROVE_REJECT_FROM, ProposalStatus, RenameProposal
 from phaze.services.collision import get_review_collision_ids, review_collides
 from phaze.services.proposal_queries import CLEAR_FIELD, ProposalStaleWriteError, proposal_review_digest, update_proposal_fields
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -72,6 +73,7 @@ async def _proposal(
             proposed_path=proposed_path,
             confidence=0.95,
             status=status.value,
+            approved_sha256=approved_content(file_id, status.value),
         )
     )
     await session.commit()

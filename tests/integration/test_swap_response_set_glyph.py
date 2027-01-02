@@ -31,6 +31,7 @@ from phaze.models.tag_write_log import TagWriteLog, TagWriteStatus
 from phaze.routers.tags import _encode_tag_review_token, _get_accepted_discogs_link, _get_file_with_metadata, _get_tracklist_for_file
 from phaze.services.tag_comparison import _tag_review_payload
 from phaze.services.tag_proposal import compute_proposed_tags
+from tests._approved_content import approved_content
 from tests._queue_fakes import install_fake_queues
 from tests._review_tokens import reviewed_form
 
@@ -81,6 +82,7 @@ async def _make_proposal(
         proposed_path=None,
         confidence=0.95,
         status=status,
+        approved_sha256=approved_content(file_id, status),
         context_used={"artist": "Test Artist", "event_name": "Test Event"},
     )
     session.add(proposal)

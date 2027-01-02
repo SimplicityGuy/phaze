@@ -24,6 +24,7 @@ from phaze.models.dedup_resolution import DedupResolution
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.proposal_queries import proposal_review_digest
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -47,7 +48,13 @@ async def _seed(session: AsyncSession, status: ProposalStatus) -> RenameProposal
     )
     await session.flush()
     proposal = RenameProposal(
-        id=uuid.uuid4(), file_id=file_id, proposed_filename="Artist - Set.mp3", proposed_path="Artist/2024", confidence=0.95, status=status.value
+        id=uuid.uuid4(),
+        file_id=file_id,
+        proposed_filename="Artist - Set.mp3",
+        proposed_path="Artist/2024",
+        confidence=0.95,
+        status=status.value,
+        approved_sha256=approved_content(file_id, status.value),
     )
     session.add(proposal)
     await session.commit()

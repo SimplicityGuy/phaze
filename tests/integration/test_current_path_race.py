@@ -29,6 +29,7 @@ from phaze.routers.agent_files import UpsertOutcome, _upsert_rows
 from phaze.schemas.agent_files import FileMoveRequest, FileUpsertRecord
 from phaze.services.agent_upsert import file_row
 from phaze.services.file_path_locks import FILE_PATH_LOCK_CLASS, CurrentPathOutcome, point_row_at_current_path
+from tests._approved_content import approved_content
 from tests._lock_barrier import run_contender_behind_held_lock, wait_for_blocked_waiter
 
 
@@ -77,7 +78,11 @@ async def _seed(maker: async_sessionmaker[AsyncSession], *, current_path: str = 
         if claimed:
             session.add(
                 RenameProposal(
-                    file_id=record.id, proposed_filename="Artist - Set.mp3", proposed_path="/music/sorted", status=ProposalStatus.EXECUTING
+                    file_id=record.id,
+                    proposed_filename="Artist - Set.mp3",
+                    proposed_path="/music/sorted",
+                    status=ProposalStatus.EXECUTING,
+                    approved_sha256=approved_content(record.id, ProposalStatus.EXECUTING),
                 )
             )
         await session.commit()

@@ -40,6 +40,7 @@ from phaze.services.pipeline import (
     get_pending_files_page,
 )
 from phaze.services.stale_rows import ReconcileReport, Verdict, reconcile_stale_rows, stale_row_candidates
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -306,7 +307,14 @@ async def test_operator_reviewed_state_is_reported_and_never_rewritten(session: 
     agent_id = await _agent(session, root)
     old = _write(root / "a" / "r.mp3", b"reviewed")
     stale_id = (await _row(session, agent_id, old)).id
-    session.add(RenameProposal(file_id=stale_id, proposed_filename="r.mp3", status=ProposalStatus.APPROVED.value))
+    session.add(
+        RenameProposal(
+            file_id=stale_id,
+            proposed_filename="r.mp3",
+            status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(stale_id, ProposalStatus.APPROVED.value),
+        )
+    )
     old_dup = _write(root / "a" / "d.mp3", b"duplicate tagged")
     stale_dup_id = (await _row(session, agent_id, old_dup)).id
     new_dup = root / "b" / "d.mp3"
@@ -497,7 +505,9 @@ async def test_a_file_gone_from_its_path_is_handled_as_before_in_every_proposal_
     moved_id, gone_id = moved.id, gone.id
     status = ProposalStatus.PENDING.value if state == _REVIEWED_AGAIN else state
     for record in (moved, gone):
-        proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+        proposal = RenameProposal(
+            id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status, approved_sha256=approved_content(record.id, status)
+        )
         session.add(proposal)
         await session.flush()
         if state == _REVIEWED_AGAIN:

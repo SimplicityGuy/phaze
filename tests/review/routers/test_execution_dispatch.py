@@ -40,6 +40,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import execution
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 from tests._execute_start import post_execute_start
 
@@ -163,6 +164,7 @@ async def _seed_approved_proposal(
         proposed_path=f"output/{agent_id}/{path_suffix}",
         confidence=0.9,
         status=status,
+        approved_sha256=approved_content(file_id, status),
     )
     session.add(proposal)
     await session.commit()
@@ -524,6 +526,7 @@ async def test_collision_short_circuits_dispatch(
                 proposed_filename="duplicate.mp3",
                 proposed_path="output/coll",
                 status=ProposalStatus.APPROVED,
+                approved_sha256=approved_content(fr1_id, ProposalStatus.APPROVED),
             ),
             RenameProposal(
                 id=uuid.uuid4(),
@@ -531,6 +534,7 @@ async def test_collision_short_circuits_dispatch(
                 proposed_filename="duplicate.mp3",
                 proposed_path="output/coll",
                 status=ProposalStatus.APPROVED,
+                approved_sha256=approved_content(fr2_id, ProposalStatus.APPROVED),
             ),
         ]
     )

@@ -28,6 +28,8 @@ import uuid
 
 import pytest
 
+from tests._approved_content import approved_content_of_row
+
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -139,6 +141,7 @@ async def test_record_pending_approvals_defer_to_changes_review(  # type: ignore
     # The count is recomputed per render, not a fixed string: approving the only pending proposal
     # drops the file to the zero branch, which drops the queue link with it.
     proposal.status = ProposalStatus.APPROVED.value
+    proposal.approved_sha256 = approved_content_of_row()
     session.add(proposal)
     await session.commit()
     r2 = await client.get(f"/record/{proposal.file_id}", headers={"HX-Request": "true"})

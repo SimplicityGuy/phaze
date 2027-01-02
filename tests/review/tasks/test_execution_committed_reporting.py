@@ -30,6 +30,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchP
 from phaze.services.agent_client import AgentApiServerError, PhazeAgentClient
 from phaze.tasks import execution
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
+from tests._approved_content import approved_content
 from tests.db_guard import integration_dsns
 from tests.review.tasks._execution_contract_scenarios import _patch_settings
 
@@ -112,7 +113,13 @@ async def test_committed_move_reloaded_from_broker_repairs_inventory_once(
         )
         # Seeded as dispatch leaves a row (phaze-jm3z5): claimed, ``executing``, for this batch.
         proposal = RenameProposal(
-            id=uuid.uuid4(), file_id=file.id, proposed_filename=f"dest-{index}.mp3", proposed_path="", status="executing", exec_batch_id=batch_id
+            id=uuid.uuid4(),
+            file_id=file.id,
+            proposed_filename=f"dest-{index}.mp3",
+            proposed_path="",
+            status="executing",
+            approved_sha256=approved_content(file.id, "executing"),
+            exec_batch_id=batch_id,
         )
         session.add(file)
         session.add(proposal)

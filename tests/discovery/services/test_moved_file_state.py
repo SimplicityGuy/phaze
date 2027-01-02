@@ -42,6 +42,7 @@ from phaze.services.scan_deletion import (
     retention_blockers,
     retire_moved_twins,
 )
+from tests._approved_content import approved_content
 from tests.discovery.services.test_scan_deletion import _make_file, _seed_full_graph
 
 
@@ -108,7 +109,12 @@ async def test_retention_blockers_names_every_operator_reviewed_kind(session: As
     other = await _file(session)
     session.add_all(
         [
-            RenameProposal(file_id=record.id, proposed_filename="x.mp3", status=ProposalStatus.APPROVED.value),
+            RenameProposal(
+                file_id=record.id,
+                proposed_filename="x.mp3",
+                status=ProposalStatus.APPROVED.value,
+                approved_sha256=approved_content(record.id, ProposalStatus.APPROVED.value),
+            ),
             RenameProposal(file_id=record.id, proposed_filename="y.mp3", status=ProposalStatus.REJECTED.value),
             TagWriteLog(file_id=record.id, before_tags={}, after_tags={}, source="metadata", status="completed"),
             CueWriteLog(
@@ -255,7 +261,14 @@ async def test_moved_twins_dry_run_classifies_and_apply_retires_only_the_stale_r
     same_twin = await _row(session, agent_id, f"{_ROOT}/rel/02.mp3", sha="c" * 64)
     reviewed = await _row(session, agent_id, f"{_ROOT}/incomplete/rel/03.mp3")
     await _row(session, agent_id, f"{_ROOT}/rel/03.mp3")
-    session.add(RenameProposal(file_id=reviewed.id, proposed_filename="x.mp3", status=ProposalStatus.APPROVED.value))
+    session.add(
+        RenameProposal(
+            file_id=reviewed.id,
+            proposed_filename="x.mp3",
+            status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(reviewed.id, ProposalStatus.APPROVED.value),
+        )
+    )
     await _row(session, agent_id, f"{_ROOT}/a/04.mp3")
     await _row(session, agent_id, f"{_ROOT}/b/04.mp3")
     for directory in ("a", "b", "c"):

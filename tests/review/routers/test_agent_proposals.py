@@ -17,6 +17,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import agent_proposals
 from phaze.services.proposal_review_again import EXECUTION_FAILURE_KEY, last_failure_text, model_reason
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -65,6 +66,7 @@ async def _seed_file_and_proposal(
         proposed_path="/new/proposed.mp3",
         confidence=0.9,
         status=proposal_status,
+        approved_sha256=approved_content(file_id, proposal_status),
     )
     session.add(file_record)
     session.add(proposal)

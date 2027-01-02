@@ -35,6 +35,7 @@ from phaze.services.proposal_queries import (
     proposal_review_digest,
 )
 from phaze.services.review_tagwrite import TagwriteReviewPage
+from tests._approved_content import approved_content_of_row
 
 
 if TYPE_CHECKING:
@@ -350,6 +351,7 @@ async def test_tabs_count_matches_while_the_header_and_rail_stay_corpus_wide(
     await seed_pending_proposal(0.5, original_filename="festival two.mp3")
     approved = await seed_pending_proposal(0.5, original_filename="festival three.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     await seed_pending_proposal(0.5, original_filename="unrelated.mp3")
     await session.commit()
     await _seed_tag_row(session, "Festival Artist - Song.mp3")
@@ -404,6 +406,7 @@ async def test_no_match_on_this_tab_names_the_tabs_that_have_matches(
 ) -> None:
     approved = await seed_pending_proposal(0.5, original_filename="elsewhere.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     rejected = await seed_pending_proposal(0.5, original_filename="elsewhere too.mp3")
     rejected.status = ProposalStatus.REJECTED.value
     await seed_pending_proposal(0.5, original_filename="pending.mp3")

@@ -32,6 +32,7 @@ from phaze.services.tag_writer import (
     verify_write,
     write_tags,
 )
+from tests._approved_content import approved_content
 
 
 async def _add_proposal(session: AsyncSession, file_id: uuid.UUID, status: str) -> None:
@@ -44,6 +45,7 @@ async def _add_proposal(session: AsyncSession, file_id: uuid.UUID, status: str) 
             proposed_path=None,
             confidence=0.95,
             status=status,
+            approved_sha256=approved_content(file_id, status),
         )
     )
     await session.commit()

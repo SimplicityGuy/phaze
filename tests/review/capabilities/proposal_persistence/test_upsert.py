@@ -31,6 +31,7 @@ from phaze.services.proposal import (
     store_proposals,
 )
 from phaze.services.stage_status import is_applied
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ async def test_rerun_never_touches_approved_row(session: AsyncSession) -> None:
             proposed_path="approved/path",
             confidence=1.0,
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             context_used={"human": True},
             reason="approved by human",
         )

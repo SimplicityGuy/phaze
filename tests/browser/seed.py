@@ -104,6 +104,7 @@ from phaze.services.agent_capabilities import EXECUTE_CLAIM_CAPABILITY
 from phaze.services.analysis_windows import iter_subwindows
 from phaze.services.beat_grid import stored_beat_grid
 from phaze.services.set_projection import MOOD_ORDER, build_profile
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 
 
@@ -568,6 +569,7 @@ class Seeder:
             proposed_path=proposed_path if proposed_path is not None else f"organized/{uuid.uuid4().hex[:12]}",
             confidence=confidence,
             status=status.value,
+            approved_sha256=approved_content(target.id, status.value),
         )
         self.session.add(record)
         await self.session.commit()

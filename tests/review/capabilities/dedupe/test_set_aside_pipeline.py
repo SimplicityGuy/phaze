@@ -49,6 +49,7 @@ from phaze.services.review import get_changes_review_page
 from phaze.services.review_changes import _changes_review_stats
 from phaze.services.stage_status import dedup_resolved_clause
 from phaze.tasks.proposal import generate_proposals
+from tests._approved_content import approved_content
 from tests._execute_capability import mark_execute_capable
 
 
@@ -107,6 +108,7 @@ async def _proposal(
         proposed_path=path,
         confidence=confidence,
         status=status.value,
+        approved_sha256=approved_content(file.id, status.value),
     )
     session.add(proposal)
     await session.commit()

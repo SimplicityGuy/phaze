@@ -39,6 +39,7 @@ from phaze.schemas.agent_proposals import ProposalStatePatch
 from phaze.services.agent_client import PhazeAgentClient
 from phaze.services.dedup import find_duplicate_groups
 from phaze.tasks.scan import scan_directory
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -225,7 +226,13 @@ async def _execute_move_on_disk(session: AsyncSession, old: Path, new: Path) -> 
     away), not a move. Returns the claimed proposal's id; the caller sends the report with :func:`_report`.
     """
     (row,) = await _rows(session)
-    proposal = RenameProposal(file_id=row.id, proposed_filename=new.name, proposed_path=str(new.parent), status=ProposalStatus.EXECUTING)
+    proposal = RenameProposal(
+        file_id=row.id,
+        proposed_filename=new.name,
+        proposed_path=str(new.parent),
+        status=ProposalStatus.EXECUTING,
+        approved_sha256=approved_content(row.id, ProposalStatus.EXECUTING),
+    )
     session.add(proposal)
     await session.commit()
     proposal_id = proposal.id

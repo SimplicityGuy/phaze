@@ -29,6 +29,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY
 from phaze.services.execution_dispatch import _CHUNK_SIZE, claim_approved_proposals, get_approved_dispatch_selection
 from phaze.services.execution_preflight import LISTING_CAP
+from tests._approved_content import approved_content
 from tests._execute_start import current_selection_version
 from tests.review.routers.test_execution_claim import _agent, _proposal, app_client, redis_client  # noqa: F401  (fixtures)
 from tests.review.routers.test_execution_inflight import _REFUSAL
@@ -328,6 +329,7 @@ def _bulk_row(index: int) -> list[object]:
             proposed_path="performances/Example",
             confidence=0.95,
             status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED.value),
         ),
     ]
 

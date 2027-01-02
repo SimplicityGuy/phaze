@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 
 from phaze.models.proposal import ProposalStatus
+from tests._approved_content import approved_content, approved_content_of_row
 from tests._execute_capability import mark_execute_capable
 
 
@@ -350,6 +351,7 @@ async def test_apply_workspace_hosts_the_execute_trigger(
     """
     proposal = await seed_pending_proposal(0.95)
     proposal.status = ProposalStatus.APPROVED.value
+    proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
 
     fragment = await client.get("/s/apply", headers={"HX-Request": "true"})
@@ -397,6 +399,7 @@ async def test_apply_counter_row_accounts_for_executed_proposals(
     """
     approved = await seed_pending_proposal(0.95, original_filename="counter-approved.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     executed = await seed_pending_proposal(0.95, original_filename="counter-executed.mp3")
     executed.status = ProposalStatus.EXECUTED.value
     rejected = await seed_pending_proposal(0.40, original_filename="counter-rejected.mp3")
@@ -432,6 +435,7 @@ async def test_apply_counter_row_accounts_for_failed_proposals(
     """
     approved = await seed_pending_proposal(0.95, original_filename="counter-approved-2.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     executed = await seed_pending_proposal(0.95, original_filename="counter-executed-2.mp3")
     executed.status = ProposalStatus.EXECUTED.value
     rejected = await seed_pending_proposal(0.40, original_filename="counter-rejected-2.mp3")
@@ -520,7 +524,14 @@ async def test_propose_empty_copy_distinguishes_eligible_files_from_generated_hi
     await session.flush()
     session.add_all([FileMetadata(file_id=file.id), AnalysisResult(file_id=file.id, analysis_completed_at=datetime.now(UTC))])
     if generated:
-        session.add(RenameProposal(file_id=file.id, proposed_filename="Reviewed.mp3", status=ProposalStatus.APPROVED.value))
+        session.add(
+            RenameProposal(
+                file_id=file.id,
+                proposed_filename="Reviewed.mp3",
+                status=ProposalStatus.APPROVED.value,
+                approved_sha256=approved_content(file.id, ProposalStatus.APPROVED.value),
+            )
+        )
     await session.commit()
     assert await count_proposal_pending_files(session) == (0 if generated else 1)
     for headers in ({}, {"HX-Request": "true", "HX-Target": "propose-workspace-list"}):

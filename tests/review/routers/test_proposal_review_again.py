@@ -24,6 +24,7 @@ from phaze.services import proposal_review_again
 from phaze.services.execution_cancel import BatchJobsUnreadableError
 from phaze.services.proposal_queries import proposal_review_digest
 from phaze.services.proposal_review_again import EXECUTION_FAILURE_KEY
+from tests._approved_content import approved_content
 from tests._saq_jobs_seed import create_saq_jobs, seed_job
 
 
@@ -69,6 +70,7 @@ async def _seed(
         proposed_path=proposed_path,
         confidence=0.95,
         status=status.value,
+        approved_sha256=approved_content(file.id, status.value),
         reason=ERROR if failed and legacy else WHY,
         context_used={"artist": "Artist", **({EXECUTION_FAILURE_KEY: {"error": ERROR}} if failed and not legacy else {})},
         exec_batch_id=batch_id,

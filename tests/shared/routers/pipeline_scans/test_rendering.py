@@ -18,6 +18,7 @@ from sqlalchemy import func
 
 from phaze.models.orphan_companion_diagnostic import OrphanCompanionDiagnostic
 from phaze.models.proposal import ProposalStatus, RenameProposal
+from tests._approved_content import approved_content
 from tests.shared.routers.pipeline_scans._shared import (
     FileRecord,
     ScanBatch,
@@ -848,7 +849,15 @@ async def test_delete_scan_with_an_in_flight_proposal_is_refused_with_an_alert_a
     file_row = _make_batch_file(batch.id, "child")
     session.add(file_row)
     await session.flush()
-    session.add(RenameProposal(id=uuid.uuid4(), file_id=file_row.id, proposed_filename="x.mp3", status=ProposalStatus.EXECUTING.value))
+    session.add(
+        RenameProposal(
+            id=uuid.uuid4(),
+            file_id=file_row.id,
+            proposed_filename="x.mp3",
+            status=ProposalStatus.EXECUTING.value,
+            approved_sha256=approved_content(file_row.id, ProposalStatus.EXECUTING.value),
+        )
+    )
     await session.commit()
     batch_id, file_id = batch.id, file_row.id
 

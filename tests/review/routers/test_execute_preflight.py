@@ -20,6 +20,7 @@ import pytest_asyncio
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus
+from tests._approved_content import approved_content_of_row
 from tests._execute_capability import mark_execute_capable
 
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 async def _approve(session: AsyncSession, *proposals: RenameProposal) -> None:
     for proposal in proposals:
         proposal.status = ProposalStatus.APPROVED.value
+        proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
 
 
@@ -92,6 +94,8 @@ async def test_preflight_names_excluded_work_with_a_reason_and_next_action(
     await seed_pending_proposal(0.50, original_filename="wait.mp3", proposed_filename="Wait.mp3", proposed_path="Artist/Event3")
 
     approved.status = ProposalStatus.APPROVED.value
+
+    approved.approved_sha256 = approved_content_of_row()
     rejected.status = ProposalStatus.REJECTED.value
     await session.commit()
 

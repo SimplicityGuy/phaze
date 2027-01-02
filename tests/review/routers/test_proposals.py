@@ -18,6 +18,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.proposals import _diff_facet_fields, _parse_bulk_selection
 from phaze.services.analysis_timeline import BpmSpark, bpm_spark
 from phaze.services.proposal_queries import proposal_review_digest
+from tests._approved_content import approved_content
 from tests._review_tokens import reviewed_form
 
 
@@ -80,6 +81,7 @@ async def create_test_proposal(
         proposed_path=proposed_path,
         confidence=confidence,
         status=status,
+        approved_sha256=approved_content(file_id, status),
         context_used=context_used if context_used is not None else {"artist": "Test Artist", "event_name": "Test Event"},
         reason=reason,
     )
@@ -932,7 +934,13 @@ async def test_undo_pending_conflict_returns_409(client: AsyncClient, session: A
     session.add(file_record)
     await session.flush()
     session.add(RenameProposal(id=uuid.uuid4(), file_id=file_id, proposed_filename="Pending.mp3", status=ProposalStatus.PENDING))
-    approved = RenameProposal(id=uuid.uuid4(), file_id=file_id, proposed_filename="Approved.mp3", status=ProposalStatus.APPROVED)
+    approved = RenameProposal(
+        id=uuid.uuid4(),
+        file_id=file_id,
+        proposed_filename="Approved.mp3",
+        status=ProposalStatus.APPROVED,
+        approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
+    )
     session.add(approved)
     await session.commit()
 

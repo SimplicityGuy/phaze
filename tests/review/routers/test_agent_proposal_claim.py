@@ -25,6 +25,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import agent_proposals
 from phaze.schemas.agent_proposals import ALREADY_EXECUTED_BY_THIS_BATCH
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ async def _seed(
         proposed_filename=proposed_filename,
         proposed_path=proposed_path,
         status=status.value,
+        approved_sha256=approved_content(file_id, status.value),
         exec_batch_id=batch_id,
     )
     session.add(proposal)

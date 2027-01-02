@@ -36,6 +36,7 @@ from phaze.services.proposal_queries import (
     proposal_review_digest,
 )
 from phaze.services.review_changes import COLLISION_CONFLICT_MESSAGE, group_digest
+from tests._approved_content import approved_content_of_row
 from tests._review_tokens import reviewed_form
 
 
@@ -99,6 +100,7 @@ async def _searched_folder(
         "other": await seed(0.95, proposed_path="Beta", original_filename="beta.mp3", proposed_filename="Beta.mp3"),
     }
     made["aside_approved"].status = ProposalStatus.APPROVED.value
+    made["aside_approved"].approved_sha256 = approved_content_of_row()
     made["failed"].status = ProposalStatus.FAILED.value
     await session.commit()
     keeper = await _keeper(make_file)
@@ -235,6 +237,7 @@ async def test_the_one_file_view_of_a_set_aside_copy_says_what_it_is(
 ) -> None:
     proposal = await seed_pending_proposal(0.95, proposed_path="Alpha", original_filename="copy.mp3")
     proposal.status = ProposalStatus.APPROVED.value
+    proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
     await _set_aside(session, proposal, await _keeper(make_file))
 
@@ -292,6 +295,7 @@ async def test_a_row_action_on_a_copy_set_aside_after_the_page_loaded_answers_tr
     pending = await seed_pending_proposal(0.95, proposed_path="Alpha", original_filename="pending-copy.mp3")
     approved = await seed_pending_proposal(0.95, proposed_path="Alpha", original_filename="approved-copy.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     await session.commit()
     await session.refresh(pending)
     await session.refresh(approved)
@@ -406,6 +410,7 @@ async def test_a_keepers_set_aside_copy_does_not_collide_with_it_in_a_row_swap_a
     keeper = await seed_pending_proposal(0.95, proposed_path="Alpha", original_filename="keeper.mp3", proposed_filename="Same.mp3")
     copy = await seed_pending_proposal(0.95, proposed_path="Alpha", original_filename="copy.mp3", proposed_filename="Same.mp3")
     keeper.status = ProposalStatus.APPROVED.value
+    keeper.approved_sha256 = approved_content_of_row()
     await session.commit()
     await session.refresh(keeper)
     keeper_id, keeper_token = keeper.id, keeper.updated_at.isoformat()

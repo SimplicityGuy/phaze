@@ -27,6 +27,7 @@ from phaze.routers.response_shape import CHANGES_REVIEW_CHANGED_EVENT
 from phaze.services import review
 from phaze.services.pipeline import review_counts
 from phaze.services.proposal_queries import get_proposal_with_file, proposal_review_digest
+from tests._approved_content import approved_content_of_row
 
 
 if TYPE_CHECKING:
@@ -434,6 +435,7 @@ async def test_old_approved_links_work_and_the_moving_or_moved_tab_holds_the_res
     moving = await seed_pending_proposal(0.95, original_filename="moving.mp3", proposed_filename="Moving.mp3")
     moved = await seed_pending_proposal(0.95, original_filename="moved.mp3", proposed_filename="Moved.mp3")
     waiting.status, moving.status, moved.status = ProposalStatus.APPROVED.value, ProposalStatus.EXECUTING.value, ProposalStatus.EXECUTED.value
+    waiting.approved_sha256 = moving.approved_sha256 = approved_content_of_row()
     await session.commit()
 
     approved_page = (await client.get("/s/rename?status=approved")).text

@@ -48,6 +48,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.models.tracklist import Tracklist
 from phaze.routers import agent_files
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -630,7 +631,14 @@ async def test_move_never_repoints_a_row_an_operator_reviewed(authenticated_clie
     """Escalation, not a guess: the reviewed row stays where it was and the new path gets its own row."""
     await authenticated_client.post("/api/internal/agent/files", json={"files": [_hashed(_INCOMPLETE)]})
     reviewed_id = (await _rows(session))[0].id
-    session.add(RenameProposal(file_id=reviewed_id, proposed_filename="better.mp3", status=ProposalStatus.APPROVED.value))
+    session.add(
+        RenameProposal(
+            file_id=reviewed_id,
+            proposed_filename="better.mp3",
+            status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(reviewed_id, ProposalStatus.APPROVED.value),
+        )
+    )
     await session.commit()
 
     response = await authenticated_client.post("/api/internal/agent/files/move", json={"previous_paths": [_INCOMPLETE], "file": _hashed(_FINAL)})

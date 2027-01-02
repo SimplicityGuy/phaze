@@ -34,6 +34,7 @@ from phaze.services.proposal_queries import (
     update_proposal_fields,
     update_proposal_status,
 )
+from tests._approved_content import approved_content, approved_content_of_row
 
 
 _APPROVED_HASH = "a" * 64
@@ -74,6 +75,7 @@ async def _create_proposal(
         proposed_filename=proposed_filename,
         confidence=confidence,
         status=status,
+        approved_sha256=approved_content(file_id, status),
         context_used={"artist": "Test Artist"},
         reason=reason,
     )
@@ -996,6 +998,7 @@ async def test_bulk_undo_skips_pending_siblings_and_same_file_ambiguity(session:
     await session.commit()
     assert await proposal_queries.bulk_undo_approved(session, [token]) == 0
     sibling.status = ProposalStatus.APPROVED.value
+    sibling.approved_sha256 = approved_content_of_row()
     await session.commit()
     tokens = [await _review_token_for(session, proposal) for proposal in (row, sibling)]
     assert await proposal_queries.bulk_undo_approved(session, tokens) == 0

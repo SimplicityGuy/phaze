@@ -44,6 +44,7 @@ from phaze.services.execution_dispatch import (
     get_approved_dispatch_selection,
 )
 from phaze.services.proposal_queries import bulk_approve_selected_with_tokens, bulk_undo_approved
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 from tests._queue_fakes import install_fake_queues
 from tests._same_origin import SAME_ORIGIN_HEADERS
@@ -99,6 +100,7 @@ async def _seed(
         proposed_path=proposed_path,
         confidence=0.95,
         status=status.value,
+        approved_sha256=approved_content(file_id, status.value),
     )
     session.add(proposal)
     await session.flush()

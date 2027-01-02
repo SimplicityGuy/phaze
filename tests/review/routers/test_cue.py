@@ -16,6 +16,7 @@ import pytest
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
+from tests._approved_content import approved_content
 from tests._queue_fakes import install_fake_queues
 
 
@@ -63,6 +64,7 @@ async def _create_approved_tracklist_with_file(
             file_id=file_id,
             proposed_filename=f"{artist} - Live @ {event}.mp3",
             status=ProposalStatus.EXECUTED if applied else ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.EXECUTED if applied else ProposalStatus.APPROVED),
         )
     )
 

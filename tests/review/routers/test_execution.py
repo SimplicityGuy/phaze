@@ -20,6 +20,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS
 from phaze.services.execution_queries import AuditLogPage
 from phaze.services.pagination import MIN_PAGE_SIZE
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 from tests._execute_start import post_execute_start
 
@@ -67,6 +68,7 @@ async def create_test_execution_log(
         proposed_filename="new.mp3",
         confidence=0.9,
         status=ProposalStatus.APPROVED,
+        approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
         context_used={"artist": "Test"},
         reason="Test",
     )
@@ -120,6 +122,7 @@ async def create_approved_proposal_for_agent(session: AsyncSession, *, agent_id:
         proposed_filename=proposed_filename,
         confidence=0.9,
         status=ProposalStatus.APPROVED,
+        approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
         context_used={"artist": "Test"},
         reason="Test",
     )

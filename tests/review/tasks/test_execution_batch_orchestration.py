@@ -25,6 +25,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchProposalItem
 from phaze.services.execution_dispatch import get_approved_proposals_grouped_by_agent
 from phaze.tasks.execution import execute_approved_batch
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 
 
@@ -371,6 +372,7 @@ async def test_e2e_dispatcher_to_executor_relative_dir_moves_file(
             proposed_filename="Disclosure - Live at Coachella.mp3",
             proposed_path="performances/artists/Disclosure",  # RELATIVE dir, as stored
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             confidence=0.95,
         ),
     )
@@ -508,6 +510,7 @@ async def _seed_catalog_row(
             proposed_filename=proposed_filename,
             proposed_path=proposed_path,
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             confidence=0.95,
         ),
     )
