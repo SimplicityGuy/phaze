@@ -107,8 +107,8 @@ now says how to approve them instead of asking for a threshold that cannot go lo
   no longer waiting. A file added to the folder after the list is not approved: it is named when it could have been,
   and counted when it is itself left out. A result that leaves any file unapproved stays on screen until it is
   dismissed. A second press approves nothing more.
-- **A lock conflict approves nothing.** The 90% bulk approve and the batch undo update rows in no set order, so
-  Postgres may abort a folder approval to break a deadlock. The whole transaction rolls back and the operator gets a
+- **A lock conflict approves nothing.** The bulk approve, its content-change lock (below) and the batch undo take
+  rows in their own orders, so Postgres may abort a folder approval to break a deadlock. The whole transaction rolls back and the operator gets a
   409 that says nothing was approved and to press Approve again, as the Execute claim does.
 - **The new path is Execute's.** It is computed with `display_destination`, the function the Execute preflight and
   dialog use, and computed again inside the approving transaction.
@@ -121,6 +121,38 @@ now says how to approve them instead of asking for a threshold that cannot go lo
   folder. The rename-in-place group is not a folder and has no folder action. Rows outside the folder are not
   locked, so a row outside it that starts to collide after the check can still be saved, as with a single Approve;
   Execute checks collisions again before it moves anything and refuses the batch.
+
+### Amendment (phaze-qo9bp, 2027-01-01): an approval is refused when the file's content changed since it was shown
+
+Operator decision, 2027-01-01, bead phaze-qo9bp. Question as put, relayed by the dispatcher: "Should phaze refuse an
+approval if the file's content changed after the proposal was shown?" Answer as given: "yes". It covers approval only
+(single, bulk and folder). Durable record: the comments of phaze-qo9bp. The rest of this amendment is the
+implementer's decision.
+
+An in-place rescan (`routers/agent_files.py`) rewrites a file's hash, size and type and never writes its proposal, so
+neither `updated_at` nor the review digest noticed. The digest now also covers `files.sha256_hash` (not the size: an
+unchanged hash stays approvable, and a rescan that found the same bytes changes nothing). "Shown" is the render of
+the row, page or dialog: every token is made there. No migration.
+
+- **Single.** A new approval must send the digest its button carries; without it the answer is 400. A changed digest
+  is a 409 ("content or name changed"; the digest cannot tell which), the row stays pending, and Reload this row shows
+  it as it is now. Approving the reloaded row works.
+- **Bulk and folder.** Bulk skips the row and its message gives a count, not names: "In N of them the file's content
+  or name changed after it was shown". N counts the skipped rows whose file changed, whatever else also kept them out
+  (a collision, say). Folder names each file, as for any changed row. An approval repeated on a row that is already
+  approved is never "not approved": a single repeat says it is already approved and, when its digest differs, that the
+  proposal or its file changed; a repeat with no digest says only that it is already approved. Folder names the file
+  and points to the Approved tab, without blaming the file, because another tab may have edited and approved it. Each
+  changes nothing (status after a rescan is phaze-ys1oo).
+- **Atomic with a rescan.** A single or bulk approval locks the still-pending proposal rows it names (`FOR UPDATE`, id
+  order; never approved rows, which Execute's claim locks in another order). A folder approval locks every listed row,
+  as it always has. Each then reads the
+  file, as a new statement: under READ COMMITTED a statement that waited on the lock reads other tables from the
+  snapshot it took before waiting. No `files` lock, so no new lock order with the execution PATCH or the scan
+  deletion. A rescan that commits after that read is ordered after the approval. A bulk approval that Postgres
+  aborts to break a deadlock answers 409, nothing approved, as a folder approval does.
+- **Not covered here.** Execute reads the hash at dispatch, so a rescan between approval and dispatch is not seen.
+  Undo and the repeat of an approval already made do not approve anything new.
 
 ## Consequences
 
