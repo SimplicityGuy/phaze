@@ -38,6 +38,7 @@ from phaze.models.metadata import FileMetadata
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.shell import PROPOSE_LIST_CONTAINER_ID
 from phaze.services.review import get_proposal_workspace_page
+from tests._approved_content import approved_content_of_row
 
 
 if TYPE_CHECKING:
@@ -59,7 +60,11 @@ async def _seed_mixed(session: AsyncSession, seed_pending_proposal: Callable[...
     rejected = await seed_pending_proposal(0.5, original_filename="rejected-0.mp3", proposed_filename="Rejected 0.mp3")
     assert pending  # seeded for the pending tab; referenced so the intent is explicit
     for proposal in approved:
-        await session.execute(update(RenameProposal).where(RenameProposal.id == proposal.id).values(status=ProposalStatus.APPROVED.value))
+        await session.execute(
+            update(RenameProposal)
+            .where(RenameProposal.id == proposal.id)
+            .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+        )
     await session.execute(update(RenameProposal).where(RenameProposal.id == rejected.id).values(status=ProposalStatus.REJECTED.value))
     await session.commit()
 
@@ -601,7 +606,11 @@ async def test_pager_reports_post_action_totals(
 
     # Approve 10 -- they leave the pending filter entirely.
     for proposal in proposals[:10]:
-        await session.execute(update(RenameProposal).where(RenameProposal.id == proposal.id).values(status=ProposalStatus.APPROVED.value))
+        await session.execute(
+            update(RenameProposal)
+            .where(RenameProposal.id == proposal.id)
+            .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+        )
     await session.commit()
 
     after = (await client.get("/s/propose?status=pending&page_size=25", headers=_LIST_TARGET)).text

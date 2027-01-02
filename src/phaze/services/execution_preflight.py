@@ -19,6 +19,7 @@ manifest field                               dispatch-path source
 ``skipped_revoked``                          :func:`count_revoked_skipped_proposals`
 ``awaiting_upgrade``                         :func:`get_approved_dispatch_selection`
 ``skipped_set_aside``                        :func:`get_approved_dispatch_selection`
+``back_files`` / ``skipped_back``            :func:`get_approved_dispatch_selection` (phaze-ys1oo)
 ===========================================  ==========================================
 
 That is the whole point, and it is not incidental convenience. A manifest assembled from
@@ -69,6 +70,7 @@ from phaze.services.collision import detect_collisions
 from phaze.services.destination_display import display_destination
 from phaze.services.destination_validation import describe_violations
 from phaze.services.execution_dispatch import (
+    back_to_review_clause,
     count_revoked_skipped_proposals,
     get_approved_dispatch_selection,
 )
@@ -84,6 +86,7 @@ if TYPE_CHECKING:
 
     from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
     from phaze.services.agent_liveness import AgentStatus
+    from phaze.services.execution_dispatch import HeldReason, SentBackReason
 
 
 # Copy-verify-delete is the executor's contract: the original is preserved on disk until the copy
@@ -230,6 +233,15 @@ class ExecutionPreflight:
     # phaze-lolyg: approved rows the dispatch leaves unclaimed because the copy was set aside on the
     # Duplicates page. Also an exception row (key "set_aside"), so it is in ``excluded_total``.
     skipped_set_aside: int = 0
+    # phaze-ys1oo: approved rows Execute cannot confirm still have the approved content. Never moved; the click sends them back to
+    # review. ``back_files`` is the first LISTING_CAP of them, each with its reason; ``skipped_back`` all of them. Also an exception
+    # row (key "back_to_review").
+    back_files: list[PreflightFile] = field(default_factory=list)
+    skipped_back: int = 0
+    # phaze-ys1oo: such rows that cannot go back yet, because their file has another proposal waiting (or a newer one going back
+    # with this click). Never moved, never sent back, named in the dialog with the reason. Also an exception row (key "held").
+    held_files: list[PreflightFile] = field(default_factory=list)
+    skipped_held: int = 0
     # phaze-np6nr: the version of the selection ``files`` was built from. The confirm dialog posts it, and the claim refuses when the
     # selection no longer has it (services/execution_dispatch.claim_listed_selection).
     selection_version: str = ""
@@ -242,6 +254,11 @@ class ExecutionPreflight:
         units instead of an aggregate. An actionable confirmation contains only revoked operations.
         """
         return sum(exclusion.count for exclusion in self.exclusions)
+
+    @property
+    def untouched_total(self) -> int:
+        """The exceptions a click leaves exactly as they are: every one but the rows it sends back to review (phaze-ys1oo)."""
+        return self.excluded_total - self.skipped_back
 
     @property
     def excluded_total_at_least(self) -> bool:
@@ -287,6 +304,8 @@ async def get_execution_preflight(
     conflicts = await detect_collisions(session)
     selection = await get_approved_dispatch_selection(session)
     groups, invalid_rows, upgrade_counts, set_aside_rows = selection.groups, selection.invalid, selection.awaiting_upgrade, selection.set_aside
+    back_rows = selection.back_to_review
+    held_rows = selection.held
     skipped_revoked = await count_revoked_skipped_proposals(session)
     awaiting_upgrade = await _resolve_upgrade_agents(session, upgrade_counts)
 
@@ -314,6 +333,14 @@ async def get_execution_preflight(
     skipped_files = [
         PreflightFile("", item.source_path, _destination(item.proposed_path, item.proposed_filename), describe_violations(violations))
         for item, violations in invalid_rows[:LISTING_CAP]
+    ]
+    back_files = [
+        PreflightFile("", item.source_path, _destination(item.proposed_path, item.proposed_filename), BACK_TO_REVIEW_REASONS[reason])
+        for item, reason in back_rows[:LISTING_CAP]
+    ]
+    held_files = [
+        PreflightFile("", item.source_path, _destination(item.proposed_path, item.proposed_filename), HELD_REASONS[reason])
+        for item, reason in held_rows[:LISTING_CAP]
     ]
 
     operations: list[PreflightOperation] = []
@@ -344,6 +371,8 @@ async def get_execution_preflight(
         skipped_invalid=len(invalid_rows),
         awaiting_upgrade=awaiting_upgrade,
         skipped_set_aside=len(set_aside_rows),
+        skipped_back=len(back_rows),
+        skipped_held=len(held_rows),
         pending=pending,
         rejected=rejected,
         tagwrite_pending=tagwrite_pending,
@@ -363,19 +392,26 @@ async def get_execution_preflight(
             "Execution is blocked for the whole batch, not just the conflicting rows."
         )
         blocked_next_action = "Resolve the conflicting destinations in Changes Review, then return here."
-    elif total == 0 and invalid_rows and not skipped_revoked and not awaiting_upgrade and not set_aside_rows:
+    elif total == 0 and back_rows:
+        # phaze-ys1oo: nothing moves, but the click still has work: it sends those rows back to review. Not blocked.
+        pass
+    elif total == 0 and held_rows and not invalid_rows and not skipped_revoked and not awaiting_upgrade and not set_aside_rows:
+        # phaze-ys1oo: nothing moves and nothing can go back yet, so there is no button to press: it would do nothing.
+        blocked_reason = HELD_BLOCKED_REASON
+        blocked_next_action = "Approve or reject those proposals in Changes Review (Needs Review), then return here."
+    elif total == 0 and invalid_rows and not skipped_revoked and not awaiting_upgrade and not set_aside_rows and not held_rows:
         blocked_reason = "Every approved operation has a destination that breaks the name or folder rules."
         blocked_next_action = "Edit those destinations in Changes Review, then return here."
-    elif total == 0 and skipped_revoked and not awaiting_upgrade and not set_aside_rows:
+    elif total == 0 and skipped_revoked and not awaiting_upgrade and not set_aside_rows and not held_rows:
         blocked_reason = "All approved operations belong to revoked agents."
         blocked_next_action = "Re-register the owning agents in Operations before executing these approved changes."
-    elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows and not set_aside_rows:
+    elif total == 0 and awaiting_upgrade and not skipped_revoked and not invalid_rows and not set_aside_rows and not held_rows:
         blocked_reason = f"Every approved operation belongs to an agent that {_upgrade_blocked_phrase(awaiting_upgrade)}: {_names(awaiting_upgrade)}."
         blocked_next_action = _upgrade_next_action(awaiting_upgrade)
-    elif total == 0 and set_aside_rows and not skipped_revoked and not invalid_rows and not awaiting_upgrade:
+    elif total == 0 and set_aside_rows and not skipped_revoked and not invalid_rows and not awaiting_upgrade and not held_rows:
         blocked_reason = "Every approved operation is for a copy that was set aside on the Duplicates page."
         blocked_next_action = _SET_ASIDE_NEXT_ACTION
-    elif total == 0 and (awaiting_upgrade or set_aside_rows):
+    elif total == 0 and (awaiting_upgrade or set_aside_rows or held_rows):
         blocked_reason = "No approved operation can be sent yet. Each one is listed under the exceptions below with its reason."
         blocked_next_action = "Work through those exceptions, then return here."
     elif total == 0:
@@ -389,7 +425,7 @@ async def get_execution_preflight(
         conflicts=conflicts,
         exclusions=[row for row in work_rows if row.key in _BATCH_EXCEPTION_KEYS],
         related_work=[row for row in work_rows if row.key not in _BATCH_EXCEPTION_KEYS],
-        can_execute=total > 0 and not conflicts,
+        can_execute=(total > 0 or bool(back_rows)) and not conflicts,
         blocked_reason=blocked_reason,
         blocked_next_action=blocked_next_action,
         files=listed[:LISTING_CAP],
@@ -398,12 +434,38 @@ async def get_execution_preflight(
         skipped_invalid=len(invalid_rows),
         awaiting_upgrade=awaiting_upgrade,
         skipped_set_aside=len(set_aside_rows),
+        back_files=back_files,
+        skipped_back=len(back_rows),
+        held_files=held_files,
+        skipped_held=len(held_rows),
         selection_version=selection.version,
     )
 
 
-_BATCH_EXCEPTION_KEYS = frozenset({"conflict", "revoked", "invalid", "upgrade", "set_aside"})
+_BATCH_EXCEPTION_KEYS = frozenset({"conflict", "revoked", "invalid", "upgrade", "set_aside", "back_to_review", "held"})
 """Rows that are this batch's own exceptions; every other work row is adjacent guidance."""
+
+BACK_TO_REVIEW_REASONS: dict[SentBackReason, str] = {
+    "content_changed": "Its content changed after it was approved.",
+    "approval_unrecorded": "phaze has no record of which content of this file was approved, so Execute cannot check it.",
+}
+"""The one sentence per :data:`~phaze.services.execution_dispatch.SentBackReason`, for the dialog and the review row (phaze-ys1oo)."""
+
+HELD_REASONS: dict[HeldReason, str] = {
+    "pending_sibling": "Another proposal for this file is waiting in Needs review. Decide that one first.",
+    "newer_sibling": "A newer approved proposal for this file goes back to review with this click. Decide that one first.",
+}
+"""The one sentence per :data:`~phaze.services.execution_dispatch.HeldReason`, for the dialog (phaze-ys1oo)."""
+
+HELD_BLOCKED_REASON = (
+    "No approved operation can be sent: Execute cannot confirm the approved content of these files, and each one has another"
+    " proposal waiting for review, so it cannot go back to review yet."
+)
+"""Why Execute is off when only held rows remain (phaze-ys1oo): a button there would do nothing.
+
+Only ``pending_sibling`` rows can be left alone: a ``newer_sibling`` row needs a newer row that itself goes back, and that row is
+then ``back_to_review``, so the sentence "another proposal waiting for review" is true whenever it is shown.
+"""
 
 
 _SET_ASIDE_NEXT_ACTION = "Nothing to do. To move one, undo its group on the Duplicates page (Resolved); its approval is kept."
@@ -498,6 +560,8 @@ def _build_work_rows(
     skipped_invalid: int = 0,
     awaiting_upgrade: Sequence[PreflightUpgradeAgent] = (),
     skipped_set_aside: int = 0,
+    skipped_back: int = 0,
+    skipped_held: int = 0,
 ) -> list[PreflightExclusion]:
     """Batch exceptions and adjacent guidance, blocking first, then zero-count rows dropped.
 
@@ -543,6 +607,26 @@ def _build_work_rows(
             count=skipped_set_aside,
             reason="These copies were set aside on the Duplicates page, so they stay Approved and are not moved.",
             next_action=_SET_ASIDE_NEXT_ACTION,
+            blocking=False,
+        ),
+        PreflightExclusion(
+            key="back_to_review",
+            label="Goes back to review",
+            count=skipped_back,
+            reason="Execute cannot confirm these files still have the content that was approved, so they are not moved."
+            " Pressing Execute sends them back to review. The list in the confirm dialog gives each file's reason.",
+            next_action="Review them again in Changes Review (Needs Review) once Execute has sent them back.",
+            blocking=False,
+        ),
+        PreflightExclusion(
+            key="held",
+            label="Waiting for another proposal",
+            count=skipped_held,
+            reason="Execute cannot confirm these files still have the content that was approved, but each one has another proposal"
+            " of the same file to decide first: one waiting in Needs review, or a newer approved one that goes back to review with"
+            " this click. A file waits in review with one proposal at a time, so these stay approved and are not moved.",
+            next_action="Decide the other proposal of each file in Changes Review (Needs Review); a newer approved one is there once"
+            " Execute has sent it back. Then return here and press Execute again.",
             blocking=False,
         ),
         PreflightExclusion(
@@ -618,7 +702,8 @@ async def get_agents_holding_unsendable_work(session: AsyncSession) -> list[Pref
         .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
-        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause())
+        # phaze-ys1oo: a row that goes back to review does so whatever its agent, so it is not this agent's unsendable work.
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause(), ~back_to_review_clause())
         .group_by(FileRecord.agent_id)
     )
     return await _resolve_upgrade_agents(session, {agent_id: int(count) for agent_id, count in result.all() if agent_id not in capable})

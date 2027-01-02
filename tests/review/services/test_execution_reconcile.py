@@ -22,7 +22,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.agent_exec_batches import ACTIVE_DISPATCH_KEY
 from phaze.services import execution_cancel
 from phaze.services.execution_cancel import BatchJob, reconcile_stranded_batches
-from phaze.services.execution_dispatch import claim_approved_proposals
+from phaze.services.execution_dispatch import claim_approved_proposals, get_approved_dispatch_selection
 from phaze.tasks.exec_batch_reconciler import reconcile_stranded_exec_batches
 from tests._saq_jobs_seed import create_saq_jobs, now_ms, seed_job
 from tests.review.routers.test_execution_claim import _agent, _proposal, _row, redis_client  # noqa: F401  (fixtures)
@@ -86,6 +86,24 @@ async def test_a_batch_whose_hash_expired_and_whose_jobs_are_gone_is_released_st
     for proposal_id in ids:
         row = await _row(session, proposal_id)
         assert (row.status, row.exec_batch_id, row.exec_started_at) == (ProposalStatus.APPROVED, None, None)
+
+
+async def test_a_released_row_whose_claim_recorded_no_approved_content_goes_back_to_review_at_the_next_execute(
+    session: AsyncSession, redis_client: redis_async.Redis
+) -> None:
+    """phaze-ys1oo, entry point: the reconcile put-back. A row claimed by an old controller during the upgrade has no
+    ``approved_sha256`` (seeded NULL on purpose here); released, it is approved again, and Execute sends it back as
+    ``approval_unrecorded`` instead of moving it."""
+    batch_id, ids = await _stranded(session)
+    await session.execute(update(RenameProposal).where(RenameProposal.id == ids[0]).values(approved_sha256=None))
+    await session.commit()
+    await _job(session, batch_id, "complete")
+
+    assert await reconcile_stranded_batches(session, redis_client, grace_seconds=0) == {"batches": 1, "released": 2, "started": 0}
+
+    selection = await get_approved_dispatch_selection(session)
+    assert [(item.proposal_id, reason) for item, reason in selection.back_to_review] == [(ids[0], "approval_unrecorded")]
+    assert [item.proposal_id for items in selection.groups.values() for item in items] == [ids[1]]
 
 
 def _host_clock_skewed_by(monkeypatch: pytest.MonkeyPatch, delta: timedelta) -> None:

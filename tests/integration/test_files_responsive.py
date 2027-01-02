@@ -10,6 +10,7 @@ import pytest
 
 from phaze.models.file import FileRecord
 from phaze.models.metadata import FileMetadata
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -326,7 +327,13 @@ async def test_nonmedia_workflow_history_never_means_type_denial_or_inferred_app
     file.file_type = "txt"
     session.add(file)
     await session.commit()
-    proposal = RenameProposal(file_id=file.id, proposed_filename="organized.txt", confidence=95, status=proposal_status)
+    proposal = RenameProposal(
+        file_id=file.id,
+        proposed_filename="organized.txt",
+        confidence=95,
+        status=proposal_status,
+        approved_sha256=approved_content(file.id, proposal_status),
+    )
     session.add(proposal)
     await session.commit()
     if proposal_status in ("executed", "failed"):

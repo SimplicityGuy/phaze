@@ -40,6 +40,7 @@ from phaze.services.execution_dispatch import (
     count_revoked_skipped_proposals,
     get_approved_proposals_grouped_by_agent,
 )
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 
 
@@ -111,6 +112,7 @@ async def _seed_proposal(
         proposed_filename=f"{path_suffix}-renamed.mp3",
         proposed_path=f"organized/{agent_id}",
         status=status,
+        approved_sha256=approved_content(file_id, status),
         confidence=0.9,
     )
     if created_at is not None:

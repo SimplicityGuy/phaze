@@ -43,6 +43,7 @@ from phaze.services.pagination import (
     split_sentinel,
 )
 from phaze.services.pipeline import analyze as pipeline_analyze_mod, get_analyze_files_page, get_analyze_working_set, get_pending_files_page
+from tests._approved_content import approved_content
 
 # phaze-7l8jh: tests/shared/services/test_pipeline.py was split into the
 # tests/shared/services/pipeline/ package (mirroring services/pipeline/); these helpers moved
@@ -467,6 +468,7 @@ async def _make_execution_log_batch(session: AsyncSession, count: int) -> list[E
             proposed_filename="new.mp3",
             confidence=0.9,
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             context_used={"artist": "Test"},
             reason="Test",
         )

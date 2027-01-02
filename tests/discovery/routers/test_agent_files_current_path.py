@@ -27,6 +27,7 @@ from phaze.models.scan_batch import ScanBatch, ScanStatus
 from phaze.models.tag_write_log import TagWriteLog
 from phaze.routers import agent_files, agent_proposals
 from phaze.services.dedup import find_duplicate_groups
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -83,7 +84,11 @@ async def _post(client: AsyncClient, *records: dict[str, Any], batch_id: uuid.UU
 
 async def _claimed_proposal(session: AsyncSession, file_id: uuid.UUID) -> uuid.UUID:
     proposal = RenameProposal(
-        file_id=file_id, proposed_filename=_NEW.rsplit("/", 1)[-1], proposed_path="/music/sorted", status=ProposalStatus.EXECUTING
+        file_id=file_id,
+        proposed_filename=_NEW.rsplit("/", 1)[-1],
+        proposed_path="/music/sorted",
+        status=ProposalStatus.EXECUTING,
+        approved_sha256=approved_content(file_id, ProposalStatus.EXECUTING),
     )
     session.add(proposal)
     await session.commit()

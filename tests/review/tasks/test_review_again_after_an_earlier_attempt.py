@@ -64,11 +64,17 @@ async def _failed_row(session: AsyncSession, proposal_id: uuid.UUID) -> RenamePr
 async def _revive_and_approve(session: AsyncSession, proposal_id: uuid.UUID) -> dict[str, Any]:
     """Review again, read what the revived row says, then approve it with its new version. Returns the row's attempt context."""
     failed = await _failed_row(session, proposal_id)
+    checked_sha256 = failed.file.sha256_hash  # phaze-ys1oo: the hash an approval stores; read before review_again commits
     revived = await review_again(session, proposal_id, failed.updated_at)
     assert (revived.status, revived.exec_batch_id) == (ProposalStatus.PENDING.value, None)
     context = attempt_context(revived, (await attempt_evidence(session, [revived])).get(proposal_id))
     approved = await update_proposal_status(
-        session, proposal_id, ProposalStatus.APPROVED, allowed_from=APPROVE_REJECT_FROM, expected_updated_at=revived.updated_at
+        session,
+        proposal_id,
+        ProposalStatus.APPROVED,
+        allowed_from=APPROVE_REJECT_FROM,
+        expected_updated_at=revived.updated_at,
+        approved_sha256=checked_sha256,
     )
     assert approved is not None and approved.status == ProposalStatus.APPROVED.value
     return context
@@ -178,7 +184,12 @@ async def test_a_move_proven_to_another_destination_ends_executed_once_the_row_i
     row = await _failed_row(session, first)
     assert (row.status, row.proposed_filename, row.proposed_path) == (ProposalStatus.PENDING.value, destination.name, "Clean")
     approved = await update_proposal_status(
-        session, first, ProposalStatus.APPROVED, allowed_from=APPROVE_REJECT_FROM, expected_updated_at=row.updated_at
+        session,
+        first,
+        ProposalStatus.APPROVED,
+        allowed_from=APPROVE_REJECT_FROM,
+        expected_updated_at=row.updated_at,
+        approved_sha256=row.file.sha256_hash,
     )
     assert approved is not None
 

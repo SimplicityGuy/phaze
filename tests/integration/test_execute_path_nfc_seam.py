@@ -71,6 +71,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload, ExecuteBatchP
 from phaze.services.agent_client import PhazeAgentClient
 from phaze.services.selected_cue import build_selected_cue_artifact
 from phaze.tasks.execution import _report_success, _ReportContext
+from tests._approved_content import approved_content
 from tests._selected_cue import cue_sheet, select_cue
 
 
@@ -155,6 +156,7 @@ async def _seed_file_and_approved_proposal(session: AsyncSession, agent_id: str)
             proposed_path="performances/sets",
             confidence=0.9,
             status=ProposalStatus.EXECUTING,
+            approved_sha256=approved_content(file_id, ProposalStatus.EXECUTING),
             exec_batch_id=_BATCH_ID,
         )
     )

@@ -10,7 +10,7 @@ import math
 from typing import TYPE_CHECKING, Any, Final, Literal
 import unicodedata
 
-from sqlalchemy import ARRAY, DateTime, and_, bindparam, case, column, func, literal_column, or_, select, update, values
+from sqlalchemy import ARRAY, DateTime, String, and_, bindparam, case, column, func, literal_column, or_, select, update, values
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -284,10 +284,11 @@ async def lock_proposals(session: AsyncSession, proposal_ids: Iterable[uuid_mod.
 
     The lock is the first step of an approval; every read that decides it comes AFTER, as a NEW statement. Under READ COMMITTED a
     statement that waited on a row lock still reads the OTHER tables from the snapshot it took before it waited, so a rescan that
-    committed during the wait is invisible to it; a statement started after the lock sees it. No ``files`` lock is taken: the PATCH
-    that reports an execution locks a proposal and then only reads its file, and the scan-deletion cascade locks files and then
-    deletes proposals, so a files lock taken after a proposal lock would close a cycle with them. A rescan that commits after the
-    read below is ordered after the approval, as it is for any approval that commits first.
+    committed during the wait is invisible to it; a statement started after the lock sees it. No ``files`` lock is taken: the
+    scan-deletion cascade locks files and then deletes proposals, so a files lock taken after a proposal lock would close a cycle
+    with it. (The PATCH that reports an execution takes the other order, a proposal and then, on a reported move, its file rows in
+    ``file_path_locks.point_row_at_current_path``; phaze-ys1oo corrected the earlier "only reads its file".) A rescan that commits
+    after the read below is ordered after the approval, as it is for any approval that commits first.
     """
     ids = sorted(set(proposal_ids), key=str)
     if ids:
@@ -344,12 +345,16 @@ async def count_content_changed(
 
 async def require_content_as_shown(
     session: AsyncSession, proposal_id: uuid_mod.UUID, expected_updated_at: datetime_mod.datetime, content_digest: str
-) -> None:
+) -> str | None:
     """Refuse (:class:`ProposalContentChangedError`) an approval of a file whose content changed since the page showed it.
 
     Locks the row, then reads the proposal and its file as plain columns in a new statement (no entity, so nothing lands in the
     identity map to hand the route's later re-select a pre-write status). A missing row or a moved ``updated_at`` is left to the
     guarded UPDATE, which names those causes; this answers only for a row whose version is the one shown.
+
+    Returns the file's hash as read here, the one the digest was checked against (phaze-ys1oo): the approving UPDATE stores
+    exactly that as ``approved_sha256``, never a fresh read of ``files``, so a rescan committing after this read is seen by
+    Execute instead of being approved. ``None`` only when the proposal is gone.
     """
     await lock_proposals(session, [proposal_id])
     row = (
@@ -367,8 +372,10 @@ async def require_content_as_shown(
             .where(RenameProposal.id == proposal_id)
         )
     ).one_or_none()
-    if row is None or row.updated_at != expected_updated_at:
-        return
+    if row is None:
+        return None
+    if row.updated_at != expected_updated_at:
+        return str(row.sha256_hash)
     current = review_digest(
         proposal_id=proposal_id,
         before_filename=row.original_filename,
@@ -380,6 +387,7 @@ async def require_content_as_shown(
     )
     if current != content_digest:
         raise ProposalContentChangedError
+    return str(row.sha256_hash)
 
 
 CHANGES_SEARCH_MAX_LENGTH: Final[int] = 200
@@ -610,11 +618,14 @@ def _bulk_approve_statement(
     Bulk approval approves only rows that match the search the operator was shown, also when a row was edited
     after the preview so that it no longer matches.
     """
+    # phaze-ys1oo: the third column is the file's hash as the classifier read it (after the row lock) and checked against the
+    # reviewed digest. The UPDATE stores it as ``approved_sha256``; it never re-reads ``files``.
     review_token_pairs = values(
         column("id", PGUUID(as_uuid=True)),
         column("updated_at", DateTime(timezone=True)),
+        column("file_sha256", String(64)),
         name="review_token",
-    ).data([(proposal.id, token_by_id[proposal.id].updated_at) for proposal in reviewed])
+    ).data([(proposal.id, token_by_id[proposal.id].updated_at, proposal.file.sha256_hash) for proposal in reviewed])
     return (
         update(RenameProposal)
         .where(
@@ -627,7 +638,7 @@ def _bulk_approve_statement(
             ~dedup_resolved_clause(RenameProposal.file_id),
             *_search_where(search),
         )
-        .values(status=ProposalStatus.APPROVED.value)
+        .values(status=ProposalStatus.APPROVED.value, approved_sha256=review_token_pairs.c.file_sha256, sent_back_reason=None)
         .returning(RenameProposal.id, RenameProposal.updated_at)
     )
 
@@ -840,7 +851,7 @@ async def bulk_undo_approved(session: AsyncSession, review_tokens: Iterable[Prop
             RenameProposal.file_id.in_(unique_files),
             no_pending_sibling,
         )
-        .values(status=ProposalStatus.PENDING.value)
+        .values(status=ProposalStatus.PENDING.value, approved_sha256=None, sent_back_reason=None)
         .returning(RenameProposal.id)
     )
     result = await session.execute(statement)
@@ -1067,6 +1078,8 @@ async def update_proposal_status(
     new_status: ProposalStatus,
     allowed_from: Iterable[ProposalStatus] | None = None,
     expected_updated_at: datetime_mod.datetime | None = None,
+    *,
+    approved_sha256: str | None = None,
 ) -> RenameProposal | None:
     """Update a single proposal's status and return it with eagerly loaded file.
 
@@ -1096,7 +1109,14 @@ async def update_proposal_status(
     :class:`ProposalStaleWriteError` instead of approving content the operator never reviewed.
     ``None`` (the default) skips the check entirely, preserving the pre-phaze-exivg behavior for
     every caller that does not carry a render-time token.
+
+    phaze-ys1oo: an approval must name ``approved_sha256``, the file hash its content check read (see
+    :func:`require_content_as_shown`); it is stored by this same UPDATE and Execute moves the file only while it still
+    matches. Any other target clears it, so no later approval inherits it, and clears Execute's sent-back reason.
     """
+    if new_status == ProposalStatus.APPROVED and approved_sha256 is None:
+        msg = "an approval must store the file hash it was checked against (approved_sha256)"
+        raise ValueError(msg)
     stmt = update(RenameProposal).where(RenameProposal.id == proposal_id)
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
@@ -1106,7 +1126,7 @@ async def update_proposal_status(
         # phaze-lolyg: a copy set aside on the Duplicates page is never approved. Reject and undo stay
         # allowed: neither makes the row approvable or movable.
         stmt = stmt.where(~dedup_resolved_clause(RenameProposal.file_id))
-    stmt = stmt.values(status=new_status.value)
+    stmt = stmt.values(status=new_status.value, approved_sha256=approved_sha256, sent_back_reason=None)
     try:
         cursor_result: Any = await session.execute(stmt)
         await session.commit()
@@ -1148,11 +1168,18 @@ async def bulk_update_status(
 
     phaze-p0iy7: ``search`` (the Changes Review search) is a predicate of this UPDATE's own WHERE, so a bulk
     reject under a search changes only rows that match it at the moment of the write.
+
+    phaze-ys1oo: never an approval. An approval stores the file hash its reviewed digest was checked against
+    (:func:`bulk_approve_selected_with_tokens`), which a bare id list does not carry. Every other target clears that hash
+    and Execute's sent-back reason.
     """
+    if new_status == ProposalStatus.APPROVED:
+        msg = "bulk_update_status does not approve: use bulk_approve_selected_with_tokens, which stores the approved content"
+        raise ValueError(msg)
     stmt = update(RenameProposal).where(RenameProposal.id.in_(proposal_ids), *_search_where(search))
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))
-    stmt = stmt.values(status=new_status.value)
+    stmt = stmt.values(status=new_status.value, approved_sha256=None, sent_back_reason=None)
     cursor_result: Any = await session.execute(stmt)
     await session.commit()
     return int(cursor_result.rowcount)
@@ -1204,6 +1231,8 @@ async def update_proposal_fields(
     elif proposed_path is not None:
         values["proposed_path"] = proposed_path
 
+    # phaze-ys1oo: an edit is a new decision to review, so the note of why Execute sent it back goes.
+    values["sent_back_reason"] = None
     stmt = update(RenameProposal).where(RenameProposal.id == proposal_id)
     if allowed_from is not None:
         stmt = stmt.where(RenameProposal.status.in_([s.value for s in allowed_from]))

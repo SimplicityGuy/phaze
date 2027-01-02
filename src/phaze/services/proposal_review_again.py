@@ -360,6 +360,9 @@ async def review_again(session: AsyncSession, proposal_id: uuid.UUID, expected_u
                 status=ProposalStatus.PENDING.value,
                 exec_batch_id=None,
                 exec_started_at=None,
+                # phaze-ys1oo: back in review, so the old approval's content is not inherited by the next approval.
+                approved_sha256=None,
+                sent_back_reason=None,
                 reason=reason,
                 context_used=context,
                 # clock_timestamp, not now(): the new version must differ from every token minted before it, even one minted

@@ -71,7 +71,14 @@ async def _seed_three_approved(session: AsyncSession, agent_id: str, root: Path)
             file_size=source.stat().st_size,
             sha256_hash=hashlib.sha256(source.read_bytes()).hexdigest(),
         )
-        proposal = RenameProposal(id=uuid.uuid4(), file_id=file.id, proposed_filename=f"clean_{name}.mp3", proposed_path="Clean", status="approved")
+        proposal = RenameProposal(
+            id=uuid.uuid4(),
+            file_id=file.id,
+            proposed_filename=f"clean_{name}.mp3",
+            proposed_path="Clean",
+            status="approved",
+            approved_sha256=file.sha256_hash,  # phaze-ys1oo: the content the approval was checked against
+        )
         session.add(file)
         session.add(proposal)
         proposals.append(proposal)

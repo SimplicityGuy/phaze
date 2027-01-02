@@ -31,6 +31,7 @@ from phaze.services import proposal_queries
 from phaze.services.proposal_queries import ProposalReviewToken, bulk_approve_selected_with_tokens, proposal_review_digest
 from phaze.services.review_changes import group_digest
 from phaze.services.scan_deletion import RetentionBlockedError, delete_scan_cascade
+from tests._approved_content import approved_content
 from tests._same_origin import SAME_ORIGIN_HEADERS
 
 
@@ -514,7 +515,12 @@ async def test_a_bulk_approval_never_waits_on_an_approved_row_an_execute_claim_h
         seed.add(claimed_file)
         await seed.flush()
         claimed = RenameProposal(
-            id=uuid.uuid4(), file_id=claimed_file.id, proposed_filename="claimed.mp3", confidence=0.95, status=ProposalStatus.APPROVED.value
+            id=uuid.uuid4(),
+            file_id=claimed_file.id,
+            proposed_filename="claimed.mp3",
+            confidence=0.95,
+            status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(claimed_file.id, ProposalStatus.APPROVED.value),
         )
         seed.add(claimed)
         await seed.commit()

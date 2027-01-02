@@ -28,6 +28,7 @@ from phaze.models.tracklist import Tracklist, TracklistTrack, TracklistVersion
 from phaze.routers.pipeline import _build_dag_context
 from phaze.routers.shell.summary import _build_summary_flow
 from phaze.services.pipeline import _safe_count, count_proposal_pending_files, get_stage_progress, stages as pipeline_stages_mod
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -256,7 +257,13 @@ async def test_execute_counts_completed_execution_log(session: AsyncSession):
     f = _make_file(1)
     session.add(f)
     await session.flush()
-    proposal = RenameProposal(id=uuid.uuid4(), file_id=f.id, proposed_filename="x.mp3", status=ProposalStatus.APPROVED)
+    proposal = RenameProposal(
+        id=uuid.uuid4(),
+        file_id=f.id,
+        proposed_filename="x.mp3",
+        status=ProposalStatus.APPROVED,
+        approved_sha256=approved_content(f.id, ProposalStatus.APPROVED),
+    )
     session.add(proposal)
     await session.flush()
     session.add(

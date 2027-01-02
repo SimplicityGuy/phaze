@@ -39,6 +39,7 @@ from phaze.models.tracklist import Tracklist
 from phaze.routers.pipeline import FILES_SORT
 from phaze.services.pipeline import _files_page_stmt, get_files_page
 from phaze.services.stage_status import display_status_case
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -189,7 +190,10 @@ async def test_bounded_membership_preserves_every_sort_and_page(db_env: tuple[As
             session.add(StageSkip(file_id=fid, stage="analyze", reason="Synthetic scope decision"))
         session.add(
             RenameProposal(
-                file_id=fid, proposed_filename="Synthetic.mp3", status=("pending", "approved", "rejected", "executed", "failed")[index % 5]
+                file_id=fid,
+                proposed_filename="Synthetic.mp3",
+                status=("pending", "approved", "rejected", "executed", "failed")[index % 5],
+                approved_sha256=approved_content(fid, ("pending", "approved", "rejected", "executed", "failed")[index % 5]),
             )
         )
         if index % 6 == 0:

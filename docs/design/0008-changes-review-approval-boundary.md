@@ -129,7 +129,7 @@ approval if the file's content changed after the proposal was shown?" Answer as 
 (single, bulk and folder). Durable record: the comments of phaze-qo9bp. The rest of this amendment is the
 implementer's decision.
 
-An in-place rescan (`routers/agent_files.py`) rewrites a file's hash, size and type and never writes its proposal, so
+An in-place rescan (`src/phaze/routers/agent_files.py`) rewrites a file's hash, size and type and never writes its proposal, so
 neither `updated_at` nor the review digest noticed. The digest now also covers `files.sha256_hash` (not the size: an
 unchanged hash stays approvable, and a rescan that found the same bytes changes nothing). "Shown" is the render of
 the row, page or dialog: every token is made there. No migration.
@@ -152,7 +152,85 @@ the row, page or dialog: every token is made there. No migration.
   deletion. A rescan that commits after that read is ordered after the approval. A bulk approval that Postgres
   aborts to break a deadlock answers 409, nothing approved, as a folder approval does.
 - **Not covered here.** Execute reads the hash at dispatch, so a rescan between approval and dispatch is not seen.
-  Undo and the repeat of an approval already made do not approve anything new.
+  Undo and the repeat of an approval already made do not approve anything new. (phaze-ys1oo, below, covers the rescan
+  between approval and dispatch.)
+- **Corrected by phaze-ys1oo.** The code comment behind "no new lock order" said the execution PATCH locks a proposal
+  and then only reads its file. It does not: on a reported move it also locks the file rows
+  (`file_path_locks.point_row_at_current_path`), after the proposal. The conclusion stands, for the other reason the
+  comment gave: the scan-deletion cascade locks files and then proposals, so a files lock after a proposal lock would
+  close a cycle with it.
+
+### Amendment (phaze-ys1oo, 2027-01-01): Execute does not move a file whose approved content it cannot confirm
+
+Operator decision, 2027-01-01, bead phaze-ys1oo. Question as put: "should Execute also refuse a file whose content
+changed after you approved it, and send it back to review? I recommend yes, as a separate bead. It doesn't affect this
+deploy." Answer as given: "yes". Durable record: the description of phaze-ys1oo.
+
+Two more operator decisions, 2027-01-01 (AskUserQuestion, relayed by the dispatcher; durable record: the comments of
+phaze-ys1oo; only the selected option labels are the operator's words):
+
+- Question as put: "phaze will soon check at Execute that a file still has the content you approved. For files you
+  approved BEFORE this upgrade, phaze has no record of that content. What should happen to them?" Answer (selected
+  option label): "Keep the approvals (Recommended)".
+- Question as put: "phaze's own tag writes also change a file's content. If a file has an approved move and phaze then
+  writes its tags, what should Execute do? This should almost never happen, because phaze writes tags only after a file
+  was moved." Answer (selected option label): "Back to review (Recommended)".
+
+The dispatcher's decision, not the operator's: the send-back happens at the Execute click, inside the claim's
+transaction, and the confirm dialog names the files first. The rest of this amendment is the implementer's decision
+unless it says otherwise.
+
+- **What is stored.** `proposals.approved_sha256` (migration 108) is the file hash the approval was checked against. The
+  approving UPDATE writes it, in the same statement, from the hash the reviewed digest was compared with (single, bulk
+  and folder), never from a later read. Undo, review again, reject and Execute's send-back clear it. A release back to
+  `approved` (unsent rows, a cancelled batch) keeps it: the same approval of the same content stands. `executed` and
+  `failed` rows keep it as the record of what the move was approved for.
+- **The rule.** Execute moves an approved row only while `approved_sha256 = files.sha256_hash`
+  (`execution_dispatch.back_to_review_clause`). Every reader that decides what Execute sends uses that one clause: the
+  dialog's selection, the claim's UPDATE, the send-back, the ready count and Summary's unsendable-agents count. The row
+  is part of the selection version with its reason, so a change between the dialog and the click refuses the click.
+- **Send-back.** The click sends every such row the dialog listed back to `pending` (the Undo edge), in the claim's
+  transaction and after it, and stores the reason in `proposals.sent_back_reason`. The review row shows it as a note
+  until the next approval, edit, rejection, undo or new proposal text clears it. If only such rows are selected, the
+  click moves nothing: the Execute page's button reads "SEND N BACK TO REVIEW" (its accessible name, "Send N back to
+  review", starts with that text), and so does the confirm dialog's button ("Send N back to review"). The dialog then
+  shows no backup advice, since nothing moves.
+- **Held rows.** A file holds at most one pending proposal (`uq_proposals_file_id_pending`). A row that would go back
+  while its file already has a pending proposal, or while a newer approved proposal of the same file goes back in the
+  same click, is its own outcome in the selection (`held`, `execution_dispatch.held_reason_expr`), with its reason in the
+  selection version. It stays approved, is neither moved nor sent back, and is not counted in "Send N". The dialog lists
+  it under "Will not move, stays approved" with "Another proposal for this file is waiting in Needs review. Decide that
+  one first." (or the newer-proposal variant). If only held rows remain, Execute is off and says why, so no button does
+  nothing. Once the other proposal is decided, the row goes back at the next click. The send-back's UPDATE keeps the
+  same two guards for the race: a pending proposal committed after the locked read leaves the row approved, fewer rows
+  go back than the dialog listed, and the click is refused with nothing claimed; one still uncommitted when the
+  send-back runs makes it wait and then fail with 23505 once that one commits, which also refuses the click.
+- **Reasons.** `content_changed`: the file's hash is not the approved one. `approval_unrecorded`: no approved hash is
+  stored. Migration 108 fills it for every row approved or executing at the upgrade, so this is an approval written
+  without it afterwards, e.g. by a controller still on the old image during the upgrade. Its text says phaze has no
+  record of what was approved, never that the content changed. Sending these rows back is the implementer's and the
+  dispatcher's rule, not the operator's: the operator decided only the rows approved before the upgrade (2027-01-01, phaze-ys1oo).
+- **Before the upgrade (the operator's "Keep the approvals", 2027-01-01, phaze-ys1oo).** Migration 108 stores each approved or executing row's
+  current file hash. The accepted gap: a rescan that changed a file between its approval and the upgrade is not
+  detected, and that approval moves as before.
+- **phaze's own tag write (the operator's "Back to review", 2027-01-01, phaze-ys1oo).** The tag-write callback stores the new hash on the file
+  (phaze-2zeu0), and no hash is carried forward to an approved proposal of the same file, so Execute sends it back with
+  `content_changed`.
+- **Locks.** No new row-lock order: the claim locks the approved proposals (agent, created_at, id) and reads files; its
+  UPDATE and the send-back's UPDATE join files without locking them, each in a new snapshot, so a rescan committed after
+  the locked read is still seen. A row that changed before the claim's UPDATE is left out of the claim, and the click is
+  refused as changed; a row listed for send-back whose file changed back meanwhile is not sent back, and the click is
+  refused. The send-back does take one new kind of wait: setting a row `pending` inserts into
+  `uq_proposals_file_id_pending`, which waits for an uncommitted transaction that inserted a pending proposal for the
+  same file (`store_proposals`) and then fails with 23505 if that one commits (see Held rows).
+- **What this does not catch.** The check runs at the click, against the hash phaze has recorded. Three cases get
+  past it, and the agent's own hash check then refuses the move ("sha256 mismatch for move source", `src/phaze/tasks/execution.py`),
+  so the row ends `failed`, not sent back to review: a change phaze has not recorded yet; a rescan that commits after the
+  claim; and a file that was already moved and whose rescan was kept on its old hash on purpose (`content_held` in
+  `src/phaze/routers/agent_files.py`, a row with reviewed state). Separately, the agent hashes the source and then moves it: on one
+  filesystem the move links the same file it hashed, with no second hash, so a write between the hash and the link
+  moves the new content; across filesystems the published copy is hashed again (`src/phaze/tasks/execution_filesystem.py`), which
+  refuses it.
 
 ## Consequences
 

@@ -37,6 +37,7 @@ from phaze.services.proposal_parsing import BatchProposalResponse, FileProposalR
 from phaze.services.proposal_persistence import DESTINATION_VIOLATIONS_KEY, store_proposals as store_proposals_with
 from phaze.services.proposal_queries import ProposalReviewToken, bulk_approve_selected_with_tokens, preview_bulk_approval_page, proposal_review_digest
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 from tests._review_tokens import reviewed_form
 
@@ -90,6 +91,7 @@ async def _proposal(
         proposed_path=proposed_path,
         confidence=confidence,
         status=status.value,
+        approved_sha256=approved_content(file_id, status.value),
     )
     session.add(proposal)
     await session.commit()

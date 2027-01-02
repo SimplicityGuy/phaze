@@ -524,7 +524,7 @@
                             approve_url="/proposals/" ~ p.id ~ "/approve" ~ _tq, reject_url="/proposals/" ~ p.id ~ "/reject" ~ _tq,
                             undo_url="/proposals/" ~ p.id ~ "/undo" ~ _tq, edit_url="/proposals/" ~ p.id ~ "/edit" ~ _tq,
                             set_aside=p.set_aside, review_again_url="/proposals/" ~ p.id ~ "/review-again" ~ _tq,
-                            last_failure=p.last_failure, attempt_notice=p.attempt_notice, show_edit=not p.moved_to,
+                            last_failure=p.last_failure, attempt_notice=p.attempt_notice, sent_back_note=p.sent_back_note, show_edit=not p.moved_to,
                             edit_filename=(p.move_edit.filename if p.move_edit else p.proposed_filename), edit_folder=(p.move_edit.folder if p.move_edit else (p.proposed_path or "")), edit_root=p.scan_root, row_state=("set_aside" if p.set_aside else ("executed" if p.raw_status == "executed" else ("executing" if p.raw_status == "executing" else ("failed" if p.raw_status == "failed" else ("pending" if p.status == "needs_review" else ("rejected" if p.status == "rejected" else p.status)))))),
                             updated_at=p.updated_at, content_digest=p.review_token.split("|")[2], confidence=p.confidence, conflicts=p.conflicts, violations=p.violations,
                             bulk_invalid=(p.violations | length > 0), bulk_collision=(p.conflicts | length > 0), bulk_threshold=(changes_threshold | default(90)),

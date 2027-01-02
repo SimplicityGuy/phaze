@@ -1,0 +1,6 @@
+{# phaze-ys1oo: how many listed files this Execute sent back to review instead of moving. Committed with the claim, so it is
+   true whatever the rest of the answer says (started, refused by a running batch, or anything else).
+   Context: sent_back (int, optional). #}
+{% if sent_back is defined and sent_back %}
+<p data-sent-back-note role="note" class="mt-2 text-sm text-warn">{{ sent_back | count_noun("file") }} went back to review instead of moving: Execute could not confirm {{ 'it still has' if sent_back == 1 else 'they still have' }} the content that was approved. {{ 'It is' if sent_back == 1 else 'They are' }} waiting in Needs review.</p>
+{% endif %}

@@ -82,6 +82,7 @@ from phaze.schemas.agent_tasks import ExecuteApprovedBatchPayload
 from phaze.services.collision import detect_collisions
 from phaze.services.execution_dispatch import get_approved_proposals_grouped_by_agent
 from phaze.tasks.execution import execute_approved_batch
+from tests._approved_content import approved_content
 from tests._execute_capability import execute_capable_status
 
 
@@ -150,6 +151,7 @@ async def _seed_file_and_approved_proposal(
             proposed_path=proposed_path,
             confidence=0.9,
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             context_used={},
             reason="phaze-rmx4e seam test",
         )

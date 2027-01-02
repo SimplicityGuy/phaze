@@ -24,6 +24,7 @@ from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus
 from phaze.services.execution_dispatch import claim_approved_proposals
 from phaze.services.execution_preflight import LISTING_CAP, _resolve_agent_scan_roots, _resolved_destination, get_execution_preflight
+from tests._approved_content import approved_content_of_row
 from tests._execute_capability import mark_execute_capable
 from tests._execute_start import post_execute_start
 from tests.review.routers.test_execution_claim import _agent, _proposal, app_client, redis_client  # noqa: F401  (fixtures)
@@ -46,6 +47,7 @@ async def _approved(seed: Callable[..., Awaitable[RenameProposal]], session: Asy
     ]
     for proposal in made:
         proposal.status = ProposalStatus.APPROVED.value
+        proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
     return made
 
@@ -190,6 +192,7 @@ async def test_the_listed_moves_are_exactly_the_moves_a_dispatch_claims(
 async def _approved_one(seed: Callable[..., Awaitable[RenameProposal]], session: AsyncSession, name: str, filename: str, path: str) -> RenameProposal:
     proposal = await seed(0.95, original_filename=f"{name}.mp3", proposed_filename=filename, proposed_path=path)
     proposal.status = ProposalStatus.APPROVED.value
+    proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
     return proposal
 
@@ -211,6 +214,7 @@ async def test_a_blocked_batch_does_not_say_will_move(
     second = await seed_pending_proposal(0.95, original_filename="two.mp3", proposed_filename="Same.mp3", proposed_path="Artist/Event")
     for proposal in (first, second):
         proposal.status = ProposalStatus.APPROVED.value
+        proposal.approved_sha256 = approved_content_of_row()
     await session.commit()
 
     soup = _page((await client.get("/s/apply", headers={"HX-Request": "true"})).text)

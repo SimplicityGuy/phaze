@@ -114,10 +114,11 @@ async def _proposal(
     """Seed a file + proposal; returns a plain ``id`` handle, which (unlike the ORM row) never expires under ``_row``."""
     name = name or uuid.uuid4().hex[:12]
     file_id = uuid.uuid4()
+    sha256 = uuid.uuid4().hex + uuid.uuid4().hex
     session.add(
         FileRecord(
             id=file_id,
-            sha256_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+            sha256_hash=sha256,
             original_path=f"/music/in/{name}.mp3",
             original_filename=f"{name}.mp3",
             current_path=f"/music/in/{name}.mp3",
@@ -134,6 +135,8 @@ async def _proposal(
         proposed_path=proposed_path,
         confidence=0.95,
         status=status.value,
+        # phaze-ys1oo: an approval stores the content it was checked against; a release back to approved keeps it.
+        approved_sha256=sha256 if status in (ProposalStatus.APPROVED, ProposalStatus.EXECUTING) else None,
     )
     session.add(proposal)
     await session.commit()
@@ -456,6 +459,7 @@ def test_every_status_has_its_own_review_bucket_and_row_state(status: ProposalSt
         status=status.value,
         reason=None,
         context_used=None,
+        sent_back_reason=None,  # phaze-ys1oo: a column of every proposal row
         updated_at=SimpleNamespace(isoformat=lambda: "2026-12-15T00:00:00+00:00"),
     )
     row = _build_changes_review_row(proposal, set(), lambda _p: "digest")  # type: ignore[arg-type]

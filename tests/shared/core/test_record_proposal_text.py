@@ -15,6 +15,7 @@ import pytest
 
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers import record as record_router
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -33,7 +34,15 @@ _STATE_WORDS = {
 
 
 async def _propose(session: AsyncSession, file_id: uuid.UUID, status: ProposalStatus, *, name: str, folder: str | None) -> RenameProposal:
-    row = RenameProposal(id=uuid.uuid4(), file_id=file_id, proposed_filename=name, proposed_path=folder, confidence=0.9, status=status.value)
+    row = RenameProposal(
+        id=uuid.uuid4(),
+        file_id=file_id,
+        proposed_filename=name,
+        proposed_path=folder,
+        confidence=0.9,
+        status=status.value,
+        approved_sha256=approved_content(file_id, status.value),
+    )
     session.add(row)
     await session.commit()
     return row

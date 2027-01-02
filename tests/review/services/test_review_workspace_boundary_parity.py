@@ -14,6 +14,7 @@ import pytest
 
 from phaze.models.proposal import ProposalStatus
 from phaze.services import review
+from tests._approved_content import approved_content_of_row
 from tests.review.capabilities.tag_write.test_degrade import _seed_applied_tagwrite_file
 from tests.review.services.test_review_refactor_parity import _load_old_review_module
 
@@ -47,6 +48,7 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     low = await seed_pending_proposal(0.4, original_filename="boundary-low.mp3")
     approved = await seed_pending_proposal(0.99, original_filename="boundary-approved.mp3")
     approved.status = ProposalStatus.APPROVED.value
+    approved.approved_sha256 = approved_content_of_row()
     await session.commit()
 
     expected = await baseline_review.get_changes_review_page(session, status="not-a-status", page=99, page_size=1)
@@ -58,6 +60,8 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
     assert all(row["set_aside"] is None for row in actual.rows)
     # phaze-gj5rw: no seeded row has an attempt on record, so the additive attempt keys are None on every row.
     assert all((row["last_failure"], row["moved_to"], row["attempt_notice"], row["move_edit"]) == (None,) * 4 for row in actual.rows)
+    # phaze-ys1oo: no seeded row was sent back by Execute, so the additive sent-back note is None on every row.
+    assert all(row["sent_back_note"] is None for row in actual.rows)
     original_rows = [
         {
             key: value
@@ -76,6 +80,7 @@ async def test_changes_workspace_preserves_rows_warning_copy_order_and_paginatio
                 "move_edit",
                 "current_folder",  # phaze-jep00: the folder line and the facts phaze read, both additive
                 "evidence",
+                "sent_back_note",  # phaze-ys1oo: asserted None above
             }
         }
         for row in actual.rows

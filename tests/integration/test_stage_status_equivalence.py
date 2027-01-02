@@ -54,6 +54,7 @@ from phaze.models.tracklist import Tracklist
 from phaze.services.backends import ComputeAgentBackend, KueueBackend
 from phaze.services.pipeline import get_pushed_count, get_pushing_count
 from phaze.tasks._shared.stage_control import STAGE_TO_FUNCTION
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -261,7 +262,7 @@ async def seed_review_none(session: AsyncSession) -> uuid.UUID:
 
 async def seed_review_done(session: AsyncSession) -> uuid.UUID:
     fid = await _new_file(session)
-    session.add(RenameProposal(file_id=fid, proposed_filename="better.mp3", status="approved"))
+    session.add(RenameProposal(file_id=fid, proposed_filename="better.mp3", status="approved", approved_sha256=approved_content(fid, "approved")))
     await session.flush()
     return fid
 

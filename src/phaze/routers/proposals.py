@@ -144,10 +144,14 @@ async def _guarded_status_update(
     new_status: ProposalStatus,
     allowed_from: frozenset[ProposalStatus],
     expected_updated_at: datetime | None = None,
+    *,
+    approved_sha256: str | None = None,
 ) -> RenameProposal | None:
     """Call update_proposal_status, translating state-machine errors into 409 responses."""
     try:
-        return await update_proposal_status(session, proposal_id, new_status, allowed_from=allowed_from, expected_updated_at=expected_updated_at)
+        return await update_proposal_status(
+            session, proposal_id, new_status, allowed_from=allowed_from, expected_updated_at=expected_updated_at, approved_sha256=approved_sha256
+        )
     # phaze-kh2e6: the operator reads these beside the row, so each names what is true and what to do, never an id or a state-machine arrow.
     except ProposalTransitionError as exc:
         raise HTTPException(
@@ -597,19 +601,23 @@ async def approve_proposal(
         raise HTTPException(status_code=409, detail=f"Cannot approve: {describe_violations(violations)} Edit the proposal first.")
     # phaze-qo9bp: the file's content must still be what the page showed; checked under the row lock, in the transaction the UPDATE commits.
     try:
-        await require_content_as_shown(session, proposal_id, parsed_updated_at, content_digest)
+        checked_sha256 = await require_content_as_shown(session, proposal_id, parsed_updated_at, content_digest)
     except ProposalContentChangedError as exc:
         await session.rollback()
         raise HTTPException(
             status_code=409,
             detail="This file's content or name changed after this proposal was shown, so it was not approved. Reload this row to see it as it is now.",
         ) from exc
+    if checked_sha256 is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    # phaze-ys1oo: store the hash the digest was just checked against, so Execute can tell a later change of the file.
     proposal = await _guarded_status_update(
         session,
         proposal_id,
         ProposalStatus.APPROVED,
         _APPROVE_REJECT_FROM,
         expected_updated_at=parsed_updated_at,
+        approved_sha256=checked_sha256,
     )
     if proposal is None:
         raise HTTPException(status_code=404, detail="Proposal not found")

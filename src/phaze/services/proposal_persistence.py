@@ -132,6 +132,8 @@ async def store_proposals(
                 "confidence": stmt.excluded.confidence,
                 "context_used": stmt.excluded.context_used,
                 "reason": stmt.excluded.reason,
+                # phaze-ys1oo: new proposal text is a new decision; Execute's "sent back" note was about the old one.
+                "sent_back_reason": None,
                 "updated_at": func.now(),
             },
         )

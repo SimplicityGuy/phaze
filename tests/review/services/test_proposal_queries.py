@@ -34,6 +34,11 @@ from phaze.services.proposal_queries import (
     update_proposal_fields,
     update_proposal_status,
 )
+from tests._approved_content import approved_content, approved_content_of_row
+
+
+_APPROVED_HASH = "a" * 64
+"""phaze-ys1oo: an approval stores the file hash it was checked against; these tests only need a well-formed one."""
 
 
 if TYPE_CHECKING:
@@ -70,6 +75,7 @@ async def _create_proposal(
         proposed_filename=proposed_filename,
         confidence=confidence,
         status=status,
+        approved_sha256=approved_content(file_id, status),
         context_used={"artist": "Test Artist"},
         reason=reason,
     )
@@ -398,7 +404,7 @@ async def test_get_proposals_page_clamps_to_page_one_when_the_corpus_is_empty(se
 @pytest.mark.asyncio
 async def test_update_proposal_status_approve(session: AsyncSession) -> None:
     proposal = await _create_proposal(session)
-    result = await update_proposal_status(session, proposal.id, ProposalStatus.APPROVED)
+    result = await update_proposal_status(session, proposal.id, ProposalStatus.APPROVED, approved_sha256=_APPROVED_HASH)
     assert result is not None
     assert result.status == ProposalStatus.APPROVED
     assert result.file is not None
@@ -415,7 +421,7 @@ async def test_update_proposal_status_reject(session: AsyncSession) -> None:
 
 @pytest.mark.asyncio
 async def test_update_proposal_status_not_found(session: AsyncSession) -> None:
-    result = await update_proposal_status(session, uuid.uuid4(), ProposalStatus.APPROVED)
+    result = await update_proposal_status(session, uuid.uuid4(), ProposalStatus.APPROVED, approved_sha256=_APPROVED_HASH)
     assert result is None
 
 
@@ -496,6 +502,7 @@ async def test_update_proposal_status_stale_token_refused(session: AsyncSession)
             ProposalStatus.APPROVED,
             allowed_from=APPROVE_REJECT_FROM,
             expected_updated_at=stale_token,
+            approved_sha256=_APPROVED_HASH,
         )
 
     # The swapped-in, unreviewed content was never approved.
@@ -515,6 +522,7 @@ async def test_update_proposal_status_current_token_succeeds(session: AsyncSessi
         ProposalStatus.APPROVED,
         allowed_from=APPROVE_REJECT_FROM,
         expected_updated_at=proposal.updated_at,
+        approved_sha256=_APPROVED_HASH,
     )
     assert result is not None
     assert result.status == ProposalStatus.APPROVED
@@ -529,7 +537,9 @@ async def test_update_proposal_status_no_token_preserves_legacy_behavior(session
     proposal.proposed_filename = "Artist - Track B (unreviewed).mp3"
     await session.commit()
 
-    result = await update_proposal_status(session, proposal.id, ProposalStatus.APPROVED, allowed_from=APPROVE_REJECT_FROM)
+    result = await update_proposal_status(
+        session, proposal.id, ProposalStatus.APPROVED, allowed_from=APPROVE_REJECT_FROM, approved_sha256=_APPROVED_HASH
+    )
     assert result is not None
     assert result.status == ProposalStatus.APPROVED
 
@@ -551,23 +561,34 @@ async def test_bulk_update_status(session: AsyncSession) -> None:
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_status_approve(session: AsyncSession) -> None:
-    """Bulk approve writes proposals.status = APPROVED for all ids (no FileRecord.state cascade)."""
+async def test_bulk_update_status_reject(session: AsyncSession) -> None:
+    """Bulk reject writes proposals.status = REJECTED for all ids (no FileRecord.state cascade)."""
     p1 = await _create_proposal(session, original_filename="bulk1.mp3")
     p2 = await _create_proposal(session, original_filename="bulk2.mp3")
 
-    count = await bulk_update_status(session, [p1.id, p2.id], ProposalStatus.APPROVED)
+    count = await bulk_update_status(session, [p1.id, p2.id], ProposalStatus.REJECTED)
     assert count == 2
 
     for pid in (p1.id, p2.id):
         updated = await session.get(RenameProposal, pid)
         assert updated is not None
-        assert updated.status == ProposalStatus.APPROVED
+        assert updated.status == ProposalStatus.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_status_never_approves(session: AsyncSession) -> None:
+    """phaze-ys1oo: an approval stores the file hash its reviewed digest was checked against, which an id list does not carry."""
+    proposal = await _create_proposal(session, original_filename="bulk3.mp3")
+    proposal_id = proposal.id
+    with pytest.raises(ValueError, match="does not approve"):
+        await bulk_update_status(session, [proposal_id], ProposalStatus.APPROVED)
+    status = (await session.execute(select(RenameProposal.status).where(RenameProposal.id == proposal_id))).scalar_one()
+    assert status == ProposalStatus.PENDING.value
 
 
 @pytest.mark.asyncio
 async def test_bulk_update_status_empty_list(session: AsyncSession) -> None:
-    count = await bulk_update_status(session, [], ProposalStatus.APPROVED)
+    count = await bulk_update_status(session, [], ProposalStatus.REJECTED)
     assert count == 0
 
 
@@ -587,8 +608,9 @@ async def test_bulk_update_status_allowed_from_skips_rejected(session: AsyncSess
     proposal = await _create_proposal(session, original_filename="bg4w.mp3", confidence=0.95)
     # Simulate the concurrent reject that landed after the id was snapshotted.
     await bulk_update_status(session, [proposal.id], ProposalStatus.REJECTED, allowed_from=APPROVE_REJECT_FROM)
-    # Re-run the approve with the stale id list + the from-state guard the caller now uses.
-    applied = await bulk_update_status(session, [proposal.id], ProposalStatus.APPROVED, allowed_from=APPROVE_REJECT_FROM)
+    # Re-run with the stale id list + the from-state guard the caller uses (phaze-ys1oo: bulk_update_status never approves, so a
+    # second reject stands in for it; the guard is the same WHERE clause either way).
+    applied = await bulk_update_status(session, [proposal.id], ProposalStatus.REJECTED, allowed_from=APPROVE_REJECT_FROM)
     assert applied == 0
     refetched = await session.get(RenameProposal, proposal.id)
     assert refetched is not None
@@ -976,6 +998,7 @@ async def test_bulk_undo_skips_pending_siblings_and_same_file_ambiguity(session:
     await session.commit()
     assert await proposal_queries.bulk_undo_approved(session, [token]) == 0
     sibling.status = ProposalStatus.APPROVED.value
+    sibling.approved_sha256 = approved_content_of_row()
     await session.commit()
     tokens = [await _review_token_for(session, proposal) for proposal in (row, sibling)]
     assert await proposal_queries.bulk_undo_approved(session, tokens) == 0

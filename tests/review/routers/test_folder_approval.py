@@ -20,6 +20,7 @@ from sqlalchemy import inspect as sa_inspect, select, update
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.folder_approval import EXPIRED, NOT_CHECKED, OTHER_FOLDER
 from phaze.services.review_changes import group_digest
+from tests._approved_content import approved_content_of_row
 from tests._queue_fakes import install_fake_queues
 
 
@@ -281,7 +282,11 @@ async def test_blocked_colliding_set_aside_and_unscored_rows_are_listed_apart_wi
     copy = await seed_pending_proposal(0.5, original_filename="copy.mp3", proposed_path=FOLDER, proposed_filename="Copy.mp3")
     # The outside row is an APPROVED rename in place of a file that already sits in the folder: another group, same new path.
     await session.execute(update(FileRecord).where(FileRecord.id == outside.file_id).values(original_path=f"/test/music/{FOLDER}/clash-out.mp3"))
-    await session.execute(update(RenameProposal).where(RenameProposal.id == outside.id).values(status=ProposalStatus.APPROVED.value))
+    await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.id == outside.id)
+        .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+    )
     await session.execute(update(RenameProposal).where(RenameProposal.id == failed.id).values(status=ProposalStatus.FAILED.value))
     session.add(DedupResolution(file_id=copy.file_id, canonical_file_id=ok.file_id))
     await session.commit()
@@ -404,7 +409,11 @@ async def test_a_collision_that_appears_between_the_dialog_and_approve_is_named_
     # After the dialog, a file already in the folder is approved to be renamed in place onto the same new path.
     outside = await seed_pending_proposal(0.99, original_filename="clash-out.mp3", proposed_path=None, proposed_filename="Taken.mp3")
     await session.execute(update(FileRecord).where(FileRecord.id == outside.file_id).values(original_path=f"/test/music/{FOLDER}/clash-out.mp3"))
-    await session.execute(update(RenameProposal).where(RenameProposal.id == outside.id).values(status=ProposalStatus.APPROVED.value))
+    await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.id == outside.id)
+        .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+    )
     await session.commit()
     response = await _approve(client, _form(dialog))
     assert response.status_code == 200

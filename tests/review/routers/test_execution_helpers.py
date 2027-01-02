@@ -24,6 +24,7 @@ from phaze.routers import execution
 from phaze.routers.execution import _agents_view_from_hash, _build_agents_view, _coerce_int, _render_partial
 from phaze.schemas.agent_tasks import ExecuteBatchProposalItem
 from phaze.services.agent_task_router import AmbiguousEnqueueError
+from phaze.services.execution_dispatch import ListedClaim
 
 
 if TYPE_CHECKING:
@@ -454,7 +455,7 @@ async def test_start_execution_logs_and_continues_on_enqueue_failure(
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
         patch(
             "phaze.routers.execution.claim_listed_selection",
-            AsyncMock(return_value=groups),
+            AsyncMock(return_value=ListedClaim(groups)),
         ),
         patch(
             "phaze.routers.execution.count_revoked_skipped_proposals",
@@ -490,7 +491,7 @@ async def test_start_execution_zero_enqueues_reaches_terminal_status(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
     ):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -523,7 +524,7 @@ async def test_start_execution_partial_enqueue_failure_corrects_expected(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         patch("phaze.routers.execution._get_promote_status_script", MagicMock(return_value=promote)),
     ):
@@ -571,7 +572,7 @@ async def test_start_execution_ambiguous_enqueue_failure_is_not_counted_as_faile
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         caplog.at_level("ERROR", logger="phaze.routers.execution"),
     ):
@@ -612,7 +613,7 @@ async def test_start_execution_ambiguous_enqueue_mixed_with_a_real_failure(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         patch("phaze.routers.execution._get_promote_status_script", MagicMock(return_value=promote)),
     ):
@@ -645,7 +646,7 @@ async def test_start_execution_skips_redis_seed_when_no_groups(
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
         patch(
             "phaze.routers.execution.claim_listed_selection",
-            AsyncMock(return_value={}),
+            AsyncMock(return_value=ListedClaim({})),
         ),
         patch(
             "phaze.routers.execution.count_revoked_skipped_proposals",
@@ -673,7 +674,7 @@ async def test_start_execution_rejected_when_dispatch_already_active(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
     ):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -720,7 +721,7 @@ async def test_start_execution_refused_reattaches_to_the_live_progress_card(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
     ):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
@@ -770,7 +771,7 @@ async def test_start_execution_reconciled_stale_sentinel_is_logged_and_proceeds(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         caplog.at_level("WARNING", logger="phaze.routers.execution"),
     ):
@@ -803,7 +804,7 @@ async def test_start_execution_seeds_the_hash_before_claiming_the_sentinel(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         pytest.raises(RuntimeError, match="redis hiccup"),
     ):
@@ -838,7 +839,7 @@ async def test_start_execution_claim_await_failure_deletes_the_seeded_hash(
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         pytest.raises(TimeoutError, match="redis response lost"),
     ):
@@ -879,7 +880,7 @@ async def test_start_execution_crash_mid_enqueue_keeps_the_in_flight_chunk_ambig
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         patch("phaze.routers.execution._get_promote_status_script", MagicMock(return_value=promote)),
         caplog.at_level("ERROR", logger="phaze.routers.execution"),
@@ -929,7 +930,7 @@ async def test_start_execution_crash_mid_enqueue_lowers_expected_to_what_really_
 
     with (
         patch("phaze.routers.execution.detect_collisions", AsyncMock(return_value=[])),
-        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=groups)),
+        patch("phaze.routers.execution.claim_listed_selection", AsyncMock(return_value=ListedClaim(groups))),
         patch("phaze.routers.execution.count_revoked_skipped_proposals", AsyncMock(return_value=0)),
         patch("phaze.routers.execution._get_promote_status_script", MagicMock(return_value=promote)),
         pytest.raises(BaseException, match="broker died"),

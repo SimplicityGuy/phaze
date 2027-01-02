@@ -38,6 +38,7 @@ from phaze.models.analysis import AnalysisResult
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.pipeline import skip as skip_mod
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -199,6 +200,7 @@ async def test_apply_with_an_approved_proposal_reports_the_gate_satisfied(client
         RenameProposal(
             file_id=file_id,
             status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED.value),
             proposed_filename="Artist - Event - Title (2024).mp3",
             proposed_path="/music/Artist/Artist - Event - Title (2024).mp3",
         )

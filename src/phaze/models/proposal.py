@@ -108,6 +108,18 @@ class RenameProposal(TimestampMixin, Base):
     # withdrawn. Cancelling a batch releases only rows where it is NULL: a row whose move has begun
     # stays EXECUTING until the agent reports it, so the next Execute cannot claim it a second time.
     exec_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # phaze-ys1oo (migration 108): the file's ``sha256_hash`` the approval was checked against, written by the
+    # approving UPDATE itself (single, bulk, folder) from the value the reviewed digest was compared with, never
+    # re-read from ``files`` at write time. Execute moves a row only while it still equals ``files.sha256_hash``
+    # (``execution_dispatch.back_to_review_clause``). Cleared on every way back to ``pending`` (undo, review again,
+    # Execute's send-back) and on reject; kept while ``executing`` and on the terminal row, and by a release back to
+    # ``approved``. Migration 108 filled it for the rows approved or executing at the upgrade.
+    approved_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # phaze-ys1oo (migration 108): why Execute sent this proposal back to ``pending`` instead of moving it, one of
+    # ``execution_dispatch.SentBackReason``: ``content_changed`` (the file's hash is not the approved one) or
+    # ``approval_unrecorded`` (no approved hash was stored). The review row says so while it is set. Cleared by the next
+    # approval, edit, rejection, undo or new proposal text.
+    sent_back_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     file: Mapped[FileRecord] = relationship(lazy="raise")
 

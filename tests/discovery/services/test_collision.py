@@ -13,6 +13,7 @@ from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.collision import build_tree
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -76,6 +77,7 @@ async def _create_proposal(
         proposed_path=proposed_path,
         confidence=0.9,
         status=status,
+        approved_sha256=approved_content(file_id, status),
         context_used={"artist": "Test"},
         reason="test",
     )

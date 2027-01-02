@@ -52,7 +52,7 @@ import time
 from typing import TYPE_CHECKING, Any, Final
 import uuid
 
-from sqlalchemy import DateTime, func, literal, select, update, values
+from sqlalchemy import DateTime, String, func, literal, select, update, values
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import selectinload
@@ -458,9 +458,10 @@ async def _approve_listed(session: AsyncSession, manifest: Manifest) -> FolderAp
         else:
             still.append(proposal)
     if still:
-        pairs = values(column("id", PGUUID(as_uuid=True)), column("updated_at", DateTime(timezone=True)), name="folder_token").data(
-            [(proposal.id, proposal.updated_at) for proposal in still]
-        )
+        # phaze-ys1oo: the file hash read under the row lock above, the one the seal was checked against, is stored as the approved content.
+        pairs = values(
+            column("id", PGUUID(as_uuid=True)), column("updated_at", DateTime(timezone=True)), column("file_sha256", String(64)), name="folder_token"
+        ).data([(proposal.id, proposal.updated_at, proposal.file.sha256_hash) for proposal in still])
         written = await session.execute(
             update(RenameProposal)
             .where(
@@ -471,7 +472,7 @@ async def _approve_listed(session: AsyncSession, manifest: Manifest) -> FolderAp
                 ~set_aside_proposal_clause(),
                 *_search_where(manifest.search),
             )
-            .values(status=ProposalStatus.APPROVED.value)
+            .values(status=ProposalStatus.APPROVED.value, approved_sha256=pairs.c.file_sha256, sent_back_reason=None)
             .returning(RenameProposal.id, RenameProposal.updated_at)
         )
         digests = {proposal.id: proposal_review_digest(proposal) for proposal in still}

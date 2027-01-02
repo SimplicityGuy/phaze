@@ -34,6 +34,7 @@ from phaze.schemas.agent_files import FileUpsertRecord
 from phaze.schemas.agent_proposals import ProposalStatePatch
 from phaze.services.agent_upsert import file_row
 from phaze.services.file_path_locks import FILE_PATH_LOCK_BUCKETS, FILE_PATH_LOCK_CLASS, lock_file_paths, path_lock_key
+from tests._approved_content import approved_content
 from tests._lock_barrier import WEDGED_CONTENDER_CEILING_SEC, wait_for_blocked_waiter
 
 
@@ -192,7 +193,11 @@ async def test_the_execution_report_waits_for_its_path_lock_before_locking_the_p
         session.add(record)
         await session.flush()
         proposal = RenameProposal(
-            file_id=record.id, proposed_filename="Artist - Set.mp3", proposed_path="/music/sorted", status=ProposalStatus.EXECUTING
+            file_id=record.id,
+            proposed_filename="Artist - Set.mp3",
+            proposed_path="/music/sorted",
+            status=ProposalStatus.EXECUTING,
+            approved_sha256=approved_content(record.id, ProposalStatus.EXECUTING),
         )
         session.add(proposal)
         await session.commit()

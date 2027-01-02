@@ -32,6 +32,7 @@ import pytest
 
 from phaze.routers.response_shape import DUAL_SHAPE_RESPONSE_HEADERS
 from phaze.version import APP_VERSION
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -580,6 +581,7 @@ async def _seed_execution_log(session: AsyncSession, *, status: str, source_path
             proposed_filename="new.mp3",
             confidence=0.9,
             status=ProposalStatus.APPROVED,
+            approved_sha256=approved_content(file_id, ProposalStatus.APPROVED),
             context_used={"artist": "Test"},
             reason="Test",
         )

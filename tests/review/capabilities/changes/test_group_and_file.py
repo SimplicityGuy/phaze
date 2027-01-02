@@ -32,6 +32,7 @@ from phaze.routers.shell import stage_context
 from phaze.services import review
 from phaze.services.proposal_queries import proposal_review_digest
 from phaze.services.review_changes import group_digest
+from tests._approved_content import approved_content_of_row
 
 
 if TYPE_CHECKING:
@@ -272,7 +273,11 @@ async def test_the_live_refresh_returns_each_headings_count_by_digest_and_never_
     assert soup.select_one(f"#changes-group-count-{beta}").get_text(strip=True) == "1 decision"  # type: ignore[union-attr]
     assert "Alpha" not in before.text
 
-    await session.execute(update(RenameProposal).where(RenameProposal.id == made["Beta"][0].id).values(status=ProposalStatus.APPROVED.value))
+    await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.id == made["Beta"][0].id)
+        .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+    )
     await session.commit()
     after = BeautifulSoup((await client.get(f"/proposals/review-counts?status=needs_review&group=folder&g={alpha}&g={beta}")).text, "html.parser")
 
@@ -440,7 +445,11 @@ async def test_the_live_refresh_updates_the_file_notice_after_a_decision(
     client: AsyncClient, session: AsyncSession, seed_pending_proposal: Callable[..., Awaitable[RenameProposal]]
 ) -> None:
     proposal = await seed_pending_proposal(0.5, original_filename="moves.mp3")
-    await session.execute(update(RenameProposal).where(RenameProposal.id == proposal.id).values(status=ProposalStatus.APPROVED.value))
+    await session.execute(
+        update(RenameProposal)
+        .where(RenameProposal.id == proposal.id)
+        .values(status=ProposalStatus.APPROVED.value, approved_sha256=approved_content_of_row())
+    )
     await session.commit()
 
     refresh = await client.get(f"/proposals/review-counts?status=needs_review&file={proposal.file_id}")

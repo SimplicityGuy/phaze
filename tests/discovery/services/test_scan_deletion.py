@@ -53,6 +53,7 @@ from phaze.services.scan_deletion import (
     retention_blockers,
     scope_retention_blockers,
 )
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -551,7 +552,9 @@ async def _batch_with_one_file(session: AsyncSession, *, status: str = ScanStatu
 async def test_scan_delete_refuses_every_non_pending_proposal_status(session: AsyncSession, status: str) -> None:
     """Approved, executing (claimed for a queued move), executed, failed and rejected proposals all block."""
     batch, record = await _batch_with_one_file(session)
-    proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+    proposal = RenameProposal(
+        id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status, approved_sha256=approved_content(record.id, status)
+    )
     session.add(proposal)
     await session.flush()
     session.add(
@@ -698,7 +701,15 @@ async def test_scan_delete_counts_blocked_files_not_rows(session: AsyncSession) 
 async def test_file_cascade_refuses_the_same_things(session: AsyncSession) -> None:
     """delete_file_cascade shares the check, so the two paths cannot diverge."""
     _batch, record = await _batch_with_one_file(session)
-    session.add(RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="x.mp3", status=ProposalStatus.EXECUTING.value))
+    session.add(
+        RenameProposal(
+            id=uuid.uuid4(),
+            file_id=record.id,
+            proposed_filename="x.mp3",
+            status=ProposalStatus.EXECUTING.value,
+            approved_sha256=approved_content(record.id, ProposalStatus.EXECUTING.value),
+        )
+    )
     await session.flush()
     before = await _snapshot(session)
 
@@ -760,7 +771,9 @@ async def test_a_failed_rename_sent_back_to_review_blocks_as_it_did_while_failed
     without audit rows still goes with the scan.
     """
     batch, record = await _batch_with_one_file(session)
-    proposal = RenameProposal(id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status)
+    proposal = RenameProposal(
+        id=uuid.uuid4(), file_id=record.id, proposed_filename="better.mp3", status=status, approved_sha256=approved_content(record.id, status)
+    )
     session.add(proposal)
     await session.flush()
     if logged:

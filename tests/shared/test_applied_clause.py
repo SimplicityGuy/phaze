@@ -28,6 +28,7 @@ from sqlalchemy import select
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.services.stage_status import applied_clause, is_applied
+from tests._approved_content import approved_content
 
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ async def _add_proposal(session: AsyncSession, file_id: uuid.UUID, status: str) 
             proposed_path=None,
             confidence=0.9,
             status=status,
+            approved_sha256=approved_content(file_id, status),
         )
     )
     await session.commit()

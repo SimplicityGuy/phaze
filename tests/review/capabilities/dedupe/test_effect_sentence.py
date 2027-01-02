@@ -31,6 +31,7 @@ from phaze.services.dedup import find_duplicate_group_by_hash
 from phaze.services.dedupe_wording import DEDUPE_WORDS, dedupe_effect_sentences
 from phaze.services.execution_dispatch import get_approved_dispatch_selection
 from phaze.services.pipeline import get_discovered_files_with_duration, get_metadata_pending_files, get_proposal_pending_batches
+from tests._approved_content import approved_content
 from tests._execute_capability import mark_execute_capable
 
 
@@ -68,7 +69,14 @@ async def test_the_effect_sentence_matches_what_resolve_and_undo_do(client: Asyn
         session.add(FileMetadata(file_id=record.id, artist="A", title="T"))
         session.add(AnalysisResult(file_id=record.id, bpm=120.0, analysis_completed_at=datetime.now(UTC)))
     session.add(
-        RenameProposal(id=uuid.uuid4(), file_id=approved.id, proposed_filename="A - T.mp3", proposed_path="A", status=ProposalStatus.APPROVED.value)
+        RenameProposal(
+            id=uuid.uuid4(),
+            file_id=approved.id,
+            proposed_filename="A - T.mp3",
+            proposed_path="A",
+            status=ProposalStatus.APPROVED.value,
+            approved_sha256=approved_content(approved.id, ProposalStatus.APPROVED.value),
+        )
     )
     await mark_execute_capable(session, "test-fileserver")
     await session.commit()
