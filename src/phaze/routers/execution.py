@@ -247,7 +247,7 @@ def _dispatch_scripts() -> DispatchScripts:
     )
 
 
-def _render_dispatch_refused(request: Request) -> HTMLResponse:
+def _render_dispatch_refused(request: Request, *, sent_back: int = 0) -> HTMLResponse:
     """The static "already in progress" alert -- the FALLBACK refusal shape, not the first choice.
 
     phaze-2tsw9: a refused dispatch used to render this straight into ``#apply-execute-response``
@@ -259,7 +259,7 @@ def _render_dispatch_refused(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(
         request=request,
         name="execution/partials/dispatch_in_progress.html",
-        context={"request": request},
+        context={"request": request, "sent_back": sent_back},
     )
 
 
@@ -270,6 +270,7 @@ def _render_dispatch_progress(
     groups: dict[str, list[ExecuteBatchProposalItem]],
     agent_names: dict[str, str],
     skipped_revoked: int,
+    sent_back: int = 0,
 ) -> HTMLResponse:
     """First-render context for progress.html, projected from the dispatch outcome.
 
@@ -285,6 +286,8 @@ def _render_dispatch_progress(
             "request": request,
             "batch_id": str(outcome.batch_id),
             "skipped_revoked": skipped_revoked,
+            # phaze-ys1oo: rows this start sent back to review, said on the card a plain form post also gets.
+            "sent_back": sent_back,
             "total": outcome.total,
             "completed": 0,
             # phaze-kxsb: undispatched proposals (chunks that failed to enqueue) are surfaced as
@@ -396,10 +399,13 @@ async def start_execution(
 
     # 2. Claim + group (revoked agents are not claimed), and count what the revoked filter left behind.
     batch_id = uuid.uuid4()
-    groups = await claim_listed_selection(session, batch_id, selection_version)
-    if groups is None:
+    claim = await claim_listed_selection(session, batch_id, selection_version)
+    if claim is None:
         await session.rollback()
         return await _refuse_unlisted_claim(request, session, listed_total)
+    # phaze-ys1oo: the claim also sent every listed row it could not confirm still has the approved content back to review; that is committed
+    # with the claim below.
+    groups, sent_back = claim.groups, claim.sent_back
     skipped_revoked = await count_revoked_skipped_proposals(session)
 
     # 3. Per-agent display names.
@@ -416,6 +422,11 @@ async def start_execution(
     # dispatch protocol takes no session at all; the only database write after this point is the
     # release callback, which runs in its own short transaction.
     await session.commit()
+    if not groups and sent_back:
+        # phaze-ys1oo: nothing to move, only files sent back to review. The Apply workspace is read again and says how many.
+        if not wants_fragment(request):
+            return HTMLResponse(f"Nothing was moved. Sent back to review: {sent_back} (the approved content could not be confirmed).")
+        return HTMLResponse("", headers={"HX-Location": json.dumps({**_STARTED_LOCATION, "values": {"sent_back": str(sent_back)}})})
 
     async def _release(proposal_ids: frozenset[uuid.UUID]) -> None:
         released = await release_unsent_proposals(session, batch_id, proposal_ids)
@@ -435,15 +446,16 @@ async def start_execution(
         release_unsent=_release,
     )
     if outcome.kind is DispatchOutcomeKind.REFUSED:
-        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
-        return reattached if reattached is not None else _render_dispatch_refused(request)
+        # phaze-ys1oo: the send-back was committed with the claim, so a refused start still says how many went back.
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True, sent_back=sent_back)
+        return reattached if reattached is not None else _render_dispatch_refused(request, sent_back=sent_back)
     if outcome.kind is DispatchOutcomeKind.EMPTY:
         # phaze-jm3z5: a repeat click while a batch runs used to re-select that batch's still-APPROVED
         # rows and be REFUSED by the sentinel, which re-attached to the live card (phaze-2tsw9). Those
         # rows are now EXECUTING, so the repeat claims nothing and lands here instead -- and the empty
         # card would evict the running batch's only sse-connect mount, the exact incident phaze-2tsw9
         # fixed. Re-attach first; the empty card is right only when no batch is running.
-        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True)
+        reattached = await _reattach_active_progress(request, redis_client, session=session, refused=True, sent_back=sent_back)
         if reattached is not None:
             return reattached
 
@@ -453,6 +465,8 @@ async def start_execution(
         values = {"started": str(outcome.batch_id)}
         if skipped_revoked:
             values["skipped_revoked"] = str(skipped_revoked)
+        if sent_back:
+            values["sent_back"] = str(sent_back)
         return HTMLResponse("", headers={"HX-Location": json.dumps({**_STARTED_LOCATION, "values": values})})
 
     # The D-11 dispatch INFO line is NOT emitted here: dispatch logging moved with the protocol
@@ -464,6 +478,7 @@ async def start_execution(
         groups=groups,
         agent_names=agent_names,
         skipped_revoked=skipped_revoked,
+        sent_back=sent_back,
     )
 
 
@@ -676,7 +691,7 @@ async def _batch_card_context(active_batch_id: str, data: dict[str, str], sessio
 
 
 async def _reattach_active_progress(
-    request: Request, redis_client: Redis, *, session: AsyncSession | None = None, refused: bool = False
+    request: Request, redis_client: Redis, *, session: AsyncSession | None = None, refused: bool = False, sent_back: int = 0
 ) -> HTMLResponse | None:
     """Re-render ``progress.html`` for the CURRENTLY RUNNING batch, or ``None`` if there isn't one.
 
@@ -706,7 +721,7 @@ async def _reattach_active_progress(
     return templates.TemplateResponse(
         request=request,
         name="execution/partials/active_batch.html",
-        context={"request": request, "refused": refused, **context},
+        context={"request": request, "refused": refused, "sent_back": sent_back, **context},
     )
 
 

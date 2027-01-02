@@ -3,10 +3,14 @@
    Context (all optional; services/review_changes.attempt_context builds them):
      * last_failure   -- the error of the last failed attempt, for a failed row and for one reviewed again.
      * attempt_notice -- a move phaze can prove (the file is no longer at its recorded path), or one that may have
-                         happened with no record that it finished (look at the destination first). #}
+                         happened with no record that it finished (look at the destination first).
+     * sent_back_note -- phaze-ys1oo: why Execute sent this row back to review instead of moving it. #}
 {% if last_failure is defined and last_failure %}
 <p data-row-last-failure class="mt-2 break-words text-xs text-danger"><span class="font-semibold">The last attempt failed:</span> {{ last_failure }}</p>
 {% endif %}
 {% if attempt_notice is defined and attempt_notice %}
 <p data-row-attempt-notice role="note" class="mt-2 break-words rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">{{ attempt_notice }}</p>
+{% endif %}
+{% if sent_back_note is defined and sent_back_note %}
+<p data-row-sent-back role="note" class="mt-2 break-words rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">{{ sent_back_note }}</p>
 {% endif %}

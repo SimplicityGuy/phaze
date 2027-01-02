@@ -327,7 +327,8 @@ def proposal_reason(proposal: RenameProposal) -> str | None:
 def attempt_context(proposal: RenameProposal, evidence: AttemptEvidence | None) -> dict[str, Any]:
     """What a row says about earlier Execute attempts (phaze-gj5rw): the last error and where the file may already be.
 
-    ``last_failure``: the error, shown apart from "Why". ``attempt_notice``: the sentence about a move phaze can prove,
+    ``last_failure``: the error, shown apart from "Why". ``sent_back_note``: why Execute sent the row back instead of moving
+    it (phaze-ys1oo). ``attempt_notice``: the sentence about a move phaze can prove,
     or one that may have happened with no proof. ``moved_to``: the proven destination of a PENDING row when it is the
     row's own, whose name and folder are then kept (edit refuses them, and the row offers no Edit). ``move_edit``: when
     the proven destination is NOT the row's own, the name and folder Edit is prefilled with on a PENDING row -- the one
@@ -354,7 +355,27 @@ def attempt_context(proposal: RenameProposal, evidence: AttemptEvidence | None) 
         "moved_to": moved_to if pending and not elsewhere else None,
         "move_edit": move_edit,
         "attempt_notice": notice,
+        "sent_back_note": sent_back_note(proposal),
     }
+
+
+SENT_BACK_NOTES: dict[str, str] = {
+    "content_changed": "Not moved: Execute found that this file's content changed after it was approved, so it came back for review.",
+    "approval_unrecorded": "Not moved: phaze has no record of which content of this file was approved, so Execute could not check it"
+    " and sent it back for review.",
+}
+"""What a row Execute sent back says, per ``proposals.sent_back_reason`` (phaze-ys1oo). Approving it again approves the file as it is now."""
+
+
+def sent_back_note(proposal: RenameProposal) -> str | None:
+    """The note of a PENDING row Execute sent back instead of moving it (phaze-ys1oo), else ``None``.
+
+    ``sent_back_reason`` is cleared by the next approval, edit, rejection, undo or new proposal text, so the note goes with it. An
+    unknown reason (a later phaze's, read by this one) still says the row was sent back, without claiming why.
+    """
+    if ProposalStatus(proposal.status) != ProposalStatus.PENDING or proposal.sent_back_reason is None:
+        return None
+    return SENT_BACK_NOTES.get(proposal.sent_back_reason, "Not moved: Execute sent this file back for review.")
 
 
 class EvidenceFact(NamedTuple):

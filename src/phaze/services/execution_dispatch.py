@@ -15,13 +15,16 @@ Exports:
 - :func:`get_approved_dispatch_selection` -- that read, plus the approved rows the dispatch leaves
   unclaimed: a destination that breaks a rule (phaze-1o8sm), an agent that has not reported the
   pre-move claim check (phaze-xxmru, :mod:`phaze.services.agent_capabilities`), or a copy set aside
-  on the Duplicates page (phaze-lolyg); plus the selection's ``version`` (phaze-np6nr): a digest of
+  on the Duplicates page (phaze-lolyg), or a row Execute cannot confirm still has the content that was approved
+  (phaze-ys1oo, :func:`back_to_review_clause`); plus the selection's ``version`` (phaze-np6nr): a digest of
   every row and what the dispatch would do with it, which the Execute confirm dialog posts back.
 - :func:`claim_approved_proposals` -- the SAME population, CLAIMED: one conditional
   ``UPDATE ... RETURNING`` moves it ``approved -> executing`` and stamps
   ``exec_batch_id`` (phaze-jm3z5), grouped exactly like the read above.
 - :func:`claim_listed_selection` -- the claim Execute runs: only when the selection still has the
-  version the operator's dialog listed, checked and claimed in one transaction (phaze-np6nr).
+  version the operator's dialog listed, checked and claimed in one transaction (phaze-np6nr). In that
+  same transaction it sends every listed row whose file changed after the approval back to review
+  (phaze-ys1oo).
 - :func:`release_unsent_proposals` -- the dispatcher withdrawing its own claim on
   rows whose job provably never reached the broker (``executing -> approved``).
 - :func:`list_batch_proposals` -- the proposals a batch has claimed and not yet reported on,
@@ -50,7 +53,7 @@ import hashlib
 import json
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
-from sqlalchemy import ARRAY, CursorResult, String, bindparam, exists, func, select, update
+from sqlalchemy import ARRAY, CursorResult, String, and_, bindparam, case, exists, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.exc import DBAPIError
 import structlog
@@ -70,10 +73,71 @@ if TYPE_CHECKING:
     from datetime import datetime
     import uuid
 
+    from sqlalchemy import ColumnElement
     from sqlalchemy.ext.asyncio import AsyncSession
 
 
 logger = structlog.get_logger(__name__)
+
+
+SentBackReason = Literal["content_changed", "approval_unrecorded"]
+"""Why Execute sends an approved row back to review instead of moving it (phaze-ys1oo), as ``proposals.sent_back_reason`` stores it.
+
+``content_changed``: the file's ``sha256_hash`` is not the one the approval was checked against (a rescan found other bytes).
+``approval_unrecorded``: the row has no ``approved_sha256`` at all, so what was approved is unknown. Migration 108 filled it for
+every row approved or executing at the upgrade, so this is an approval written without it afterwards, e.g. by a controller still
+running the old image during the upgrade. Sending such a row back is the implementer's and dispatcher's rule, not the operator's
+(the operator decided only the rows approved before the upgrade: "Keep the approvals").
+"""
+
+
+def back_to_review_clause() -> ColumnElement[bool]:
+    """An approved row Execute must not move and sends back to review (phaze-ys1oo). The one SQL rule, over ``proposals JOIN files``.
+
+    Every reader that decides what Execute sends uses it: the selection (:func:`get_approved_dispatch_selection`), the claim's
+    UPDATE, the send-back, the ready count and Summary's unsendable-agents count, so none of them can disagree.
+    """
+    return or_(RenameProposal.approved_sha256.is_(None), RenameProposal.approved_sha256 != FileRecord.sha256_hash)
+
+
+def sent_back_reason_expr() -> ColumnElement[str | None]:
+    """The :data:`SentBackReason` of a row :func:`back_to_review_clause` matches, else NULL. Same predicates, same order."""
+    return case(
+        (RenameProposal.approved_sha256.is_(None), literal("approval_unrecorded")),
+        (RenameProposal.approved_sha256 != FileRecord.sha256_hash, literal("content_changed")),
+        else_=None,
+    )
+
+
+HeldReason = Literal["pending_sibling", "newer_sibling"]
+"""Why a row :func:`back_to_review_clause` matches cannot go back to review with this click, and stays approved (phaze-ys1oo).
+
+A file holds at most one pending proposal (``uq_proposals_file_id_pending``). ``pending_sibling``: the file already has one.
+``newer_sibling``: a newer approved proposal of the same file (``created_at``, then ``id``) goes back with this click. Neither
+row moves; the operator decides the other proposal first. Sending it back would break the index, so the send-back never tries.
+"""
+
+
+def held_reason_expr() -> ColumnElement[str | None]:
+    """The :data:`HeldReason` of a row :func:`back_to_review_clause` matches that cannot go back now, else NULL.
+
+    The newer sibling counts only while it would go back itself (the same clause over its own approved hash and the file's hash,
+    which both rows share). A sibling approved for the current content moves instead, and leaves this row free to go back.
+    """
+    pending = RenameProposal.__table__.alias("held_pending_sibling")
+    newer = RenameProposal.__table__.alias("held_newer_sibling")
+    has_pending = exists().where(pending.c.file_id == RenameProposal.file_id, pending.c.status == ProposalStatus.PENDING.value)
+    has_newer_going_back = exists().where(
+        newer.c.file_id == RenameProposal.file_id,
+        newer.c.status == ProposalStatus.APPROVED.value,
+        tuple_(newer.c.created_at, newer.c.id) > tuple_(RenameProposal.created_at, RenameProposal.id),
+        or_(newer.c.approved_sha256.is_(None), newer.c.approved_sha256 != FileRecord.sha256_hash),
+    )
+    return case(
+        (and_(back_to_review_clause(), has_pending), literal("pending_sibling")),
+        (and_(back_to_review_clause(), has_newer_going_back), literal("newer_sibling")),
+        else_=None,
+    )
 
 
 _CHUNK_SIZE = 500
@@ -122,8 +186,11 @@ class DispatchSelection(NamedTuple):
     because the destination breaks a name or folder rule, with the rules broken (phaze-1o8sm).
     ``awaiting_upgrade`` counts, per agent, the rows it would leave unclaimed because that agent has not
     reported the pre-move claim check (phaze-xxmru). ``set_aside`` is every row it would leave unclaimed
-    because its copy was set aside on the Duplicates page (phaze-lolyg). Each row is in exactly one of
-    the four; :func:`_row_outcome` decides which.
+    because its copy was set aside on the Duplicates page (phaze-lolyg). ``back_to_review`` is every row Execute
+    cannot confirm still has the approved content, with its :data:`SentBackReason` (phaze-ys1oo): never moved, and
+    sent back to review by the click that runs this selection (:func:`claim_listed_selection`). ``held`` is every such row
+    that cannot go back with this click, with its :data:`HeldReason`: never moved, never sent back, and named in the dialog.
+    Each row is in exactly one of the six; :func:`_row_outcome` decides which.
     ``version`` is the digest of all of it (:func:`_selection_version`, phaze-np6nr): the Execute
     confirm dialog posts it back, and :func:`claim_listed_selection` claims only while it still holds.
 
@@ -134,10 +201,12 @@ class DispatchSelection(NamedTuple):
     invalid: list[tuple[ExecuteBatchProposalItem, tuple[DestinationViolation, ...]]]
     awaiting_upgrade: dict[str, int]
     set_aside: list[ExecuteBatchProposalItem]
+    back_to_review: list[tuple[ExecuteBatchProposalItem, SentBackReason]]
+    held: list[tuple[ExecuteBatchProposalItem, HeldReason]]
     version: str
 
 
-RowOutcome = Literal["claim", "invalid", "awaiting_upgrade", "set_aside"]
+RowOutcome = Literal["claim", "invalid", "awaiting_upgrade", "set_aside", "back_to_review", "held"]
 """What the next dispatch does with one approved row. :func:`_row_outcome` is the one place that decides it.
 
 phaze-np6nr: the outcome is part of each row's entry in the selection ``version``, so a row that moves
@@ -147,31 +216,55 @@ here, its branch in :func:`_row_outcome`, and its :class:`DispatchSelection` fie
 ``tests/review/services/test_execute_selection_version.py`` fails while a field has no tag.
 """
 
-OUTCOME_FIELDS: dict[str, RowOutcome] = {"groups": "claim", "invalid": "invalid", "awaiting_upgrade": "awaiting_upgrade", "set_aside": "set_aside"}
+OUTCOME_FIELDS: dict[str, RowOutcome] = {
+    "groups": "claim",
+    "invalid": "invalid",
+    "awaiting_upgrade": "awaiting_upgrade",
+    "set_aside": "set_aside",
+    "back_to_review": "back_to_review",
+    "held": "held",
+}
 """Each :class:`DispatchSelection` outcome field and the tag its rows carry in the version."""
 
 
 class _RowOutcome(NamedTuple):
     tag: RowOutcome
     violations: tuple[DestinationViolation, ...]
+    # phaze-ys1oo: the :data:`SentBackReason` of a ``back_to_review`` row or the :data:`HeldReason` of a ``held`` one, empty for
+    # every other outcome. Part of the version.
+    reason: str = ""
 
 
-def _row_outcome(row: _DispatchRow, *, set_aside: bool = False, capable: Collection[str] | None = None) -> _RowOutcome:
+def _row_outcome(
+    row: _DispatchRow,
+    *,
+    set_aside: bool = False,
+    sent_back_reason: str | None = None,
+    held_reason: str | None = None,
+    capable: Collection[str] | None = None,
+) -> _RowOutcome:
     """What the next dispatch does with ``row``: claim it, or leave it unclaimed and why. The single classifier.
 
     The claim's own predicates, in the order the preflight reports them: a set-aside copy (phaze-lolyg) first,
-    then an agent that has not reported the claim check (phaze-xxmru), then a destination that breaks a rule.
-    ``capable=None`` treats every agent as capable.
+    then a row Execute cannot confirm still has the approved content (phaze-ys1oo, :func:`sent_back_reason_expr`), then an
+    agent that has not reported the claim check (phaze-xxmru), then a destination that breaks a rule.
+    That row comes before the agent and the rules because it goes back to review whatever they say: the approval it would
+    move under is not known to be about this content. Such a row that cannot go back with this click (:func:`held_reason_expr`)
+    is ``held`` instead. ``capable=None`` treats every agent as capable.
     """
     if set_aside:
         return _RowOutcome("set_aside", ())
+    if sent_back_reason and held_reason:
+        return _RowOutcome("held", (), held_reason)
+    if sent_back_reason:
+        return _RowOutcome("back_to_review", (), sent_back_reason)
     if capable is not None and row.agent_id not in capable:
         return _RowOutcome("awaiting_upgrade", ())
     violations = _row_violations(row)
     return _RowOutcome("invalid" if violations else "claim", violations)
 
 
-_VERSION_SCHEME = b"phaze-np6nr/1\n"
+_VERSION_SCHEME = b"phaze-ys1oo/2\n"
 """Prefix of every selection version, so a change to what a version covers can never equal an old one."""
 
 
@@ -191,6 +284,7 @@ def _selection_version(entries: Iterable[tuple[_RowOutcome, _DispatchRow, dateti
     for outcome, row, updated_at, scan_roots in entries:
         entry = [
             outcome.tag,
+            outcome.reason,
             str(row.proposal_id),
             updated_at.isoformat(),
             str(row.file_id),
@@ -239,6 +333,9 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
             Agent.scan_roots,
             # phaze-lolyg: the claim's own predicate (``~dedup_resolved_clause()``), read for the preflight.
             dedup_resolved_clause().label("set_aside"),
+            # phaze-ys1oo: the claim's own predicate too (``~back_to_review_clause()``), with its reason.
+            sent_back_reason_expr().label("sent_back_reason"),
+            held_reason_expr().label("held_reason"),
         )
         .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
@@ -258,10 +355,15 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
             row.updated_at,
             row.scan_roots or [],
             bool(row.set_aside),
+            row.sent_back_reason,
+            row.held_reason,
         )
         for row in result.all()
     ]
-    classified = [(_row_outcome(row, set_aside=marked, capable=capable), row, updated_at, scan_roots) for row, updated_at, scan_roots, marked in read]
+    classified = [
+        (_row_outcome(row, set_aside=marked, sent_back_reason=reason, held_reason=held, capable=capable), row, updated_at, scan_roots)
+        for row, updated_at, scan_roots, marked, reason, held in read
+    ]
     awaiting_upgrade: dict[str, int] = defaultdict(int)
     for outcome, row, _at, _roots in classified:
         if outcome.tag == "awaiting_upgrade":
@@ -271,6 +373,10 @@ async def get_approved_dispatch_selection(session: AsyncSession, *, lock: bool =
         invalid=[(_wire_item(row), outcome.violations) for outcome, row, _at, _roots in classified if outcome.tag == "invalid"],
         awaiting_upgrade=dict(awaiting_upgrade),
         set_aside=[_wire_item(row) for outcome, row, _at, _roots in classified if outcome.tag == "set_aside"],
+        back_to_review=[
+            (_wire_item(row), cast("SentBackReason", outcome.reason)) for outcome, row, _at, _roots in classified if outcome.tag == "back_to_review"
+        ],
+        held=[(_wire_item(row), cast("HeldReason", outcome.reason)) for outcome, row, _at, _roots in classified if outcome.tag == "held"],
         version=_selection_version(classified),
     )
 
@@ -320,7 +426,8 @@ async def read_ready_candidates(session: AsyncSession) -> ReadyCandidates:
         .select_from(RenameProposal)
         .join(FileRecord, RenameProposal.file_id == FileRecord.id)
         .join(Agent, FileRecord.agent_id == Agent.id)
-        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause())
+        # phaze-ys1oo: a row Execute sends back to review is never sent to an agent, so it is not ready.
+        .where(RenameProposal.status == ProposalStatus.APPROVED, Agent.revoked_at.is_(None), ~dedup_resolved_clause(), ~back_to_review_clause())
     )
     return ReadyCandidates([(a, f, p, c) for a, f, p, c in (await session.execute(stmt)).all()], capable)
 
@@ -454,6 +561,9 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
     (:func:`~phaze.services.agent_capabilities.execute_capable_agent_ids`) is left APPROVED and unclaimed
     too. Such an agent runs an image that would move a released or re-reviewed proposal's file, or its
     execute lane has stopped beating; the Execute preflight names it from the same predicate.
+
+    phaze-ys1oo: a row Execute cannot confirm still has the approved content (:func:`back_to_review_clause`) is left
+    unclaimed as well; :func:`claim_listed_selection` sends it back to review in the same transaction.
     """
     capable = await execute_capable_agent_ids(session)
     invalid = await _invalid_approved_ids(session)
@@ -470,6 +580,9 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
             # phaze-lolyg: a copy set aside on the Duplicates page is never claimed. It is a predicate of
             # this UPDATE, so a copy set aside after the reads above is still left APPROVED and unclaimed.
             ~dedup_resolved_clause(),
+            # phaze-ys1oo: nor a row whose approved content is not the file's, judged against the files row this UPDATE
+            # reads (a new snapshot), so a rescan committed after the reads above is still refused.
+            ~back_to_review_clause(),
         )
         .values(status=ProposalStatus.EXECUTING.value, exec_batch_id=batch_id, exec_started_at=None, updated_at=func.now())
         .returning(
@@ -501,12 +614,20 @@ async def claim_approved_proposals(session: AsyncSession, batch_id: uuid.UUID) -
 
 
 _LOCK_CONFLICT_SQLSTATES = frozenset({"40P01", "40001"})
+# phaze-ys1oo: a pending proposal committed after the send-back's sibling check breaks uq_proposals_file_id_pending. It is refused
+# like a lost lock, but only from the send-back: from anywhere else in the claim it is a defect and still raises.
+_SEND_BACK_REFUSAL_SQLSTATES = _LOCK_CONFLICT_SQLSTATES | {"23505"}
 """deadlock_detected and serialization_failure: Postgres aborted this side of a lock conflict, and nothing it did survives."""
 
 
-async def claim_listed_selection(
-    session: AsyncSession, batch_id: uuid.UUID, listed_version: str | None
-) -> dict[str, list[ExecuteBatchProposalItem]] | None:
+class ListedClaim(NamedTuple):
+    """What :func:`claim_listed_selection` did: the claimed groups, and how many listed rows it sent back to review."""
+
+    groups: dict[str, list[ExecuteBatchProposalItem]]
+    sent_back: int = 0
+
+
+async def claim_listed_selection(session: AsyncSession, batch_id: uuid.UUID, listed_version: str | None) -> ListedClaim | None:
     """Claim the approved rows for ``batch_id`` only if they are exactly the ones the operator was shown. Does NOT commit.
 
     phaze-np6nr: the Execute confirm dialog lists the selection as it was when the page was rendered, and
@@ -515,7 +636,7 @@ async def claim_listed_selection(
     moved (or did not) without the dialog having said so. Returns the claimed groups, or ``None`` when
     the selection is no longer the listed one; on ``None`` the caller ROLLS BACK, and nothing was claimed.
 
-    One transaction, READ COMMITTED, three steps:
+    One transaction, READ COMMITTED, four steps:
 
     1. Read the selection ``FOR UPDATE OF proposals`` and compare its version with ``listed_version``.
        Every listed row is now locked by this transaction. A concurrent undo, edit or reject of one either
@@ -526,32 +647,106 @@ async def claim_listed_selection(
     3. The claimed groups must equal the selection's, item for item. A row approved after step 1's
        snapshot is not locked by it, but the UPDATE's later snapshot claims it, so this differs and the
        click is refused; a row whose agent was revoked between the steps drops out of the claim, likewise.
+       So does a row whose file a rescan changed between the steps: the claim's UPDATE reads the new hash,
+       leaves the row, and the groups differ (phaze-ys1oo).
+    4. phaze-ys1oo: every row the dialog listed as going back to review (``back_to_review``) goes back to
+       review (:func:`_send_back_to_review`), and exactly those: if the send-back does fewer (a file's hash changed back after
+       the read), nothing is claimed, so what the dialog said and what the click did always agree. ``held`` rows are never
+       sent. Those rows are already locked by step 1, so it takes no new ROW lock; but setting a row pending inserts into
+       ``uq_proposals_file_id_pending``, which waits for any uncommitted transaction that inserted a pending proposal for the
+       same file (``store_proposals``) and then fails with 23505 if that one commits. It is written only after step 3 passed,
+       and the caller commits it with the claim or rolls both back.
 
     So the claim takes the listed rows and nothing else, or nothing. Residual, by design: a row approved
     between steps 1 and 2 whose destination breaks a rule changes neither list's claimed rows and is not
     refused. Approval already refuses such a row, and it would not move anyway.
 
     Postgres may abort this transaction to break a deadlock with a concurrent bulk approve that locks
-    rows in another order (``40P01``) or on a serialization failure (``40001``); that answers ``None``
-    as well, so the operator is shown the current list instead of an error.
+    rows in another order (``40P01``), on a serialization failure (``40001``), or when a pending proposal committed during
+    the send-back breaks the one-pending-per-file index (``23505``, phaze-ys1oo); that answers ``None`` as well, so the operator is shown the current list instead of an error.
     """
     if not listed_version:
         return None
+    step = "claim"
     try:
         selection = await get_approved_dispatch_selection(session, lock=True)
         if selection.version != listed_version:
             return None
         groups = await claim_approved_proposals(session, batch_id)
+        if groups != selection.groups:
+            logger.warning("dispatch: the approved rows changed between the listed check and the claim; nothing was claimed", batch_id=str(batch_id))
+            return None
+        step = "send-back"
+        sent_back = await _send_back_to_review(session, batch_id, [item.proposal_id for item, _reason in selection.back_to_review])
+        if sent_back != len(selection.back_to_review):
+            logger.warning(
+                "dispatch: fewer rows went back to review than were listed; nothing was claimed",
+                batch_id=str(batch_id),
+                listed=len(selection.back_to_review),
+                sent_back=sent_back,
+            )
+            return None
     except DBAPIError as exc:
         sqlstate = getattr(exc.orig, "sqlstate", None)
-        if sqlstate not in _LOCK_CONFLICT_SQLSTATES:
+        refusable = _SEND_BACK_REFUSAL_SQLSTATES if step == "send-back" else _LOCK_CONFLICT_SQLSTATES
+        if sqlstate not in refusable:
             raise
-        logger.warning("dispatch: the listed claim lost a lock conflict; nothing was claimed", batch_id=str(batch_id), sqlstate=sqlstate)
+        logger.warning("dispatch: the listed claim lost a race with another writer; nothing was claimed", batch_id=str(batch_id), sqlstate=sqlstate)
         return None
-    if groups != selection.groups:
-        logger.warning("dispatch: the approved rows changed between the listed check and the claim; nothing was claimed", batch_id=str(batch_id))
-        return None
-    return groups
+    return ListedClaim(groups, sent_back)
+
+
+async def _send_back_to_review(session: AsyncSession, batch_id: uuid.UUID, proposal_ids: list[uuid.UUID]) -> int:
+    """Send the listed approved rows Execute cannot confirm back to review (phaze-ys1oo). Does NOT commit.
+
+    ``approved -> pending`` is the Undo edge of :data:`~phaze.models.proposal.TRANSITIONS`. ``sent_back_reason`` is written from
+    :func:`sent_back_reason_expr` in this same statement (a SET reads the row as it was, so before ``approved_sha256`` is
+    cleared), so the review row states the reason that held when it was sent back. ``approved_sha256`` is cleared, so the next
+    approval stores the content it is for; ``updated_at`` moves (``clock_timestamp``, as review again does), so every token
+    minted for the old row is refused. The WHERE repeats the status and :func:`back_to_review_clause` against the files row as
+    this statement reads it. A file holds at most one pending proposal (``uq_proposals_file_id_pending``). The selection already
+    lists a row that cannot go back as ``held`` (:func:`held_reason_expr`) and never passes it here; the same two guards stay
+    in this WHERE for the race: a row whose file has a pending proposal, or whose newer approved sibling is listed too, is left
+    approved, counted short, and the claim refused. A pending row committed after this statement's check raises 23505, which
+    :func:`claim_listed_selection` turns into a refused click.
+    """
+    if not proposal_ids:
+        return 0
+    ids = bindparam("back_to_review_ids", value=proposal_ids, type_=ARRAY(PGUUID(as_uuid=True)))
+    sibling = RenameProposal.__table__.alias("pending_sibling")
+    no_pending_sibling = ~exists().where(sibling.c.file_id == RenameProposal.file_id, sibling.c.status == ProposalStatus.PENDING.value)
+    newer = RenameProposal.__table__.alias("newer_listed")
+    no_newer_listed = ~exists().where(
+        newer.c.id == func.any(ids),
+        newer.c.file_id == RenameProposal.file_id,
+        newer.c.status == ProposalStatus.APPROVED.value,
+        tuple_(newer.c.created_at, newer.c.id) > tuple_(RenameProposal.created_at, RenameProposal.id),
+    )
+    result = await session.execute(
+        update(RenameProposal)
+        .where(
+            RenameProposal.id == func.any(ids),
+            RenameProposal.file_id == FileRecord.id,
+            RenameProposal.status == ProposalStatus.APPROVED.value,
+            back_to_review_clause(),
+            no_pending_sibling,
+            no_newer_listed,
+        )
+        .values(
+            status=ProposalStatus.PENDING.value, approved_sha256=None, sent_back_reason=sent_back_reason_expr(), updated_at=func.clock_timestamp()
+        )
+        .returning(RenameProposal.id)
+    )
+    sent = set(result.scalars().all())
+    kept = [str(proposal_id) for proposal_id in proposal_ids if proposal_id not in sent]
+    logger.info("dispatch: sent back to review, the approved content could not be confirmed", batch_id=str(batch_id), count=len(sent))
+    if kept:
+        logger.warning(
+            "dispatch: a row could not go back to review; its file has a pending or a newer approved proposal",
+            batch_id=str(batch_id),
+            proposal_ids=kept,
+        )
+    return len(sent)
 
 
 JUST_CLAIMED_SECONDS = 60

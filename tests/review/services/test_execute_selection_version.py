@@ -15,14 +15,20 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, get_args
+from unittest.mock import AsyncMock
 import uuid
 
+from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from phaze.database import get_session
+from phaze.main import create_app
 from phaze.models.agent import Agent
 from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
@@ -39,12 +45,16 @@ from phaze.services.execution_dispatch import (
 )
 from phaze.services.proposal_queries import bulk_approve_selected_with_tokens, bulk_undo_approved
 from tests._execute_capability import execute_capable_status
+from tests._queue_fakes import install_fake_queues
+from tests._same_origin import SAME_ORIGIN_HEADERS
+from tests.review.routers.test_execution_claim import redis_client  # noqa: F401  (fixture)
 from tests.review.services.test_proposal_queries import _review_token_for
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    import redis.asyncio as redis_async
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 
@@ -171,6 +181,17 @@ async def test_the_version_moves_with_every_listed_value_and_only_with_them(sess
     file.sha256_hash = "0" * 64
     await session.flush()
     await changed("a new file hash")
+    # phaze-ys1oo: the row now goes back to review. A second new hash keeps its outcome and reason, so only the hash value moves.
+    file.sha256_hash = "1" * 64
+    await session.flush()
+    await changed("another new hash of a row already going back")
+    session.add(RenameProposal(id=uuid.uuid4(), file_id=file.id, proposed_filename="Waiting.mp3", confidence=0.9))
+    await session.flush()
+    await changed("a pending proposal that holds a row going back")
+    # Approved again for its current content: the row moves, so the checks below run on a row that will move.
+    proposal.approved_sha256 = "1" * 64
+    await session.flush()
+    await changed("a row approved again for its new content")
     agent.scan_roots = ["/archive"]
     await session.flush()
     await changed("a changed scan root")
@@ -214,9 +235,11 @@ async def test_a_listed_claim_with_the_current_version_claims_exactly_the_select
     selection = await get_approved_dispatch_selection(session)
 
     batch_id = uuid.uuid4()
-    groups = await claim_listed_selection(session, batch_id, selection.version)
+    claim = await claim_listed_selection(session, batch_id, selection.version)
 
-    assert groups == selection.groups
+    assert claim is not None
+    assert claim.groups == selection.groups
+    assert claim.sent_back == 0
     claimed = (await session.execute(select(RenameProposal.id).where(RenameProposal.exec_batch_id == batch_id))).scalars().all()
     assert sorted(claimed) == sorted(item.proposal_id for items in selection.groups.values() for item in items)
 
@@ -421,3 +444,162 @@ async def test_a_start_that_loses_a_deadlock_answers_none_and_claims_nothing(com
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         assert await _statuses(observer, listed) == dict.fromkeys(listed, (ProposalStatus.APPROVED.value, None))
+
+
+# phaze-ys1oo: the send-back's races, each on real connections.
+
+
+async def _file_of(session: AsyncSession, proposal_id: uuid.UUID) -> uuid.UUID:
+    return (await session.execute(select(RenameProposal.file_id).where(RenameProposal.id == proposal_id))).scalar_one()
+
+
+async def _rehash(factory: async_sessionmaker[AsyncSession], proposal_id: uuid.UUID, sha256: str) -> None:
+    async with factory() as rescan:
+        await rescan.execute(update(FileRecord).where(FileRecord.id == await _file_of(rescan, proposal_id)).values(sha256_hash=sha256))
+        await rescan.commit()
+
+
+async def test_a_rescan_committed_between_the_locked_read_and_the_claim_refuses_everything(
+    committed: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session B writes a new hash for a listed row's file after A's locked read (which locks proposals, not files) and before
+    A's UPDATE. The UPDATE reads ``files`` in a new snapshot, leaves the row out, and A claims and sends back nothing."""
+    (already, racing), _ = await _seed_committed(committed, approved=2)
+    await _rehash(committed, already, "d" * 64)
+    async with committed() as reader:
+        selection = await get_approved_dispatch_selection(reader)
+    assert [item.proposal_id for item, _reason in selection.back_to_review] == [already]
+    assert [item.proposal_id for items in selection.groups.values() for item in items] == [racing]
+
+    real_claim = execution_dispatch.claim_approved_proposals
+
+    async def rescan_then_claim(session: AsyncSession, batch_id: uuid.UUID) -> object:
+        await _rehash(committed, racing, "e" * 64)
+        return await real_claim(session, batch_id)
+
+    monkeypatch.setattr(execution_dispatch, "claim_approved_proposals", rescan_then_claim)
+    async with committed() as start:
+        assert await claim_listed_selection(start, uuid.uuid4(), selection.version) is None
+        await start.rollback()
+
+    async with committed() as observer:
+        assert await _statuses(observer, [already, racing]) == dict.fromkeys([already, racing], (ProposalStatus.APPROVED.value, None))
+
+
+async def test_a_pending_proposal_committed_during_the_send_back_refuses_the_click_and_changes_nothing(
+    committed: async_sessionmaker[AsyncSession],
+) -> None:
+    """B inserts a pending proposal for the file of a row A sends back, and has not committed when A reads, so A lists the row as
+    going back. A's send-back waits on B's entry in ``uq_proposals_file_id_pending``; B commits; A gets a REAL 23505 and the
+    click is refused: nothing claimed, nothing sent back."""
+    (changed, fine), _ = await _seed_committed(committed, approved=2)
+    await _rehash(committed, changed, "d" * 64)
+    task = None
+    async with committed() as start, committed() as inserter, committed() as observer:
+        try:
+            sibling = RenameProposal(
+                id=uuid.uuid4(), file_id=await _file_of(inserter, changed), proposed_filename="Other.mp3", proposed_path="Other", confidence=0.9
+            )
+            inserter.add(sibling)
+            await inserter.flush()
+            selection = await get_approved_dispatch_selection(observer)
+            await observer.rollback()
+            assert [item.proposal_id for item, _reason in selection.back_to_review] == [changed], "B's pending row is not visible yet"
+            start_pid = (await start.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+            task = asyncio.create_task(claim_listed_selection(start, uuid.uuid4(), selection.version))
+            await _waits_on_a_lock(observer, start_pid)
+            await inserter.commit()
+            assert await asyncio.wait_for(task, 5) is None
+            await start.rollback()
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert await _statuses(observer, [changed, fine]) == dict.fromkeys([changed, fine], (ProposalStatus.APPROVED.value, None))
+        assert (await observer.get(RenameProposal, sibling.id)) is not None, "B's proposal stands"
+
+
+async def test_a_pending_proposal_committed_before_the_send_back_reads_leaves_the_row_and_refuses_the_click(
+    committed: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B commits a pending proposal for a listed row's file after A's locked read and before A's send-back. The send-back's guard
+    sees it (a new snapshot) and leaves the row approved, so fewer rows go back than the dialog listed, and A claims nothing."""
+    (changed, fine), _ = await _seed_committed(committed, approved=2)
+    await _rehash(committed, changed, "d" * 64)
+    async with committed() as reader:
+        selection = await get_approved_dispatch_selection(reader)
+    assert [item.proposal_id for item, _reason in selection.back_to_review] == [changed]
+
+    real_claim = execution_dispatch.claim_approved_proposals
+
+    async def propose_then_claim(session: AsyncSession, batch_id: uuid.UUID) -> object:
+        async with committed() as other:
+            other.add(RenameProposal(id=uuid.uuid4(), file_id=await _file_of(other, changed), proposed_filename="Other.mp3", confidence=0.9))
+            await other.commit()
+        return await real_claim(session, batch_id)
+
+    monkeypatch.setattr(execution_dispatch, "claim_approved_proposals", propose_then_claim)
+    async with committed() as start:
+        assert await claim_listed_selection(start, uuid.uuid4(), selection.version) is None
+        await start.rollback()
+
+    async with committed() as observer:
+        assert await _statuses(observer, [changed, fine]) == dict.fromkeys([changed, fine], (ProposalStatus.APPROVED.value, None))
+
+
+async def test_a_partial_send_back_through_the_route_is_rolled_back_whole(
+    committed: async_sessionmaker[AsyncSession],
+    redis_client: redis_async.Redis,  # noqa: F811  (the imported fixture)
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two rows are listed to go back. After A's locked read, B commits a pending proposal for the second one's file, so the
+    send-back returns one of two. The route refuses the click and rolls back: the first row is not left pending, nothing is
+    claimed, both keep their approved hash and have no reason. One row would move, so a kept claim would read "started"."""
+    (first, second, moving), _ = await _seed_committed(committed, approved=3)
+    async with committed() as reader:
+        approved = dict((await reader.execute(select(RenameProposal.id, RenameProposal.approved_sha256))).tuples().all())
+    await _rehash(committed, first, "d" * 64)
+    await _rehash(committed, second, "e" * 64)
+    async with committed() as reader:
+        selection = await get_approved_dispatch_selection(reader)
+    assert sorted(item.proposal_id for item, _reason in selection.back_to_review) == sorted([first, second])
+
+    real_claim = execution_dispatch.claim_approved_proposals
+
+    async def propose_then_claim(session: AsyncSession, batch_id: uuid.UUID) -> object:
+        async with committed() as other:
+            other.add(RenameProposal(id=uuid.uuid4(), file_id=await _file_of(other, second), proposed_filename="Other.mp3", confidence=0.9))
+            await other.commit()
+        return await real_claim(session, batch_id)
+
+    monkeypatch.setattr(execution_dispatch, "claim_approved_proposals", propose_then_claim)
+    app = create_app()
+    async with committed() as request_session:
+        app.dependency_overrides[get_session] = lambda: request_session
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=SAME_ORIGIN_HEADERS) as client:
+            install_fake_queues(client)
+            enqueue = AsyncMock(return_value=None)
+            app.state.task_router = SimpleNamespace(enqueue_for_agent=enqueue)
+            app.state.redis = redis_client
+            response = await client.post(
+                "/execution/start", data={"selection_version": selection.version, "listed_total": "1"}, headers={"HX-Request": "true"}
+            )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(response.headers["HX-Location"])["values"]["execute_refused"] == "changed"
+    assert enqueue.await_count == 0
+    async with committed() as observer:
+        rows = (
+            await observer.execute(
+                select(
+                    RenameProposal.id,
+                    RenameProposal.status,
+                    RenameProposal.approved_sha256,
+                    RenameProposal.sent_back_reason,
+                    RenameProposal.exec_batch_id,
+                ).where(RenameProposal.id.in_([first, second, moving]))
+            )
+        ).all()
+    assert {row.id: (row.status, row.approved_sha256, row.sent_back_reason, row.exec_batch_id) for row in rows} == {
+        proposal_id: (ProposalStatus.APPROVED.value, approved[proposal_id], None, None) for proposal_id in (first, second, moving)
+    }

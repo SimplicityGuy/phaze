@@ -64,15 +64,22 @@
             disabled
             aria-describedby="apply-blocked-reason"
             {% endif %}
+            {# phaze-ys1oo: with only rows to send back, the button says that, and its accessible name starts with its visible text. #}
+            {% if preflight.total or not preflight.skipped_back %}
             aria-label="Review and execute {{ preflight.total | thousands }} approved operation{{ '' if preflight.total == 1 else 's' }}"
             class="{{ _apply_btn }}">EXECUTE APPROVED</button>
+            {% else %}
+            aria-label="Send {{ preflight.skipped_back | thousands }} back to review"
+            class="{{ _apply_btn }}">SEND {{ preflight.skipped_back | thousands }} BACK TO REVIEW</button>
+            {% endif %}
 {% endset %}
 {% call ws.workspace(title=page_name('apply'), subcount=subcount, actions=actions) %}
     {# Dispatch response lands here (progress.html · collision_block.html · dispatch_in_progress.html);
        empty:hidden until it fires. #}
     {# NOTE the sink must stay byte-empty when no batch runs (whitespace defeats empty:hidden). phaze-4hhli (review R1 F2): a batch already in flight is rendered here on page load, the same card a
-       refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch. #}
-    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, skipped_revoked = skipped_revoked, started_at = active_batch.started_at, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, stopped_reason = active_batch.stopped_reason, job_notes = active_batch.job_notes, reattached = not started_now %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
+       refused POST /execution/start answers with, so the page never reads "nothing to execute" over a running batch.
+       phaze-ys1oo: sent_back = 0, because this page says it in its own alert ("Sent back to review"), once. #}
+    <div id="apply-execute-response" class="px-6 pt-4 empty:hidden">{% if active_batch %}{% with refused = false, sent_back = 0, skipped_revoked = skipped_revoked, started_at = active_batch.started_at, batch_proposals = active_batch.batch_proposals, batch_proposals_total = active_batch.batch_proposals_total, batch_id = active_batch.batch_id, total = active_batch.total, completed = active_batch.completed, failed = active_batch.failed, subjobs_expected = active_batch.subjobs_expected, agents = active_batch.agents, sort = active_batch.sort, status = active_batch.status, stopped_reason = active_batch.stopped_reason, job_notes = active_batch.job_notes, reattached = not started_now %}{% include "execution/partials/active_batch.html" %}{% endwith %}{% endif %}</div>
 
     {% if batch_running %}
     <p id="apply-batch-running-reason" data-batch-running-reason class="px-6 pt-2 text-xs text-muted">Execute is off while this batch runs. It comes back on by itself when the batch ends.</p>
@@ -104,6 +111,15 @@
             id="apply-execute-refused") }}
         {% else %}
         {% set _was = execute_refused.was %}
+        {% if _was == 0 and preflight.total == 0 %}
+        {# phaze-ys1oo: a list with no move (only files to send back) changed; no move count to compare. It asks for a press only
+           while the button is on (with only held rows left it is off, and the blocked reason says why). #}
+        {{ ui.actionable_alert(
+            title="The list changed",
+            message="The list changed after it was shown. Nothing was moved and nothing was sent back to review. Check the list below" ~ (" and press the button again." if preflight.can_execute else "."),
+            tone="attention",
+            id="apply-execute-refused") }}
+        {% else %}
         {% if _was is none %}{% set _counts = "" %}{% elif _was == preflight.total %}{% set _counts = " The number is the same, " ~ (preflight.total | thousands) ~ ", but some of the moves changed." %}{% else %}{% set _counts = " Was " ~ (_was | thousands) ~ ", now " ~ (preflight.total | thousands) ~ "." %}{% endif %}
         {{ ui.actionable_alert(
             title="The list changed",
@@ -111,6 +127,20 @@
             tone="attention",
             id="apply-execute-refused") }}
         {% endif %}
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {# phaze-ys1oo: what the last Execute sent back to review. A count from the address, for display only. #}
+    {% if sent_back %}
+    <div class="px-6 pt-4">
+        {{ ui.actionable_alert(
+            title="Sent back to review",
+            message=(sent_back | count_noun("file")) ~ " went back to review instead of moving: Execute could not confirm "
+                    ~ ("it still has" if sent_back == 1 else "they still have") ~ " the content that was approved. "
+                    ~ ("It is" if sent_back == 1 else "They are") ~ " waiting in Needs review; each row says why.",
+            tone="attention",
+            id="apply-sent-back") }}
     </div>
     {% endif %}
 
@@ -314,17 +344,26 @@
     </div>
 
     {% if preflight.can_execute and not batch_running %}
+    {# phaze-ys1oo: files Execute cannot confirm still have the approved content are not moved; this click sends them back to review,
+       and the dialog says so, with each file's reason, before the click. With nothing else to move, the click does only that, and the
+       dialog is worded for it. #}
+    {% set _back = preflight.skipped_back %}
+    {% set _back_sentence = (" " ~ (_back | count_noun("approved file")) ~ " will go back to review instead of moving; the list below says why."
+        if _back else "") %}
+    {% set _untouched = preflight.untouched_total %}
     {% call ui.confirmation(
         id="apply-confirm",
-        title="Execute " ~ (preflight.total | thousands) ~ " approved operation" ~ ("" if preflight.total == 1 else "s") ~ "?",
-        message="Files are copied to their proposed destination, verified, then the original is deleted. Originals survive until"
-                ~ " verification succeeds, and every operation is written to the audit log. "
-                ~ (" " ~ (preflight.excluded_total | thousands) ~ ("+" if preflight.excluded_total_at_least else "")
-                ~ " approved operation" ~ ("" if preflight.excluded_total == 1 else "s")
-                ~ " listed above " ~ ("is" if preflight.excluded_total == 1 else "are") ~ " excluded and will not be touched." if preflight.excluded_total else ""),
+        title=("Execute " ~ (preflight.total | thousands) ~ " approved operation" ~ ("" if preflight.total == 1 else "s") ~ "?") if preflight.total
+              else ("Send " ~ (_back | count_noun("approved file")) ~ " back to review?"),
+        message=("Files are copied to their proposed destination, verified, then the original is deleted. Originals survive until"
+                ~ " verification succeeds, and every operation is written to the audit log. " if preflight.total else "Nothing is moved.")
+                ~ _back_sentence
+                ~ (" " ~ (_untouched | thousands) ~ ("+" if preflight.excluded_total_at_least else "")
+                ~ " approved operation" ~ ("" if _untouched == 1 else "s")
+                ~ " listed above " ~ ("is" if _untouched == 1 else "are") ~ " excluded and will not be touched." if _untouched else ""),
         action="/execution/start",
         target="#apply-execute-response",
-        confirm_label="Execute " ~ (preflight.total | thousands),
+        confirm_label=("Execute " ~ (preflight.total | thousands)) if preflight.total else ("Send " ~ (_back | thousands) ~ " back to review"),
         cancel_label="Cancel",
         tone="attention",
         size="wide",
@@ -333,8 +372,11 @@
            list or nothing. Nothing re-renders this dialog except a full workspace render, which re-renders the list with it. #}
         {# phaze-1o8sm: the files the dispatch will move, from the SAME selection the claim uses. #}
         {# phaze-kpvij (review R3 F5): after a move the old path exists only in Postgres (docs/runbook.md), so the dialog says to back it up first. #}
+        {% if preflight.total %}
         <p data-execute-backup class="mt-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-warn dark:border-amber-700 dark:bg-amber-950"><span class="font-semibold">Back up first:</span> run <code class="font-mono">just backup-db</code>. After the move, the old paths are kept only in the database.</p>
+        {% endif %}
         <div data-execute-file-list class="mt-3">
+            {% if preflight.total %}
             <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">Will move{% if preflight.files_more %} — first {{ preflight.files | length }} of {{ preflight.total | thousands }}{% endif %}:</p>
             <ul data-execute-file-scroll class="relative mt-1 max-h-[40dvh] space-y-1.5 overflow-y-auto text-[11px]">
                 {% for f in preflight.files %}
@@ -345,6 +387,36 @@
                 {% endfor %}
             </ul>
             {% if preflight.files_more %}<p data-execute-files-more class="mt-1 text-xs text-muted">and {{ preflight.files_more | thousands }} more not listed. <a href="/s/rename?status=approved" hx-get="/s/rename?status=approved" hx-target="#stage-workspace" hx-swap="innerHTML" hx-push-url="true" data-execute-approved-link class="text-link underline underline-offset-2">See all of them in the Approved tab</a></p>{% endif %}
+            {% endif %}
+            {% if _back %}
+            <div data-execute-back-to-review class="mt-3">
+                <p class="text-xs font-semibold text-warn">Will not move, goes back to review: {{ _back | count_noun("approved file") }}.</p>
+                <ul class="relative mt-1 max-h-32 space-y-1.5 overflow-y-auto text-[11px]">
+                    {% for f in preflight.back_files %}
+                    <li data-execute-back-file class="rounded-md bg-gray-50 px-2 py-1 dark:bg-phaze-bg">
+                        <span class="block break-all font-mono text-gray-700 dark:text-gray-300">{{ f.source_path }}</span>
+                        <span class="block text-muted">{{ f.reason }}</span>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% if _back > preflight.back_files | length %}<p class="mt-1 text-xs text-muted">and {{ (_back - (preflight.back_files | length)) | thousands }} more not listed.</p>{% endif %}
+            </div>
+            {% endif %}
+            {% if preflight.skipped_held %}
+            {# phaze-ys1oo: rows that cannot go back yet (another proposal of the file is waiting). Not moved, not sent back. #}
+            <div data-execute-held class="mt-3">
+                <p class="text-xs font-semibold text-warn">Will not move, stays approved: {{ preflight.skipped_held | count_noun("approved file") }} waiting for another proposal of the same file.</p>
+                <ul class="relative mt-1 max-h-32 space-y-1.5 overflow-y-auto text-[11px]">
+                    {% for f in preflight.held_files %}
+                    <li data-execute-held-file class="rounded-md bg-gray-50 px-2 py-1 dark:bg-phaze-bg">
+                        <span class="block break-all font-mono text-gray-700 dark:text-gray-300">{{ f.source_path }}</span>
+                        <span class="block text-muted">{{ f.reason }}</span>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% if preflight.skipped_held > preflight.held_files | length %}<p class="mt-1 text-xs text-muted">and {{ (preflight.skipped_held - (preflight.held_files | length)) | thousands }} more not listed.</p>{% endif %}
+            </div>
+            {% endif %}
             {% if preflight.skipped_invalid %}
             <div data-execute-skipped class="mt-3">
                 <p class="text-xs font-semibold text-danger">Will not move: {{ preflight.skipped_invalid | thousands }} approved operation{{ '' if preflight.skipped_invalid == 1 else 's' }} with a destination that breaks the name or folder rules.</p>

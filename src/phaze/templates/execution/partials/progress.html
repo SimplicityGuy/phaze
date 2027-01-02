@@ -14,6 +14,7 @@
 
    Context contract (POST /execution/start template-response):
      - batch_id (str): parent UUID
+     - sent_back (int, optional, phaze-ys1oo): how many listed files this start sent back to review
      - skipped_revoked (int): count of approved-proposal rows filtered by
        Agent.revoked_at IS NOT NULL (D-09 step 2). Drives the orange banner.
      - revoked_agents (list[dict]): optional per-revoked-agent breakdown for
@@ -66,6 +67,8 @@
         {% endif %}
     </div>
     {% endif %}
+    {# phaze-ys1oo: a refused start's card (active_batch.html) says it in its own alert, so it is said once. #}
+    {% if not (refused is defined and refused) %}{% include "execution/partials/_sent_back_note.html" %}{% endif %}
 
     {% if not agents %}
     {# Empty-state copy when no agents survived the revoked filter. UI-SPEC copywriting row. #}

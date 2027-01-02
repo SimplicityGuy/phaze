@@ -901,6 +901,8 @@ async def _apply_stage_context(request: Request, session: AsyncSession) -> dict[
         "started_now": started_now,
         "skipped_revoked": _small_count_param(request, "skipped_revoked") if started_now else 0,
         "execute_refused": _execute_refused_notice(request),
+        # phaze-ys1oo: how many files the last Execute sent back to review instead of moving them (display only).
+        "sent_back": _small_count_param(request, "sent_back"),
         "cancel_result": _cancel_result_notice(request),
     }
 

@@ -263,10 +263,10 @@ object a model declares, and a test proves that an undeclared index, column or t
 the check. Alembic does not compare partial-index predicates, so a second test compares every
 index definition against a `create_all` schema.
 
-### Post-baseline chain (040-107)
+### Post-baseline chain (040-108)
 
-`alembic/versions/` holds **69** files: the `039` baseline plus a linear chain to the current
-head, **`107`**.
+`alembic/versions/` holds **70** files: the `039` baseline plus a linear chain to the current
+head, **`108`**.
 
 | Rev | Change |
 |-----|--------|
@@ -337,7 +337,8 @@ head, **`107`**.
 | `104` | Create `cue_write_log` (one row per CUE generate click; `file_id` FK to `files`, CHECKed status and outcome columns, `uq_cue_write_log_one_queued_per_file` partial unique index on `file_id WHERE status = 'queued'`); a new table, so it starts empty and existing tables are untouched |
 | `105` | Add nullable `proposals.exec_started_at`, stamped by the agent's pre-move claim check when it lets a row's move begin; cancelling an Execute batch returns only rows where it is `NULL` to `approved`. Rows already `executing` at upgrade are backfilled as started (their claims were never recorded, so unknown reads as started and cancel leaves them to report); every other row is `NULL`. No index (readers filter by `exec_batch_id` first) |
 | `106` | Add `ix_files_agent_id_current_path` on `files (agent_id, current_path)`, built `CONCURRENTLY` with the INVALID-leftover self-heal: the agent file upsert looks up every posted path against the rows' current paths, so a scan or watcher event at a moved file's new path updates that file instead of inserting it again. Deliberately not unique: rows sharing a current path can already exist, and must be counted and cleaned up before a constraint is considered |
-| `107` | Set `NOT NULL` on `discogs_links.created_at` / `updated_at` and `tag_write_log.created_at` / `updated_at` / `written_at`, which the models have always declared required. No backfill: the upgrade counts the NULLs in all five columns first and, if any exist, stops before changing anything, naming each table, column and count. Takes an `ACCESS EXCLUSIVE` lock on each table for one scan — **head** |
+| `107` | Set `NOT NULL` on `discogs_links.created_at` / `updated_at` and `tag_write_log.created_at` / `updated_at` / `written_at`, which the models have always declared required. No backfill: the upgrade counts the NULLs in all five columns first and, if any exist, stops before changing anything, naming each table, column and count. Takes an `ACCESS EXCLUSIVE` lock on each table for one scan |
+| `108` | Add nullable `proposals.approved_sha256` (`VARCHAR(64)`, the file hash an approval was checked against) and `proposals.sent_back_reason` (`VARCHAR(32)`, why Execute sent a row back to review instead of moving it). Backfill: every `approved` or `executing` row gets its file's current `sha256_hash`, so approvals made before the upgrade stand; a rescan between such an approval and the upgrade is not detected. Catalog-only DDL plus one UPDATE of those rows. See `docs/design/0008-changes-review-approval-boundary.md` — **head** |
 
 **Seven migrations in this chain (`048`, `050`, `058`, `081`, `097`, `103`, `106`) build an index `CREATE INDEX
 CONCURRENTLY` on an autocommit connection rather than an ordinary `op.create_index`; each shares
