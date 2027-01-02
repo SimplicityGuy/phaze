@@ -98,7 +98,7 @@ EXPIRED: Final[str] = "This list was opened more than 30 minutes ago, so nothing
 OTHER_FOLDER: Final[str] = "This list is for another folder, so nothing was approved. Open the folder again."
 NO_FOLDER: Final[str] = "No folder was named, so nothing was listed. Reload the list and try again."
 LOCK_CONFLICT: Final[str] = "Another change to these files happened at the same moment, so nothing was approved. Press Approve again."
-_LOCK_CONFLICT_SQLSTATES: Final[frozenset[str]] = frozenset({"40P01", "40001"})
+LOCK_CONFLICT_SQLSTATES: Final[frozenset[str]] = frozenset({"40P01", "40001"})
 """deadlock_detected and serialization_failure: Postgres aborted this side of a lock conflict, and nothing it did survives."""
 
 
@@ -177,18 +177,21 @@ class FolderApprovalResult:
     added: list[str]
     listed: int
     already: int = 0
+    approved_changed: list[str] = field(default_factory=list)
     collides: list[str] = field(default_factory=list)
     set_aside: list[str] = field(default_factory=list)
     added_left_out: int = 0
 
     @property
     def accounted(self) -> int:
-        return len(self.approved) + self.already + len(self.changed) + len(self.collides) + len(self.set_aside) + self.gone
+        return (
+            len(self.approved) + self.already + len(self.approved_changed) + len(self.changed) + len(self.collides) + len(self.set_aside) + self.gone
+        )
 
     @property
     def complete(self) -> bool:
         """Nothing listed or added was left unapproved: the result sentence may then go away by itself."""
-        return not (self.changed or self.collides or self.set_aside or self.added or self.added_left_out or self.gone)
+        return not (self.changed or self.approved_changed or self.collides or self.set_aside or self.added or self.added_left_out or self.gone)
 
 
 def _version(proposal: RenameProposal) -> int:
@@ -380,14 +383,14 @@ async def approve_folder(session: AsyncSession, manifest: Manifest) -> FolderApp
     that is the one rule this action does not apply (operator decision 2026-12-27, epic phaze-68agn, quoted in
     docs/design/0008-changes-review-approval-boundary.md).
 
-    A lock conflict Postgres breaks by aborting this side (:data:`_LOCK_CONFLICT_SQLSTATES`) rolls everything back and
+    A lock conflict Postgres breaks by aborting this side (:data:`LOCK_CONFLICT_SQLSTATES`) rolls everything back and
     is refused with :data:`LOCK_CONFLICT`, a 409: nothing was approved, and pressing Approve again is safe.
     """
     try:
         result = await _approve_listed(session, manifest)
     except DBAPIError as exc:
         sqlstate = getattr(exc.orig, "sqlstate", None)
-        if sqlstate not in _LOCK_CONFLICT_SQLSTATES:
+        if sqlstate not in LOCK_CONFLICT_SQLSTATES:
             raise
         await session.rollback()
         logger.warning("folder approval: lost a lock conflict; nothing was approved", sqlstate=sqlstate, listed=len(manifest.rows))
@@ -440,6 +443,10 @@ async def _approve_listed(session: AsyncSession, manifest: Manifest) -> FolderAp
             # A second press of the same Approve, or the row was approved on its own, or it was approved as listed and is already moving or
             # moved (executing, executed): nothing to do, and it is NOT a change after the list was seen.
             result.already += 1
+        elif not as_listed and proposal.status in _APPROVED_AS_LISTED:
+            # Approved already, and what the list showed is no longer true: the proposal was edited and approved in another tab, or its
+            # file changed since. Nothing is changed here and it is never reported as "not approved": it is approved (phaze-ys1oo).
+            result.approved_changed.append(name)
         elif not as_listed or proposal.status != ProposalStatus.PENDING.value or _version(proposal) != version:
             result.changed.append(name)
         elif set_aside:
@@ -529,6 +536,11 @@ def folder_result_sentence(result: FolderApprovalResult, folder: str) -> str:
     parts = [f"Approved {_files(len(result.approved))} in {folder}."]
     if result.already:
         parts.append(f"{result.already} listed {'file was' if result.already == 1 else 'files were'} already approved.")
+    if result.approved_changed:
+        parts.append(
+            "Already approved, but the proposal or its file changed after you saw the list, and nothing was changed here. "
+            f"Check it on the Approved tab (or Moving or moved): {_names(result.approved_changed)}."
+        )
     if result.changed:
         parts.append(f"Not approved, because they changed after you saw the list: {_names(result.changed)}.")
     if result.collides:

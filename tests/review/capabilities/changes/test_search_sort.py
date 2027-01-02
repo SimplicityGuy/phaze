@@ -648,6 +648,14 @@ async def test_a_row_edited_by_another_session_after_the_read_is_refused_by_the_
         return await real_collisions(session)
 
     monkeypatch.setattr(proposal_queries, "get_review_collision_ids", edit_then_collisions)
+
+    # phaze-qo9bp: the approval now locks its rows first, so another session's edit waits for it and this window cannot open (that
+    # is what test_content_change_refusal pins). This test holds the LAST line of defence -- the UPDATE's own version and search
+    # predicates -- so the lock is switched off here to reach a write that a concurrent edit got in front of.
+    async def _no_lock(_session: AsyncSession, _proposal_ids: object) -> None:
+        return None
+
+    monkeypatch.setattr(proposal_queries, "lock_proposals", _no_lock)
     async with committed() as writer:
         applied = await bulk_approve_selected_with_tokens(writer, tokens, threshold=0.9, search="coachella")
 
