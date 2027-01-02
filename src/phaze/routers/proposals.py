@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.templating import Jinja2Templates
 from pydantic import StringConstraints
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -41,6 +41,8 @@ from phaze.services.destination_validation import (
     validate_proposed_path,
 )
 from phaze.services.folder_approval import (
+    LOCK_CONFLICT,
+    LOCK_CONFLICT_SQLSTATES,
     MANIFEST_MAX_LENGTH,
     FolderApprovalRefused,
     approve_folder,
@@ -53,6 +55,7 @@ from phaze.services.folder_approval import (
 )
 from phaze.services.proposal_queries import (
     CLEAR_FIELD,
+    ProposalContentChangedError,
     ProposalEditRefusedError,
     ProposalPendingConflictError,
     ProposalReviewToken,
@@ -62,10 +65,12 @@ from phaze.services.proposal_queries import (
     bulk_approve_selected_with_tokens,
     bulk_undo_approved,
     bulk_update_status,
+    count_content_changed,
     count_pending_above_confidence,
     get_proposal_with_file,
     preview_bulk_approval_page,
     proposal_review_digest,
+    require_content_as_shown,
     update_proposal_fields,
     update_proposal_status,
 )
@@ -109,7 +114,7 @@ _PAST_TENSE = {"approve": "approved", "reject": "rejected"}
 ProposalReviewTokenWire = Annotated[str, StringConstraints(max_length=256)]
 
 
-def _bulk_toast(action: str, *, requested: int, applied: int) -> str:
+def _bulk_toast(action: str, *, requested: int, applied: int, content_changed: int = 0) -> str:
     """Phrase the bulk result so it reports REAL transitions, never selection size (phaze-uu17).
 
     ``requested`` is how many well-formed ids the browser sent; ``applied`` is the UPDATE's rowcount
@@ -124,7 +129,13 @@ def _bulk_toast(action: str, *, requested: int, applied: int) -> str:
     """
     verb = _PAST_TENSE[action]
     skipped = requested - applied
-    return f"{applied} {verb}, {skipped} skipped." + (" Skipped proposals remain unchanged; reload for individual review." if skipped else "")
+    # Counted over the skipped rows whose file changed, whatever else also kept them out (a collision, say): so it says "in N of them", not "N were skipped because".
+    why = (
+        f" In {content_changed} of them the file's content or name changed after {'it was' if content_changed == 1 else 'they were'} shown."
+        if content_changed
+        else ""
+    )
+    return f"{applied} {verb}, {skipped} skipped.{why}" + (" Skipped proposals remain unchanged; reload for individual review." if skipped else "")
 
 
 async def _guarded_status_update(
@@ -555,12 +566,22 @@ async def approve_proposal(
     if repeat is not None:
         # An APPROVED row is a no-op ONLY for the content the operator reviewed: the digest the Approve button carried must equal the current one.
         # Status alone does not prove that (another tab can undo, edit and approve again). No digest, or a different one, is refused.
-        if not content_digest or content_digest != proposal_review_digest(repeat):
+        if not content_digest:
+            # Nothing was sent to compare, so nothing is claimed about what changed.
             raise HTTPException(
-                status_code=409, detail="This proposal changed since you reviewed it. Reload this row to see its current name before approving."
+                status_code=409, detail="This proposal is already approved. Nothing was changed. Reload this row to see its current state."
+            )
+        if content_digest != proposal_review_digest(repeat):
+            # The row IS approved: never say "not approved" about it. What changed is its name, or its file's content or name (phaze-ys1oo owns the status).
+            raise HTTPException(
+                status_code=409,
+                detail="This proposal is already approved, but it changed since you reviewed it (its name, or its file's content or name). "
+                "Nothing was changed. Reload this row to see its current state.",
             )
         row_id_prefix, facet = _row_target(request, proposal_id)
         return await _diff_row_response(request, session, repeat, row_id_prefix, facet, row_state="approved", threshold=threshold)
+    if not content_digest:
+        raise HTTPException(status_code=400, detail="A reviewed proposal version is required")
     if str(proposal_id) in await get_review_collision_ids(session):
         raise HTTPException(status_code=409, detail="Destination collides with another pending or approved proposal")
     # phaze-vecbf (operator decision "Block at approve", 2026-12-14, epic phaze-9sftf): a stored row that breaks a name or folder
@@ -574,6 +595,15 @@ async def approve_proposal(
     violations = validate_proposed_destination(filename, path, source_name_of(current_path))
     if violations:
         raise HTTPException(status_code=409, detail=f"Cannot approve: {describe_violations(violations)} Edit the proposal first.")
+    # phaze-qo9bp: the file's content must still be what the page showed; checked under the row lock, in the transaction the UPDATE commits.
+    try:
+        await require_content_as_shown(session, proposal_id, parsed_updated_at, content_digest)
+    except ProposalContentChangedError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This file's content or name changed after this proposal was shown, so it was not approved. Reload this row to see it as it is now.",
+        ) from exc
     proposal = await _guarded_status_update(
         session,
         proposal_id,
@@ -1025,7 +1055,14 @@ async def _transition_selected_proposals(
     own UPDATE's WHERE, so neither approves nor rejects a row that does not match it at the moment of the write.
     """
     if action == "approve_eligible":
-        approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100, search=search)
+        try:
+            approved = await bulk_approve_selected_with_tokens(session, reviewed, threshold=threshold / 100, search=search)
+        except DBAPIError as exc:
+            # A lock conflict Postgres broke by aborting this side: the whole transaction rolls back, as for a folder approval.
+            if getattr(exc.orig, "sqlstate", None) not in LOCK_CONFLICT_SQLSTATES:
+                raise
+            await session.rollback()
+            raise HTTPException(status_code=409, detail=LOCK_CONFLICT) from exc
         return len(approved), "approve", approved
     return await bulk_update_status(session, uuids, ProposalStatus.REJECTED, allowed_from=_APPROVE_REJECT_FROM, search=search), action, []
 
@@ -1080,7 +1117,16 @@ async def bulk_action(
         # who selects 50 rows of which 12 were still pending is told "12 approved · 38 skipped
         # (already actioned)", never "50 approved". Reporting the selection size would be a
         # confident lie about an irreplaceable archive, which is the failure that bead names.
-        "changes_toast": _bulk_toast(toast_action, requested=len(uuids), applied=count),
+        "changes_toast": _bulk_toast(
+            toast_action,
+            requested=len(uuids),
+            applied=count,
+            content_changed=(
+                await count_content_changed(session, reviewed, exclude={token.proposal_id for token in undo_tokens})
+                if toast_action == "approve" and len(uuids) > count
+                else 0
+            ),
+        ),
         "bulk_undo_tokens": [f"{token.proposal_id}|{token.updated_at.isoformat()}|{token.content_digest}" for token in undo_tokens],
     }
     return templates.TemplateResponse(

@@ -18,6 +18,7 @@ from phaze.models.proposal import ProposalStatus, RenameProposal
 from phaze.routers.proposals import _diff_facet_fields, _parse_bulk_selection
 from phaze.services.analysis_timeline import BpmSpark, bpm_spark
 from phaze.services.proposal_queries import proposal_review_digest
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -149,7 +150,7 @@ async def test_approve_proposal(client: AsyncClient, session: AsyncSession) -> N
     mutation route now has ONE response shape, the shared ``_diff_row.html``.
     """
     proposal = await create_test_proposal(session)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "stats-bar" not in response.text
@@ -229,7 +230,7 @@ async def test_repeat_approve_of_content_another_tab_changed_is_still_refused(cl
 @pytest.mark.asyncio
 async def test_repeat_approve_of_an_executing_proposal_is_still_refused(client: AsyncClient, session: AsyncSession) -> None:
     proposal = await create_test_proposal(session, status=ProposalStatus.EXECUTING)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
     assert response.status_code == 409
 
 
@@ -265,7 +266,9 @@ async def test_edit_with_an_empty_filename_is_one_plain_400_not_a_validation_lis
 async def test_approve_not_found(client: AsyncClient) -> None:
     """PATCH /proposals/{random_uuid}/approve returns 404."""
     random_id = uuid.uuid4()
-    response = await client.patch(f"/proposals/{random_id}/approve", data={"expected_updated_at": "2026-01-01T00:00:00+00:00"})
+    response = await client.patch(
+        f"/proposals/{random_id}/approve", data={"expected_updated_at": "2026-01-01T00:00:00+00:00", "content_digest": "0" * 64}
+    )
     assert response.status_code == 404
 
 
@@ -287,6 +290,7 @@ async def test_approve_proposal_stale_token_refused(client: AsyncClient, session
     """
     proposal = await create_test_proposal(session, proposed_filename="Artist - Track A.mp3")
     stale_token = proposal.updated_at.isoformat()
+    shown_digest = proposal_review_digest(proposal)
 
     # Simulate the concurrent store_proposals upsert: same id, same PENDING status, new content and
     # a bumped updated_at -- exactly the TOCTOU window the render-time token is meant to catch.
@@ -302,7 +306,7 @@ async def test_approve_proposal_stale_token_refused(client: AsyncClient, session
     await session.refresh(proposal)
     assert proposal.updated_at.isoformat() != stale_token
 
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": stale_token})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": stale_token, "content_digest": shown_digest})
     assert response.status_code == 409
 
     refetched = await session.get(RenameProposal, proposal.id)
@@ -315,9 +319,8 @@ async def test_approve_proposal_stale_token_refused(client: AsyncClient, session
 async def test_approve_proposal_current_token_succeeds(client: AsyncClient, session: AsyncSession) -> None:
     """A token matching the row's live updated_at (the non-race path) approves normally."""
     proposal = await create_test_proposal(session)
-    token = proposal.updated_at.isoformat()
 
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": token})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
     assert response.status_code == 200
 
     updated = await session.get(RenameProposal, proposal.id)
@@ -862,7 +865,7 @@ def test_diff_facet_fields_path_facet() -> None:
 async def test_approve_terminal_executed_returns_409(client: AsyncClient, session: AsyncSession) -> None:
     """An EXECUTED proposal cannot be flipped back to APPROVED via the review UI (phaze-uu17)."""
     proposal = await create_test_proposal(session, status=ProposalStatus.EXECUTED)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
     assert response.status_code == 409
 
     updated = await session.get(RenameProposal, proposal.id)
@@ -949,7 +952,7 @@ async def test_approve_from_v7_workspace_returns_diff_row(client: AsyncClient, s
     proposal = await create_test_proposal(session)
     response = await client.patch(
         f"/proposals/{proposal.id}/approve",
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
         headers={"HX-Request": "true", "HX-Target": f"rename-row-{proposal.id}"},
     )
     assert response.status_code == 200
@@ -1079,7 +1082,7 @@ async def test_approve_without_hx_target_returns_the_shared_diff_row(client: Asy
     host chain reachable.
     """
     proposal = await create_test_proposal(session)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
     assert response.status_code == 200
     assert "stats-bar" not in response.text
     assert f'id="rename-row-{proposal.id}"' in response.text
@@ -1152,7 +1155,7 @@ async def test_no_response_marks_a_diff_row_as_an_out_of_band_swap(client: Async
 
     response = await client.patch(
         f"/proposals/{proposal.id}/approve",
-        data={"expected_updated_at": proposal.updated_at.isoformat()},
+        data=await reviewed_form(session, proposal),
         headers={"HX-Request": "true", "HX-Target": f"rename-row-{proposal.id}"},
     )
 

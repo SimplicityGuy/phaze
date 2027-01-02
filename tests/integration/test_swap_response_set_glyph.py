@@ -32,6 +32,7 @@ from phaze.routers.tags import _encode_tag_review_token, _get_accepted_discogs_l
 from phaze.services.tag_comparison import _tag_review_payload
 from phaze.services.tag_proposal import compute_proposed_tags
 from tests._queue_fakes import install_fake_queues
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -144,11 +145,11 @@ async def test_approve_swap_carries_the_glyph(client: AsyncClient, session: Asyn
     with_profile = await _make_proposal(session, with_profile=True)
     without_profile = await _make_proposal(session, with_profile=False)
 
-    resp = await client.patch(f"/proposals/{with_profile.id}/approve", data={"expected_updated_at": with_profile.updated_at.isoformat()})
+    resp = await client.patch(f"/proposals/{with_profile.id}/approve", data=await reviewed_form(session, with_profile))
     assert resp.status_code == 200
     _assert_has_glyph(resp.text)
 
-    resp = await client.patch(f"/proposals/{without_profile.id}/approve", data={"expected_updated_at": without_profile.updated_at.isoformat()})
+    resp = await client.patch(f"/proposals/{without_profile.id}/approve", data=await reviewed_form(session, without_profile))
     assert resp.status_code == 200
     _assert_no_glyph(resp.text)
 

@@ -30,7 +30,7 @@ from phaze.services.stage_status import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
     import datetime as datetime_mod
     import uuid as uuid_mod
 
@@ -233,18 +233,153 @@ class ProposalReviewToken:
     content_digest: str
 
 
-def proposal_review_digest(proposal: RenameProposal) -> str:
-    """Digest every displayed/authorized filename and destination value."""
+def review_digest(
+    *,
+    proposal_id: uuid_mod.UUID,
+    before_filename: str,
+    before_destination: str,
+    proposed_filename: str,
+    proposed_path: str | None,
+    confidence: float | None,
+    file_sha256: str,
+) -> str:
     payload = {
-        "id": str(proposal.id),
-        "before_filename": proposal.file.original_filename,
-        "before_destination": proposal.file.current_path,
-        "proposed_filename": proposal.proposed_filename,
-        "proposed_path": proposal.proposed_path,
-        "confidence": proposal.confidence,
+        "id": str(proposal_id),
+        "before_filename": before_filename,
+        "before_destination": before_destination,
+        "proposed_filename": proposed_filename,
+        "proposed_path": proposed_path,
+        "confidence": confidence,
+        # phaze-qo9bp: the file's content as the page showed it. An in-place rescan rewrites this and never touches the proposal row,
+        # so without it neither `updated_at` nor the digest noticed. The hash only, not the size: an unchanged hash stays approvable.
+        "file_sha256": file_sha256,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def proposal_review_digest(proposal: RenameProposal) -> str:
+    """Digest every displayed/authorized filename and destination value, and the content hash of the file they are for."""
+    return review_digest(
+        proposal_id=proposal.id,
+        before_filename=proposal.file.original_filename,
+        before_destination=proposal.file.current_path,
+        proposed_filename=proposal.proposed_filename,
+        proposed_path=proposal.proposed_path,
+        confidence=proposal.confidence,
+        file_sha256=proposal.file.sha256_hash,
+    )
+
+
+class ProposalContentChangedError(Exception):
+    """The file behind a proposal changed after the proposal was shown (phaze-qo9bp); nothing was written."""
+
+
+async def lock_proposals(session: AsyncSession, proposal_ids: Iterable[uuid_mod.UUID]) -> None:
+    """Lock the still-PENDING proposal rows ``FOR UPDATE`` in id order, selecting no entity (phaze-qo9bp).
+
+    Only pending rows: Execute's claim locks APPROVED rows in its own order (agent, created_at, id), so a bulk approval resubmitted
+    from a stale tab that named approved rows and locked them in id order could deadlock with a claim. A row that is not pending
+    cannot be approved here anyway, and the write re-checks its status.
+
+    The lock is the first step of an approval; every read that decides it comes AFTER, as a NEW statement. Under READ COMMITTED a
+    statement that waited on a row lock still reads the OTHER tables from the snapshot it took before it waited, so a rescan that
+    committed during the wait is invisible to it; a statement started after the lock sees it. No ``files`` lock is taken: the PATCH
+    that reports an execution locks a proposal and then only reads its file, and the scan-deletion cascade locks files and then
+    deletes proposals, so a files lock taken after a proposal lock would close a cycle with them. A rescan that commits after the
+    read below is ordered after the approval, as it is for any approval that commits first.
+    """
+    ids = sorted(set(proposal_ids), key=str)
+    if ids:
+        await session.execute(
+            select(RenameProposal.id)
+            .where(RenameProposal.id.in_(ids), RenameProposal.status == ProposalStatus.PENDING.value)
+            .order_by(RenameProposal.id)
+            .with_for_update()
+        )
+
+
+async def count_content_changed(
+    session: AsyncSession, review_tokens: Iterable[ProposalReviewToken], *, exclude: Collection[uuid_mod.UUID] = ()
+) -> int:
+    """How many of the submitted tokens (minus ``exclude``, the rows that WERE approved) name a proposal that was not itself rewritten but whose file's content or name changed since.
+
+    Read as plain columns (no entity), after the approval, to say WHY rows were skipped: a token whose ``updated_at`` still matches
+    the row and whose digest no longer does can only have changed through the file (phaze-qo9bp).
+    """
+    token_by_id = {key: token for key, token in _dedupe_review_tokens(list(review_tokens)).items() if key not in exclude}
+    if not token_by_id:
+        return 0
+    rows = await session.execute(
+        select(
+            RenameProposal.id,
+            RenameProposal.updated_at,
+            RenameProposal.proposed_filename,
+            RenameProposal.proposed_path,
+            RenameProposal.confidence,
+            FileRecord.original_filename,
+            FileRecord.current_path,
+            FileRecord.sha256_hash,
+        )
+        .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+        .where(RenameProposal.id.in_(list(token_by_id)))
+    )
+    changed = 0
+    for row in rows:
+        token = token_by_id[row.id]
+        if row.updated_at != token.updated_at:
+            continue
+        current = review_digest(
+            proposal_id=row.id,
+            before_filename=row.original_filename,
+            before_destination=row.current_path,
+            proposed_filename=row.proposed_filename,
+            proposed_path=row.proposed_path,
+            confidence=row.confidence,
+            file_sha256=row.sha256_hash,
+        )
+        changed += current != token.content_digest
+    return changed
+
+
+async def require_content_as_shown(
+    session: AsyncSession, proposal_id: uuid_mod.UUID, expected_updated_at: datetime_mod.datetime, content_digest: str
+) -> None:
+    """Refuse (:class:`ProposalContentChangedError`) an approval of a file whose content changed since the page showed it.
+
+    Locks the row, then reads the proposal and its file as plain columns in a new statement (no entity, so nothing lands in the
+    identity map to hand the route's later re-select a pre-write status). A missing row or a moved ``updated_at`` is left to the
+    guarded UPDATE, which names those causes; this answers only for a row whose version is the one shown.
+    """
+    await lock_proposals(session, [proposal_id])
+    row = (
+        await session.execute(
+            select(
+                RenameProposal.updated_at,
+                RenameProposal.proposed_filename,
+                RenameProposal.proposed_path,
+                RenameProposal.confidence,
+                FileRecord.original_filename,
+                FileRecord.current_path,
+                FileRecord.sha256_hash,
+            )
+            .join(FileRecord, RenameProposal.file_id == FileRecord.id)
+            .where(RenameProposal.id == proposal_id)
+        )
+    ).one_or_none()
+    if row is None or row.updated_at != expected_updated_at:
+        return
+    current = review_digest(
+        proposal_id=proposal_id,
+        before_filename=row.original_filename,
+        before_destination=row.current_path,
+        proposed_filename=row.proposed_filename,
+        proposed_path=row.proposed_path,
+        confidence=row.confidence,
+        file_sha256=row.sha256_hash,
+    )
+    if current != content_digest:
+        raise ProposalContentChangedError
 
 
 CHANGES_SEARCH_MAX_LENGTH: Final[int] = 200
@@ -640,6 +775,8 @@ async def bulk_approve_selected_with_tokens(
     tokens = list(review_tokens)
     if not tokens:
         return []
+    # phaze-qo9bp: lock first, classify after (a new statement), so a rescan that committed while this waited is seen.
+    await lock_proposals(session, {token.proposal_id for token in tokens})
     reviewed, token_by_id = await _reviewed_bulk_candidates(session, tokens, threshold=threshold, search=search)
     if not reviewed:
         await session.commit()

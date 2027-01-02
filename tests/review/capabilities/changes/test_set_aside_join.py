@@ -36,6 +36,7 @@ from phaze.services.proposal_queries import (
     proposal_review_digest,
 )
 from phaze.services.review_changes import COLLISION_CONFLICT_MESSAGE, group_digest
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -295,6 +296,7 @@ async def test_a_row_action_on_a_copy_set_aside_after_the_page_loaded_answers_tr
     await session.refresh(pending)
     await session.refresh(approved)
     pending_id, pending_file, pending_token = pending.id, pending.file_id, pending.updated_at.isoformat()
+    pending_digest = (await reviewed_form(session, pending_id))["content_digest"]
     approved_id, approved_file, approved_token = approved.id, approved.file_id, approved.updated_at.isoformat()
     loaded = select(RenameProposal).options(selectinload(RenameProposal.file)).where(RenameProposal.id == approved_id)
     approved_digest = proposal_review_digest((await session.execute(loaded.execution_options(populate_existing=True))).scalar_one())
@@ -304,7 +306,11 @@ async def test_a_row_action_on_a_copy_set_aside_after_the_page_loaded_answers_tr
     await _set_aside(session, approved, keeper)
 
     # Approve: refused, and the refusal names the Duplicates page.
-    response = await client.patch(f"/proposals/{pending_id}/approve", data={"expected_updated_at": pending_token}, headers=_row_headers(pending_id))
+    response = await client.patch(
+        f"/proposals/{pending_id}/approve",
+        data={"expected_updated_at": pending_token, "content_digest": pending_digest},
+        headers=_row_headers(pending_id),
+    )
     assert response.status_code == 409
     assert "set aside on the Duplicates page" in response.text
     assert (await _stored(session, pending_id))[0] == ProposalStatus.PENDING.value

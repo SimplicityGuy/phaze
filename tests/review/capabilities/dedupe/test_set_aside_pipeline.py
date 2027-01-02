@@ -126,8 +126,10 @@ async def _token(session: AsyncSession, proposal_id: uuid.UUID) -> ProposalRevie
 
 async def _approve(client: AsyncClient, session: AsyncSession, proposal_id: uuid.UUID) -> Any:
     """PATCH approve with the reviewed version the row's Approve button round-trips."""
-    rendered = (await _row(session, proposal_id)).updated_at
-    return await client.patch(f"/proposals/{proposal_id}/approve", data={"expected_updated_at": rendered.isoformat()})
+    token = await _token(session, proposal_id)
+    return await client.patch(
+        f"/proposals/{proposal_id}/approve", data={"expected_updated_at": token.updated_at.isoformat(), "content_digest": token.content_digest}
+    )
 
 
 def _proposable(batches: list[list[str]]) -> set[str]:
@@ -202,10 +204,11 @@ async def test_single_approve_refuses_a_copy_set_aside_after_the_page_rendered(
     """Acceptance 2 (single approve), 3 and 4. The page's token is read first, then another session sets the copy aside."""
     keeper, copy = await _copies(session, make_file)
     keeper_p, copy_p = await _proposal(session, keeper), await _proposal(session, copy)
-    rendered = (await _row(session, copy_p)).updated_at  # what the Approve button round-trips
+    rendered_token = await _token(session, copy_p)  # what the Approve button round-trips
+    shown = {"expected_updated_at": rendered_token.updated_at.isoformat(), "content_digest": rendered_token.content_digest}
 
     states = await _set_aside(verify, keeper)
-    refused = await client.patch(f"/proposals/{copy_p}/approve", data={"expected_updated_at": rendered.isoformat()})
+    refused = await client.patch(f"/proposals/{copy_p}/approve", data=shown)
     assert refused.status_code == 409
     assert "set aside on the Duplicates page" in refused.text
     assert (await _row(session, copy_p)).status == ProposalStatus.PENDING.value  # kept, not rejected
@@ -214,7 +217,7 @@ async def test_single_approve_refuses_a_copy_set_aside_after_the_page_rendered(
     assert (await _row(session, keeper_p)).status == ProposalStatus.APPROVED.value
 
     await _undo(verify, states)
-    approved = await client.patch(f"/proposals/{copy_p}/approve", data={"expected_updated_at": rendered.isoformat()})
+    approved = await client.patch(f"/proposals/{copy_p}/approve", data=shown)
     assert approved.status_code == 200, approved.text
     assert (await _row(session, copy_p)).status == ProposalStatus.APPROVED.value
 

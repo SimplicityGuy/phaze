@@ -11,12 +11,14 @@ second press after a lost answer writes nothing twice.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from phaze.models.file import FileRecord
 from phaze.models.proposal import ProposalStatus, RenameProposal
 from tests.browser.conftest import BROWSER_OPERATOR_PASSWORD
 from tests.browser.helpers import confirm_bulk_approval, open_bulk_panel, open_shell, swap_settles
@@ -125,6 +127,27 @@ async def test_a_real_409_says_the_row_changed_and_offers_its_current_state(page
     await row.get_by_role("button", name=RELOAD, exact=True).click()
     await row.locator('[data-diff-side="after"]').filter(has_text="After.mp3").wait_for()
     assert await page.locator("[role=alert]:visible").count() == 0
+
+
+async def test_a_content_change_after_the_page_refuses_the_approval_and_the_reloaded_row_approves(page: Page, seed: Seeder) -> None:
+    """phaze-qo9bp: the file was rescanned with new content after the row was drawn; APPROVE is refused, Reload this row, APPROVE works."""
+    proposal = await seed.proposal(filename="rescanned.mp3", proposed_filename="Proposed.mp3")
+    proposal_id, file_id = proposal.id, proposal.file_id
+    await open_shell(page, "/s/rename?status=all")
+    row = page.locator(f"#rename-row-{proposal_id}")
+    # An in-place rescan rewrote the file's hash after this page was drawn; the proposal row itself was not written.
+    await seed.session.execute(update(FileRecord).where(FileRecord.id == file_id).values(sha256_hash="e" * 64, file_size=2_000_000))
+    await seed.session.commit()
+    await _press_approve(row)
+    said = await _one_alert_with(page, row, "content or name changed after this proposal was shown")
+    assert "Reload this row" in said
+    assert await _status(seed, proposal_id) == ProposalStatus.PENDING.value
+    await row.get_by_role("button", name=RELOAD, exact=True).click()
+    await row.locator("[data-row-action-error]").wait_for(state="hidden")  # the reload answered: the row was swapped for its current state
+    assert await page.locator("[role=alert]:visible").count() == 0
+    await _press_approve(row)
+    await row.get_by_role("button", name="UNDO", exact=True).wait_for(state="visible")
+    assert await _status(seed, proposal_id) == ProposalStatus.APPROVED.value
 
 
 async def test_an_expired_login_goes_to_the_login_page_and_comes_back_to_the_same_list(
@@ -339,20 +362,33 @@ async def test_a_bulk_request_has_a_long_time_limit_and_a_timeout_reads_as_not_k
     )
     await page.get_by_role("checkbox", name="Select bulk-slow.mp3", exact=True).check()
     held: list[Any] = []
+    arrived = asyncio.Event()
     is_bulk = lambda url: urlsplit(url).path == "/proposals/bulk"  # noqa: E731
-    await page.route(is_bulk, lambda route: held.append(route))
+
+    async def hold(route: Any) -> None:
+        held.append(route)
+        arrived.set()
+
+    await page.route(is_bulk, hold)
     await page.get_by_role("button", name="Reject selected pending", exact=True).click()
     await page.wait_for_function("window.__bulkTimeouts.includes(120000)")
-    # Shorten the limit the way htmx's own setting would, so the timeout itself can be seen without a two-minute wait.
+    # htmx:beforeRequest fires before the route handler runs: wait for the request to be HELD before aborting it.
+    await asyncio.wait_for(arrived.wait(), timeout=15)
+    box = page.locator("[data-action-failure]")
     for route in held:
         await route.abort()
-    await page.unroute(is_bulk)
+    # The abort's own failure box arrives after the abort, not with it: wait for it, say what it is, and only then remove it,
+    # so it cannot appear after the removal and be mistaken for the timeout box below.
+    await box.wait_for(state="visible")
+    assert "phaze could not be reached" in await box.inner_text()
     await page.evaluate("document.querySelectorAll('[data-action-failure]').forEach(el => el.remove())")
+    await box.wait_for(state="hidden")
+    await page.unroute(is_bulk)
+    held.clear()
     await page.evaluate(
         "() => { const f = document.getElementById('changes-bulk-form'); f.addEventListener('htmx:beforeRequest', e => { e.detail.xhr.timeout = 400; }, true); }"
     )
     await page.route(is_bulk, lambda route: held.append(route))
     await page.get_by_role("button", name="Reject selected pending", exact=True).click()
-    box = page.locator("[data-action-failure]")
     await box.wait_for(state="visible")
     assert "phaze did not answer in time, so it is not known how many of these were saved" in await box.inner_text()

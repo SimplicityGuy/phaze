@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from phaze.models.proposal import ProposalStatus
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -255,6 +256,7 @@ async def test_bulk_approval_rejects_content_regenerated_after_review(
 @pytest.mark.asyncio
 async def test_pending_destination_collision_is_visible_and_cannot_be_approved(
     client: AsyncClient,
+    session: AsyncSession,
     seed_pending_proposal: Callable[..., Awaitable[RenameProposal]],
 ) -> None:
     first = await seed_pending_proposal(0.98, original_filename="collision-a.mp3", proposed_filename="Same.mp3", proposed_path="Artist/Event")
@@ -267,7 +269,7 @@ async def test_pending_destination_collision_is_visible_and_cannot_be_approved(
     assert f'hx-patch="/proposals/{second.id}/approve"' not in body
     response = await client.patch(
         f"/proposals/{first.id}/approve",
-        data={"expected_updated_at": first.updated_at.isoformat()},
+        data=await reviewed_form(session, first),
     )
     assert response.status_code == 409
 
@@ -291,7 +293,7 @@ async def test_individual_edit_and_undo_keep_active_bulk_threshold(
     refused = await client.patch(f"/proposals/{proposal.id}/approve?threshold=100")
     assert refused.status_code == 422
     await session.refresh(proposal)
-    approved = await client.patch(f"/proposals/{proposal.id}/approve?threshold=99", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    approved = await client.patch(f"/proposals/{proposal.id}/approve?threshold=99", data=await reviewed_form(session, proposal))
     assert approved.status_code == 200
     assert f"/proposals/{proposal.id}/undo?threshold=99" in approved.text
     reverted = await client.patch(f"/proposals/{proposal.id}/undo?threshold=99")

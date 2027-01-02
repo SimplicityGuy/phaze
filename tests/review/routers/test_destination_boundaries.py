@@ -38,6 +38,7 @@ from phaze.services.proposal_persistence import DESTINATION_VIOLATIONS_KEY, stor
 from phaze.services.proposal_queries import ProposalReviewToken, bulk_approve_selected_with_tokens, preview_bulk_approval_page, proposal_review_digest
 from phaze.tasks.execution_filesystem import LocalFilesystemPrimitives
 from tests._execute_capability import execute_capable_status
+from tests._review_tokens import reviewed_form
 
 
 if TYPE_CHECKING:
@@ -157,7 +158,7 @@ async def test_the_llm_path_stores_an_invalid_proposal_unaltered_and_flagged_and
 
     # Not approvable: the single approve refuses it, naming the rule.
     flac_row = await _row(session, flac_id)
-    response = await client.patch(f"/proposals/{flac_row.id}/approve", data={"expected_updated_at": flac_row.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{flac_row.id}/approve", data=await reviewed_form(session, flac_row))
     assert response.status_code == 409
     assert "changes the extension to .mp3; it must stay .flac" in response.json()["detail"]
     assert (await _row(session, flac_row.id)).status == ProposalStatus.PENDING
@@ -245,7 +246,7 @@ async def test_edit_repairs_an_invalid_stored_row_in_one_save(client: AsyncClien
     assert "Blocked:" not in fixed.text
 
     row = await _row(session, proposal.id)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, row))
     assert response.status_code == 200
     assert (await _row(session, proposal.id)).status == ProposalStatus.APPROVED
 
@@ -274,7 +275,7 @@ async def test_approve_refuses_an_invalid_stored_row_with_the_named_violation(
     proposal = await _proposal(session, proposed_filename=proposed_filename, proposed_path=proposed_path)
     row = await _row(session, proposal.id)
 
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, row))
 
     assert response.status_code == 409
     assert named in response.json()["detail"]
@@ -283,7 +284,9 @@ async def test_approve_refuses_an_invalid_stored_row_with_the_named_violation(
 
 
 async def test_approve_of_a_missing_proposal_is_404(client: AsyncClient) -> None:
-    response = await client.patch(f"/proposals/{uuid.uuid4()}/approve", data={"expected_updated_at": "2026-01-01T00:00:00+00:00"})
+    response = await client.patch(
+        f"/proposals/{uuid.uuid4()}/approve", data={"expected_updated_at": "2026-01-01T00:00:00+00:00", "content_digest": "0" * 64}
+    )
     assert response.status_code == 404
 
 
@@ -346,7 +349,7 @@ async def test_the_row_swap_after_approve_has_no_approve_button_for_an_invalid_r
 
     response = await client.patch(
         f"/proposals/{invalid.id}/undo",
-        data={"expected_updated_at": row.updated_at.isoformat()},
+        data=await reviewed_form(session, row),
         headers={"HX-Target": f"rename-row-{invalid.id}"},
     )
 
@@ -484,7 +487,7 @@ async def test_an_ai_proposal_with_a_bidi_control_is_stored_blocked_and_the_oper
     body = html.unescape((await client.get("/s/rename")).text)
     assert f'id="rename-row-{row.id}"' in body
     assert "Blocked: The file name contains a hidden text-direction character (U+202E)" in body
-    approve = await client.patch(f"/proposals/{row.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    approve = await client.patch(f"/proposals/{row.id}/approve", data=await reviewed_form(session, row))
     assert approve.status_code == 409
     assert "U+202E" in approve.json()["detail"]
     same_name = await client.patch(f"/proposals/{row.id}/edit", data=await _edit_form(session, row.id))
@@ -495,7 +498,7 @@ async def test_an_ai_proposal_with_a_bidi_control_is_stored_blocked_and_the_oper
 
     assert fixed.status_code == 200
     assert "Blocked:" not in fixed.text
-    approved = await client.patch(f"/proposals/{row.id}/approve", data={"expected_updated_at": (await _row(session, row.id)).updated_at.isoformat()})
+    approved = await client.patch(f"/proposals/{row.id}/approve", data=await reviewed_form(session, row.id))
     assert approved.status_code == 200
 
 
@@ -534,7 +537,7 @@ async def test_approval_refuses_a_stored_leading_space_and_never_trims_it(client
     proposal = await _proposal(session, proposed_path="music/ Artist")
     row = await _row(session, proposal.id)
 
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, row))
 
     assert response.status_code == 409
     assert "starts with a space" in response.json()["detail"]
@@ -661,7 +664,7 @@ async def test_approve_of_a_row_deleted_after_the_destination_check_is_404(
         return None
 
     monkeypatch.setattr(proposals_router, "update_proposal_status", _gone)
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": row.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, row))
 
     assert response.status_code == 404
 

@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING
 from bs4 import BeautifulSoup
 import pytest
 
+from tests._review_tokens import reviewed_form
+
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -106,6 +108,7 @@ async def test_changes_review_tagwrite_row_tooltip_is_the_filename(
 @pytest.mark.asyncio
 async def test_proposal_row_swap_response_tooltip_is_the_filename(
     client: AsyncClient,
+    session: AsyncSession,
     seed_pending_proposal: Callable[..., Awaitable[RenameProposal]],
 ) -> None:
     """routers/proposals.py's _diff_row_response -- the partial rendered as a whole response.
@@ -115,7 +118,7 @@ async def test_proposal_row_swap_response_tooltip_is_the_filename(
     """
     proposal = await seed_pending_proposal(0.95, original_filename="swap-tooltip.mp3")
 
-    response = await client.patch(f"/proposals/{proposal.id}/approve", data={"expected_updated_at": proposal.updated_at.isoformat()})
+    response = await client.patch(f"/proposals/{proposal.id}/approve", data=await reviewed_form(session, proposal))
 
     assert response.status_code == 200
     assert f'id="rename-row-{proposal.id}"' in response.text
